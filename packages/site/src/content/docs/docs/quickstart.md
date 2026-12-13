@@ -221,4 +221,5 @@ Next:
 
 - [With Claude Code and other agents](/docs/agents/): let an agent do all of the above.
 - [The seven concepts](/docs/concepts/) behind what you just did.
+- [Source recipes](/docs/recipes/) for Stripe, GitHub, Postgres, a paginated REST API, files and Google Sheets, each a pipeline to copy.
 - [Ingests: APIs and files](/docs/guides/ingest/) for incremental loads, lookbacks and file folders.

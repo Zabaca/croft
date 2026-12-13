@@ -35,5 +35,6 @@ my-data/
 
 - [Install](/docs/install/) croft, then follow the [Quickstart](/docs/quickstart/): a project, an API ingest and a SQL transform in about five minutes.
 - [With Claude Code and other agents](/docs/agents/) covers what croft gives an agent, and the one permission rule that gates every destructive step.
+- The [source recipes](/docs/recipes/) are complete small pipelines to copy: Stripe, GitHub, Postgres, a paginated REST API, CSV and Parquet files, Google Sheets.
 - [The seven concepts](/docs/concepts/) are all there is to learn.
 - The [Guides](/docs/guides/ingest/) and [Reference](/docs/reference/cli/) are the same pages `croft docs` prints offline, for the version you have installed.

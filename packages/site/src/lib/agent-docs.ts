@@ -16,6 +16,7 @@ export const SUMMARY =
 const SECTIONS: [title: string, match: (id: string) => boolean][] = [
   ['Start here', (id) => ['docs', 'docs/install', 'docs/quickstart', 'docs/agents'].includes(id)],
   ['Concepts', (id) => ['docs/concepts', 'docs/runs', 'docs/safety'].includes(id)],
+  ['Recipes', (id) => id === 'docs/recipes' || id.startsWith('docs/recipes/')],
   ['Guides', (id) => id.startsWith('docs/guides/')],
   ['Reference', (id) => id.startsWith('docs/reference/') && !id.startsWith('docs/reference/errors/')],
   ['Error codes', (id) => id.startsWith('docs/reference/errors/')],

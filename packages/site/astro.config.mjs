@@ -53,6 +53,7 @@ export default defineConfig({
             { label: 'Safety: confirm, trash, restore', slug: 'docs/safety' },
           ],
         },
+        { label: 'Recipes', items: [{ autogenerate: { directory: 'docs/recipes' } }] },
         { label: 'Guides', items: [{ autogenerate: { directory: 'docs/guides' } }] },
         {
           label: 'Reference',
