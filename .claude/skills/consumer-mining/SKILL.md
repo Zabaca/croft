@@ -1,6 +1,6 @@
 ---
 name: consumer-mining
-description: Mine croft's consumer projects for what croft should do next. Reads every croft project in docs/consumers/registry.json, drops the copies of our own old templates, and writes one case per croft surface (ctx.http, ingest options, secrets, the CLI, the agent texts…) — the capability a project had to build itself, the code and run history that prove it, and what it would take in packages/croft. Use when deciding what croft builds next, when consumers keep working around the same thing, or when asked what croft's users need.
+description: Mine croft's consumer projects for what croft should do next. Reads every registered croft project (docs/consumers/registry.json, and the private registry for projects that are not public), drops the copies of our own old templates, and writes one case per croft surface (ctx.http, ingest options, secrets, the CLI, the agent texts…), each naming the capability a project had to build itself, the code and run history that prove it, and what it would take in packages/croft. Use when deciding what croft builds next, when consumers keep working around the same thing, or when asked what croft's users need.
 user-invocable: true
 ---
 
@@ -35,9 +35,11 @@ style, trailing punctuation, indentation and blank lines. A match at any
 revision is `current` or `stale` and teaches nothing. Never diff a consumer's
 skill against `main` by hand.
 
-**Reporting a gap 0.2 already closed.** Both registered projects pin 0.1.0.
-Their workaround is real, but their reason may be one release old. Before
-calling anything missing, check `main`:
+**Reporting a gap a release already closed.** A project keeps the workaround
+it wrote for the croft it had then, whatever it pins now (the first survey
+found every project on 0.1.0; by 2026-12-12 all of them pinned 0.5.1). The workaround is real,
+but its reason may be releases old. Before calling anything missing, check
+`main`:
 
 ```bash
 git log --oneline croft-v<pinned>..main -- packages/croft/src     # what shipped since they pinned
@@ -64,7 +66,9 @@ bun test scripts/                               # the collector's own tests
 Writes to `.consumer-survey/`, which is **gitignored as a whole**. croft is a
 public repository and its consumers are private; the survey quotes their
 code, their clients' names and their error messages. Nothing under it gets
-committed, cases included. Only the registry is checked in.
+committed, cases included. Only the registry of public projects is checked
+in; a private project is registered in `.consumer-survey/registry.local.json`,
+a file of the same shape, and the collector reads both.
 
 - `<id>.json` per project: `croft` (pinned, locked, current), `vendored` (a
   verdict per template), `assets` (kind, `configKeys`, `contextFields`,
@@ -202,10 +206,14 @@ DuckDB file, and a case arguing for a server or a warehouse argues against
 the design. A case that argues its own promotion has overstepped. It should
 make the need clear enough that the call is easy.
 
-Registry maintenance is manual. A new project means a new entry in
-`docs/consumers/registry.json`. The collector will not discover one on its
-own, by design: `access`, `root`, `state` and `tier` are facts no script can
-derive. To find unregistered projects, look for `croft.json` under
-`~/Projects` and on ryzen-9, skipping `node_modules` and worktrees (where
-`.git` is a file). For a `local:` project, commit first: it is read from
+Registry maintenance is manual. A new project means a new entry: in
+`docs/consumers/registry.json` when its repository is public, and in
+`.consumer-survey/registry.local.json` when it is private or has no remote.
+That file is never committed, so it exists only on the machine that wrote it:
+keep it when clearing the folder. The collector will not discover a project
+on its own, by design: `access`, `root`, `state` and `tier` are facts no
+script can derive. To find unregistered projects, look for `croft.json` on
+the machines that run croft, skipping `node_modules` and worktrees (where
+`.git` is a file), and search GitHub for public repositories that depend on
+`@zabaca/croft`. For a `local:` project, commit first: it is read from
 `HEAD`.

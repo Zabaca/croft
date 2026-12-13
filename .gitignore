@@ -13,5 +13,5 @@ out
 # eval transcripts (the per-run JSON summaries are kept)
 packages/croft/evals/results/*/
 
-# consumer-mining evidence and cases: quotes private consumer repos, never committed (docs/consumers/registry.json)
+# consumer-mining evidence and cases, and the registry of private projects: they name and quote private repos, never committed (docs/consumers/registry.json)
 .consumer-survey/
