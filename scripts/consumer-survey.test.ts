@@ -2,6 +2,7 @@
 import { describe, expect, test } from "bun:test";
 import {
   addedDependencies,
+  allConsumers,
   assetKind,
   bestOf,
   classify,
@@ -137,6 +138,20 @@ describe("hatches and notes", () => {
   test("commentText reads trailing comments and leaves a shebang alone", () => {
     expect(commentText("  incremental: true, // each case is fetched once")).toBe("each case is fetched once");
     expect(commentText("#!/bin/sh")).toBeNull();
+  });
+});
+
+describe("the two registries", () => {
+  const project = (id: string) => ({ id, repo: null, access: `local:~/code/${id}`, tier: "consumer" });
+
+  test("private projects are surveyed after the committed ones", () => {
+    expect(allConsumers([project("open")], [project("ours"), project("theirs")]).map((c) => c.id)).toEqual(["open", "ours", "theirs"]);
+    expect(allConsumers([], [])).toEqual([]);
+  });
+
+  test("an id in both files, or twice in one, is refused", () => {
+    expect(() => allConsumers([project("open")], [project("open")])).toThrow("open is registered twice");
+    expect(() => allConsumers([], [project("ours"), project("ours")])).toThrow("ours is registered twice");
   });
 });
 

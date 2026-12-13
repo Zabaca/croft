@@ -292,13 +292,25 @@ export function history(file: string, repoRoot = REPO_ROOT): Revision[] {
   return revs;
 }
 
-interface Consumer {
+export interface Consumer {
   id: string;
   repo: string | null;
   access: string;   // github | local:<repo path> | ssh:<host>:<repo path>
   root?: string;    // the croft project's directory inside the repo, where croft.json is
   state?: string;   // a checkout on this machine whose .croft/ holds the run history; local access defaults to itself
   tier: string;
+}
+
+/** Every project to survey: the committed registry's, then the private file's. This repository is public, so a
+ *  project in a private repository or a local folder is registered only in the private file. The two share one
+ *  set of ids. */
+export function allConsumers(committed: Consumer[], unlisted: Consumer[]): Consumer[] {
+  const seen = new Set(committed.map((c) => c.id));
+  for (const c of unlisted) {
+    if (seen.has(c.id)) throw new Error(`${c.id} is registered twice: docs/consumers/registry.json and the private registry share one set of ids`);
+    seen.add(c.id);
+  }
+  return [...committed, ...unlisted];
 }
 
 interface Fetched { repoDir: string; ref: string; commits: string[] }
@@ -546,8 +558,17 @@ export function rollup(surveys: Survey[]) {
 
 function main() {
   const registry = JSON.parse(readFileSync(join(REPO_ROOT, "docs/consumers/registry.json"), "utf8"));
+  // Private projects are registered beside the survey's output, which git ignores as a whole (see the registry's $comment).
+  const privatePath = join(WORK, "registry.local.json");
+  const unlisted: Consumer[] = existsSync(privatePath) ? JSON.parse(readFileSync(privatePath, "utf8")).consumers : [];
   const only = process.argv.slice(2).filter((a) => !a.startsWith("-"));
-  const consumers: Consumer[] = registry.consumers.filter((c: Consumer) => only.length === 0 || only.includes(c.id));
+  const consumers = allConsumers(registry.consumers, unlisted).filter((c) => only.length === 0 || only.includes(c.id));
+  if (consumers.length === 0) {
+    const privately = existsSync(privatePath) ? `lists ${unlisted.length}` : "does not exist";
+    console.error(only.length > 0
+      ? `no registered project is named ${only.join(" or ")}`
+      : `no project to survey: docs/consumers/registry.json lists ${registry.consumers.length} and ${relative(REPO_ROOT, privatePath)} ${privately}`);
+  }
   const current = JSON.parse(readFileSync(join(REPO_ROOT, "packages/croft/package.json"), "utf8")).version as string;
 
   mkdirSync(WORK, { recursive: true });
