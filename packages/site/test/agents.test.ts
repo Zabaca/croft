@@ -22,7 +22,8 @@ const PLUGIN = join(ROOT, '../croft/plugin')
 const SKILL = readFileSync(join(PLUGIN, 'skills/getting-started/SKILL.md'), 'utf8')
 const AGENT = readFileSync(join(PLUGIN, 'agents/croft.md'), 'utf8')
 const DOCS_DIR = join(ROOT, 'src/content/docs/docs')
-const PAGES = readdirSync(DOCS_DIR)
+// The hand-written pages: the ones at the top of the docs folder, and the recipes.
+const PAGES = [...readdirSync(DOCS_DIR), ...readdirSync(join(DOCS_DIR, 'recipes')).map((f) => `recipes/${f}`)]
   .filter((f) => f.endsWith('.md'))
   .map((f) => ({ name: f, text: readFileSync(join(DOCS_DIR, f), 'utf8') }))
 const CODE_SET = new Set(Object.keys(CODES))
