@@ -8,6 +8,10 @@ When weighing a change, favor what keeps that true: a first warehouse should tak
 
 This project uses [zbc](https://github.com/Zabaca/zbc) for infrastructure scaffolding.
 
+## Domain docs
+
+Single-context: one [`CONTEXT.md`](CONTEXT.md) (the glossary) and [`docs/adr/`](docs/adr/README.md) (decision records) at the repo root, with [`DESIGN.md`](DESIGN.md) holding the design and its decision log. Read the glossary and the ADRs that touch your area before changing code, use the glossary's terms in code, docs and messages, and keep both current in the same change that alters them: a new term goes in `CONTEXT.md`; a hard-to-reverse, surprising decision with a real trade-off gets an ADR. Load the `domain-modeling` skill (`.claude/skills/domain-modeling`) when you edit either. The repository is public, so none of it names a real person, client, company or private host. How to maintain them: [`docs/agents/domain.md`](docs/agents/domain.md).
+
 ## Layout
 
 - `packages/infra/` — infrastructure code (zbc modules)

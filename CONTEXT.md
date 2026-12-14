@@ -1,0 +1,209 @@
+# croft
+
+croft is a TypeScript and Bun command-line tool that ingests data from APIs and files, transforms it, keeps it fresh on a schedule and serves it, with everything in one DuckDB warehouse that a person and a coding agent can both operate. This is the language of the CLI (`packages/croft`), its agent texts and the website that documents them (`packages/site`). [DESIGN.md](DESIGN.md) is the design and its decision log; [docs/adr/](docs/adr/README.md) records the few decisions that are hard to reverse.
+
+## Language
+
+### Project and assets
+
+**Project**:
+A folder holding `croft.json`, `assets/` and the tool-owned **State folder**. One project has one **Warehouse**.
+_Avoid_: Repo, workspace, pipeline
+
+**Asset**:
+One file in `assets/` that makes one table with that file's name. It is an **Ingest** or a **Transform**.
+_Avoid_: Model, source, job, DAG node
+
+**Ingest**:
+An asset that brings data in from an API or from files. Its data may be impossible to fetch again, so croft never refetches or deletes it on its own ([ADR 0002](docs/adr/0002-nothing-croft-does-on-its-own-destroys-ingested-data.md)).
+_Avoid_: Source, extract job, loader
+
+**Transform**:
+An asset that computes a table from other assets, as one SELECT in a `.sql` file or as `transform()` in TypeScript. It can always be recomputed, so croft rebuilds it whenever its code or inputs change ([ADR 0005](docs/adr/0005-sql-transforms-are-rebuilt-in-full.md)).
+_Avoid_: Model, view, materialization
+
+**Table**:
+What an asset makes: named for its file, flat in `main`, with no schema per folder. A table with no asset file is an **Orphan table**.
+
+**Orphan table**:
+A table whose asset file is gone. croft leaves it in place and reports it; deleting it is a destructive step.
+
+**Warehouse**:
+The one DuckDB file that holds every table and croft's own records, or a **Lake** when the project says so. Reads and writes go through croft; the file is never held open while user code or the network runs ([ADR 0003](docs/adr/0003-writers-open-the-file-per-step-and-readers-go-through-one-server.md)).
+_Avoid_: Database (alone), data lake (for the warehouse file)
+
+**State folder**:
+The `.croft/` folder croft owns: run history, trash, staging, previews, leases and generated types. Never edited by hand.
+
+**Bookkeeping**:
+croft's own records of each asset, column, input position, file and write, kept in the warehouse's `_croft` schema so they commit atomically with the data they describe. A copy of part of it lives in **Run history**.
+
+**Run history**:
+The local `runs.sqlite` in the **State folder**: runs, steps, leases, schedule state and settings.
+
+**Loaded-at**:
+The `_loaded_at` column croft adds to every table, recording when each row last changed. Unchanged rows keep theirs, so replacing a table does not wake what reads it.
+
+### Rows and loading
+
+**Key**:
+The column or columns that identify a row in a table. With a key, a row that arrives again replaces its old version. Not the **Access key** of **Server mode**.
+_Avoid_: Primary key, id
+
+**Write mode**:
+How a run changes a table: replace, append or merge. It is inferred from whether the asset has a **Key** and is **Incremental**, and stated in plain words by `describe`.
+_Avoid_: Write disposition, materialization
+
+**Incremental**:
+Handling only what is new. An API **Ingest** receives `since`, a file ingest loads new or changed files, a TypeScript transform reads `newRows()`. A SQL transform is never incremental.
+
+**Cursor**:
+The saved value of an incremental ingest's field (such as `updated_at`) that the next run receives as `since`. It never moves backwards.
+_Avoid_: Watermark, bookmark
+
+**Backfill**:
+A run with `--from <when>`: fetch from an earlier point and upsert, leaving the **Cursor** where it was. Defined per asset type, and refused where it would duplicate rows.
+
+**Check**:
+A rule every row or the whole table must pass before a write commits. A failing check writes nothing and the table keeps its old data. A **Warning** check reports and does not block.
+_Avoid_: Test, audit, assertion
+
+**Pin**:
+A column's type fixed by the asset (`columns:`) in place of croft's inference. A pin that rewrites stored values is a lossy pin change and goes through the **Trash** and a **Confirmation**.
+
+**Cost guard**:
+The stop (`LARGE_REPROCESS`) on an incremental TypeScript transform that makes requests and would process more than `confirmAbove` input rows in one run, because it may spend money.
+
+**Shrink guard**:
+The stop (`SHRINK_GUARD`) on an ingest whose new load would remove most of the table's rows.
+
+### Running and safety
+
+**Run**:
+`croft run`: updates the named assets, then everything that reads them, in dependency order. Off a terminal it runs detached so a shell timeout cannot kill it.
+
+**Step**:
+One asset's part of a run, recorded with its status, checks and timing.
+
+**Lease**:
+The record that one run is touching one asset, so a second run waits or fails with `ASSET_BUSY`. A **Write intent** is the separate, per-writer file that tells `croft serve` to step aside.
+
+**Stale**:
+An asset whose code or an input has changed since it was last built, so a run has work to do.
+
+**Rebuild**:
+`run --rebuild`: build an asset again from scratch. Free for a transform; for an ingest or an incremental transform it refetches or reprocesses, so it trashes first and asks.
+
+**Preview**:
+`croft preview`: run the code against snapshots of the live inputs in `.croft/preview.duckdb` and diff the result against the live table, changing nothing real. A successful preview counts as a human run.
+
+**Trash**:
+Where anything croft replaces or deletes goes first: a standalone DuckDB file per **Version**, kept 30 days and each asset's 5 newest. `croft restore` brings one back ([ADR 0002](docs/adr/0002-nothing-croft-does-on-its-own-destroys-ingested-data.md)).
+_Avoid_: Recycle bin, archive, snapshot
+
+**Version** (of a table in the trash):
+One trashed copy: a whole table or the rows a `delete --where` removed.
+
+**Confirmation**:
+The one-use token a destructive command prints, with the impact it counted, when no person is at a terminal. Only `croft confirm <token>` carries it out, after recounting the impact; a changed impact is `CONFIRMATION_STALE`.
+_Avoid_: Approval, `--yes`
+
+**Gate**:
+The check that user SQL, and every query a reader sends, is one SELECT over allowed tables, made on the parsed statement, with a **Lockdown** under it.
+
+**Lockdown**:
+A DuckDB instance's configuration locked after its **Mode** has loaded and attached what it needs, so SQL can reach nothing else.
+
+**Out-of-band change**:
+A write to the warehouse that croft did not make, found by comparing what it recorded with what is there.
+
+### Scheduling
+
+**Schedule**:
+A plain-words phrase on an ingest (`"every hour"`, `"daily at 06:00"`) or a cron expression. Transforms have none: they follow their inputs.
+
+**Scheduler job**:
+The one per-user OS job (a LaunchAgent or a crontab line) that runs `croft tick` every minute for every registered project with scheduling on.
+
+**Tick**:
+One scheduler pass in a project: read the schedules, find what is **Due**, skip what is held, and spawn `croft run --due`. A tick with nothing due imports no asset code.
+
+**Due**:
+An ingest whose schedule has fired since it last ran, or any stale transform.
+
+**Fire**:
+One instant a schedule names. Fires are instants, so a daylight-saving change cannot drop or double one.
+
+**Approved code**:
+The code hash of an asset the last time a person (or their agent) ran or previewed it successfully. The scheduler runs only approved code ([ADR 0004](docs/adr/0004-the-scheduler-runs-only-code-a-person-has-run.md)).
+
+**Hold**:
+A reason the tick skips an asset and keeps it due: paused, `SCHEDULE_HELD` (code not yet run by a person), `LARGE_REPROCESS`, leased, or backoff. `SCHEDULE_HELD` is a warning, never a failure.
+_Avoid_: Block, lock
+
+### Serving
+
+**croft serve**:
+The optional long-running process that answers read queries over HTTP and runs the scheduler loop. It runs no user code and never writes.
+
+**Read copy**:
+A clone of the warehouse file, refreshed after a run that changed data, for readers that must not hold the live file: GUIs, and **Server mode**.
+
+**Server mode**:
+The `serverMode` setting: `croft serve` holds only the **Read copy**, in a **Readers' process** that never opens the live file ([ADR 0003](docs/adr/0003-writers-open-the-file-per-step-and-readers-go-through-one-server.md)). Not the same as reading through `croft serve` without it.
+
+**Readers' process**:
+The child process of `croft serve` that holds the read copy attached read-only, under a **Lockdown**, and answers every reader.
+
+**Access key**:
+A key given to one person for **Server mode**, limiting which tables they may read. Works only in server mode.
+_Avoid_: Key (alone; it means the row **Key**), token, password
+
+**Quack**:
+The DuckDB extension through which a person connects their own DuckDB to a server-mode warehouse.
+
+### Modes, extensions and lakes
+
+**Mode**:
+A way a DuckDB instance is opened beyond the plain file, each with its own extensions, attachments and **Lockdown**: `readers`, `lake`, `lake-readers` and `lake-local`.
+
+**Pinned extension**:
+A DuckDB extension file whose size and sha256 croft knows. croft fetches it from DuckDB's own servers on first need, checks it, and loads it by absolute path; it never runs `INSTALL` ([ADR 0008](docs/adr/0008-duckdb-extensions-are-pinned-checked-and-loaded-by-path.md)).
+
+**Lake**:
+A warehouse kept in a DuckLake instead of a file: a Postgres **Catalog** and a bucket folder, named by a `lake` block in `croft.json`. A lake has one **Writing machine** ([ADR 0009](docs/adr/0009-a-lake-is-a-warehouse-with-one-writing-machine.md)).
+_Avoid_: Data lake, cloud warehouse
+
+**Catalog**:
+The Postgres database that holds a **Lake**'s table definitions, snapshots and (as logs) croft's **Bookkeeping**.
+
+**Writing machine**:
+The one machine that writes a **Lake**. croft's own lock orders writers on that machine; a second machine writing is recorded and reported, not prevented.
+
+**Maintenance pass**:
+The once-a-day, named-step cleanup of a lake (`croft maintain`): expire old snapshots outside the **Trash**'s promise, flush small inserts into files, prune the bookkeeping log. It never calls `CHECKPOINT`.
+
+**Move**:
+`croft move-to-lake`: copy a file warehouse into a lake from a backup, prove the copy equal as a reader sees it, then set `enabled` to true. The file is never written, and setting `enabled` back to false is the way back.
+
+### Agents
+
+**Envelope**:
+The one JSON object every command prints with `--json` (and `croft serve` answers with): `ok`, `data`, `problems[]`, `next[]` and, for a destructive step, a **Confirmation**.
+
+**Problem**:
+A finding with a stable `code`, a message, a hint and a docs page, and often a **Fix** an agent can apply as is.
+_Avoid_: Error (a problem can be a warning or info)
+
+**Fix**:
+What to do about a **Problem**: an `edit` to a file, a `command`, or a `manual` step, with `requiresHuman` where only a person may do it.
+
+**Skill** and **Agent** (croft's own):
+The texts `croft init` writes into a project (`.claude/skills/croft`, `.claude/agents/croft.md` and a `CLAUDE.md` block), stamped with the croft version, so the agent that works in the project has the tool's rules at the same version as the tool ([ADR 0010](docs/adr/0010-croft-writes-its-own-skill-and-agent-into-the-project.md)).
+
+## Flagged ambiguities
+
+- **Key** is the row **Key**; a person's credential for **Server mode** is an **Access key**.
+- **Server mode** is the setting, not "an app reading through croft serve" (the two were one word before 2026-11-01, [ADR 0003](docs/adr/0003-writers-open-the-file-per-step-and-readers-go-through-one-server.md)).
+- **Lake** is a DuckLake warehouse, never a data lake in the general sense, and never the "lake" of any project that merely uses croft.
+- **Hold** is the scheduler's skip; a **Lease** is a run's claim on an asset; neither is a file lock on the **Warehouse**.
