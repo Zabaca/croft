@@ -61,7 +61,7 @@ const PUBLISH = `import { appendFileSync, writeFileSync } from "node:fs";
 const e = process.env;
 appendFileSync("published.ndjson", JSON.stringify({ run: e.CROFT_RUN_ID, job: e.CROFT_JOB ?? null, old: e.CROFT_OLD_SOURCES,
   deploy: e.DEPLOY_TOKEN ?? null, api: e.API_KEY ?? null, webhook: e.WEBHOOK_URL ?? null, ping: e.PING_URL ?? null, grant: e.CROFT_CONFIRM_GRANT ?? null,
-  serve: e.CROFT_SERVE_TOKEN ?? null, other: e.UNRELATED ?? null }) + "\\n");
+  serve: e.CROFT_SERVE_TOKEN ?? null, other: e.UNRELATED ?? null, env: e.CROFT_ENV ?? null }) + "\\n");
 console.log("publishing with " + (e.DEPLOY_TOKEN ?? "nothing"));
 if (e.PUBLISH_FAILS) { console.error("refused for " + e.DEPLOY_TOKEN); process.exit(3); }
 if (e.PUBLISH_HANGS) {
@@ -109,7 +109,7 @@ describe("a good run", () => {
     const r = await unattended(root, ["--job", "nightly"], { UNRELATED: "kept", CROFT_SERVE_TOKEN: "serve-token-123456" });
     expect(r.code, r.stderr + r.stdout).toBe(0);
     expect(published(root)).toEqual([{
-      run: r.json!.data.runId, job: "nightly", old: "[]", deploy: HIDDEN.DEPLOY_TOKEN, api: null, webhook: null, ping: null, grant: null, serve: null, other: "kept",
+      run: r.json!.data.runId, job: "nightly", old: "[]", deploy: HIDDEN.DEPLOY_TOKEN, api: null, webhook: null, ping: null, grant: null, serve: null, other: "kept", env: null,
     }]);
     expect(alerts()).toEqual([]);
     expect(pings()).toEqual([{ path: "/ping/ping-secret-path", type: "text/plain; charset=utf-8", body: "" }]);
@@ -130,6 +130,20 @@ describe("a good run", () => {
     expect(alerts()).toEqual([]);
   });
 
+  test("on a server, the alert keys, after and jobs come from croft.server.json, and after is told CROFT_ENV", async () => {
+    const root = project({ notify: {}, after: null });
+    writeFileSync(join(root, "croft.server.json"), JSON.stringify({
+      notify: { ...NOTIFY, webhookFormat: "text" }, jobs: { nightly: { after: AFTER } },
+    }));
+    const r = await unattended(root, ["--job", "nightly"], { CROFT_ENV: "server" });
+    expect(r.code, r.stderr + r.stdout).toBe(0);
+    expect(published(root)).toEqual([expect.objectContaining({ job: "nightly", env: "server", deploy: HIDDEN.DEPLOY_TOKEN })]);
+    expect(pings()).toHaveLength(1);
+    world.down = 400;
+    expect((await unattended(root, ["--job", "nightly"], { CROFT_ENV: "server" })).code).toBe(1);
+    expect(alerts().map((a) => a.type)).toEqual(["text/plain; charset=utf-8"]);
+  });
+
   test("an allowed source down: the run is good, after is told which source is old, and the webhook hears it once", async () => {
     const root = project({}, { "assets/items.ts": items("\n  allowFailure: true,") });
     expect((await unattended(root)).code).toBe(0);
@@ -141,9 +155,36 @@ describe("a good run", () => {
     expect(old).toEqual([{ asset: "items", loadedAt: expect.stringMatching(/^\d{4}-/), ageSeconds: expect.any(Number) }]);
     expect(pings()).toHaveLength(1);
     expect(alerts()).toHaveLength(1);
-    expect(alert()).toMatchObject({ ok: true, exit: 0, data: { status: "succeeded" } });
-    expect(alert().text).toContain("items failed in an unattended run: HTTP_ERROR");
-    expect(alert().text).toContain("The run went on with its data");
+    expect(r.stderr).toContain("croft: notice of old data sent");
+    // Told apart from an alert by its first words and by a field, with the source and since when.
+    expect(alert()).toMatchObject({ ok: true, exit: 0, outcome: "old_data", oldSources: old, data: { status: "succeeded" } });
+    const since = `${old[0]!.loadedAt.slice(0, 10)} ${old[0]!.loadedAt.slice(11, 16)} UTC`;
+    expect(alert().text).toStartWith("croft OK, old data: croft-run-");
+    expect(alert().text).toContain(`: The run succeeded and the after command ran, with old data: items since ${since} (`);
+    expect(alert().text).toContain("See it with: croft logs items --failed");
+
+    // It repeats at every run while the source is down, and stops when it is back.
+    expect((await unattended(root, ["--no-after"])).code).toBe(0);
+    expect(alerts()).toHaveLength(2);
+    expect(JSON.parse(alerts()[1]!.body).text).toContain(": The run succeeded, with old data: items since ");
+    world.down = 0;
+    posts.length = 0;
+    expect((await unattended(root)).code).toBe(0);
+    expect(alerts()).toEqual([]);
+    expect(pings()).toHaveLength(1);
+  });
+
+  test("the notice in plain text opens with the words an alert does not have", async () => {
+    const root = project({ notify: { ...NOTIFY, webhookFormat: "text" }, jobs: { nightly: {} } }, { "assets/items.ts": items("\n  allowFailure: true,") });
+    expect((await unattended(root)).code).toBe(0);
+    posts.length = 0;
+    world.down = 500;
+    expect((await unattended(root, ["--job", "nightly"])).code).toBe(0);
+    expect(alerts()).toHaveLength(1);
+    const [first, second] = alerts()[0]!.body.split("\n");
+    expect(first).toStartWith("croft OK, old data: croft-run-");
+    expect(first).toEndWith(" (nightly)");
+    expect(second).toStartWith("The run succeeded and the after command ran, with old data: items since ");
   });
 });
 
@@ -152,7 +193,8 @@ describe("a failed run sends exactly one alert, and neither pings nor runs after
     const r = await unattended(root, args, extra);
     expect(r.code, r.stderr + r.stdout).toBe(o.exit);
     expect(alerts(), r.stderr).toHaveLength(1);
-    expect(alert()).toMatchObject({ ok: false, exit: o.exit });
+    expect(alert()).toMatchObject({ ok: false, exit: o.exit, outcome: "failed" });
+    expect(alert().text).toStartWith("croft: ");
     expect(alert().problems.map((p: { code: string }) => p.code)).toContain(o.code);
     expect(alert().text).toContain(o.code);
     expect(pings()).toEqual([]);

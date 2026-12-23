@@ -28,8 +28,14 @@ null removes a key, as everywhere in that file: "after": null turns croft.json's
 ## The alert
 
 One per run that was not good, also when it stopped before it had a run id: a croft.json that does not validate, a
-missing secret, an unreachable lake, a lock that stayed busy, a flag croft refuses. A good run sends none, except the
-notice that it went on without an allowFailure source (croft docs SOURCE_FAILED).
+missing secret, an unreachable lake, a lock that stayed busy, a flag croft refuses. A good run with every source up
+sends none.
+
+A good run that went on with older data, because an allowFailure source was down (croft docs SOURCE_FAILED), posts one
+notice instead, to the same address. It is not an alert: the run succeeded, pinged and ran "after". Its title begins
+"croft OK, old data:" (an alert's begins "croft:"), and its line says which source is old and since when. In JSON,
+"outcome" is "old_data" (an alert's is "failed") and "oldSources" is [{"asset", "loadedAt", "ageSeconds"}]. croft does
+not remember that it told you: while the source stays down, every run posts it again.
 
 - "webhookFormat": "json" (the default) posts what croft run --json prints, with "text" (one line), "title",
   "project" and, with --job, "job". data.runId is null when there was no run.

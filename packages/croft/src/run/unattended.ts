@@ -5,7 +5,7 @@
 //             after command (croft.json "after", or the job's own) runs, with no lock held: the run has closed the
 //             warehouse. One that fails makes the run not good; the data stays and nothing is retried.
 //   then      one post to the webhook at most: the alert of a run that was not good, or the notice of a good one that
-//             went on without a source (as for any run off a terminal, D210); and one ping after a good run.
+//             went on with older data (D210), which says so in its first words; and one ping after a good run.
 //
 // A run that fails before it returns a result (croft.json, a missing secret, an unreachable lake, a lock not free in
 // time) throws, and main.ts hands its problem to alertUnattendedStop. So each failed run is alerted once, from one of
@@ -25,7 +25,7 @@ import { lakeSecretNames } from "../project/lake-config.ts";
 import { type AfterConfig, afterSecretNames, alertSecretNames, findRoot, looseAlertSettings, type Project } from "../project/root.ts";
 import { didYouMean } from "../project/suggest.ts";
 import { CONFIRM_GRANT_ENV } from "../safety/confirm.ts";
-import { assetSecrets, type Delivery, failuresOf, type NotifyOptions, notifyScheduledFailure, sendPing } from "../schedule/notify.ts";
+import { assetSecrets, type Delivery, failuresOf, type NotifyOptions, notifyScheduledFailure, type OldSource, sendPing } from "../schedule/notify.ts";
 import { type AfterOutcome, runAfter } from "./after.ts";
 import { redactValue } from "./redact.ts";
 import type { RunData, RunSummary } from "./runner.ts";
@@ -98,18 +98,25 @@ async function finish(ctx: Ctx, project: Project, result: CommandResult<RunData>
   const jobs = project.config.jobs;
   const own = o.job === null ? undefined : jobs[o.job]!.after;
   const after = o.noAfter ? null : own !== undefined ? own : project.config.after;
-  if (good() && after) out = await afterCommand(ctx, project, out, after, { job: o.job, signal: o.signal, say });
+  let ranAfter = false;
+  if (good() && after) {
+    out = await afterCommand(ctx, project, out, after, { job: o.job, signal: o.signal, say });
+    ranAfter = good();
+  }
 
   const send: NotifyOptions = { env, processEnv: ctx.processEnv, ...(o.signal.aborted ? STOPPED_SEND : {}) };
   if (good() && project.config.notify.pingSecret !== null) {
     said(await sendPing(project.root, out.data.runId, send), "ping", say);
   }
-  const failed = failuresOf(out);
-  if (!good() || failed.some((f) => f.usingLastGood)) {
+  // One post at most: the alert of a run that was not good, or the notice of a good one on older data. A source that
+  // stays down is told at every run.
+  const old = oldSources(out);
+  if (!good() || old.length > 0) {
     const d = await notifyScheduledFailure(project.root, {
-      project: project.root, runId: out.data.runId, failed, scheduled: false, unattended: { job: o.job }, summary: out,
+      project: project.root, runId: out.data.runId, failed: failuresOf(out), scheduled: false, summary: out,
+      unattended: { job: o.job, ...(good() ? { oldData: { sources: old, ranAfter } } : {}) },
     }, send);
-    said(d, "alert", say);
+    said(d, good() ? "notice of old data" : "alert", say);
     if (d.status === "none" && !good()) say(NOBODY);
   }
   return out;
@@ -117,7 +124,7 @@ async function finish(ctx: Ctx, project: Project, result: CommandResult<RunData>
 
 const NOBODY = "croft.json names no notify.webhook or notify.webhookSecret, so nobody was alerted";
 
-function said(d: Delivery, what: "alert" | "ping", say: (text: string) => void): void {
+function said(d: Delivery, what: "alert" | "notice of old data" | "ping", say: (text: string) => void): void {
   if (d.status === "sent") say(`${what} sent`);
   else if (d.status === "failed") say(`the ${what} could not be sent: ${d.why}`);
 }
@@ -195,8 +202,8 @@ async function afterCommand(ctx: Ctx, project: Project, run: RunSummary, after: 
 }
 
 /** The sources the run went on without, and how old the data in their place is (CROFT_OLD_SOURCES). */
-export function oldSources(run: Pick<RunSummary, "data" | "problems">): { asset: string; loadedAt: string; ageSeconds: number }[] {
-  const out = new Map<string, { asset: string; loadedAt: string; ageSeconds: number }>();
+export function oldSources(run: Pick<RunSummary, "data" | "problems">): OldSource[] {
+  const out = new Map<string, OldSource>();
   for (const s of run.data.steps) {
     if (s.usingLastGood) out.set(s.asset, { asset: s.asset, ...s.usingLastGood });
   }

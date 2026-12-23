@@ -60,7 +60,9 @@ export interface ScheduledFailure {
   /** false: a run by hand or an unattended one that nobody watches, posted to the webhook only. Default true. */
   scheduled?: boolean;
   /** `croft run --unattended`, with the job's name (--job). Posted to the webhook only. */
-  unattended?: { job: string | null };
+  /** `oldData`: the run was good but went on with older data, and this post is the notice of it, not an alert.
+   *  `ranAfter`: its after command ran, so what it publishes is out. */
+  unattended?: { job: string | null; oldData?: { sources: OldSource[]; ranAfter: boolean } };
   /** The run's summary as the runner stored it. When absent it is read from runs.sqlite, else built from `failed`. */
   summary?: RunSummary;
   /** With no run to summarize: what stopped it, and the exit code. */
@@ -70,6 +72,9 @@ export interface ScheduledFailure {
 
 /** What became of an alert or a ping: "none" when croft.json names no address. `why` never holds the address. */
 export interface Delivery { status: "sent" | "none" | "failed"; why?: string }
+
+/** A source a run went on without: when the data in its place was loaded, and how old that is. */
+export interface OldSource { asset: string; loadedAt: string; ageSeconds: number }
 
 /** The failures a run's notification lists: its failed steps, and each reader not built for NO_GOOD_LOAD, which fails a
  *  run with no failed step of its own. */
@@ -284,13 +289,30 @@ export function desktopMessage(project: string, failed: ScheduledFailure["failed
   return { title, body: `${head} in ${o.unattended ? "an unattended run" : o.scheduled === false ? "a run" : "a scheduled run"}${what}${went} See it with: croft logs ${asset} --failed` };
 }
 
-/** An unattended run's alert, and its notice of an allowed failure. The failed assets lead when they are why it failed
- *  (or why a good run has something to say); otherwise the first error does: a failure before the run, a failed after
- *  command, a stop. */
+/** "2026-12-21 05:10 UTC" of a load's ISO time, in the offset it was recorded with. */
+function since(iso: string): string {
+  const m = /^(\d{4}-\d{2}-\d{2})T(\d{2}:\d{2})[\d:.]*(Z|[+-]\d{2}:\d{2})$/.exec(iso);
+  return m ? `${m[1]} ${m[2]} ${m[3] === "Z" || m[3] === "+00:00" ? "UTC" : m[3]}` : iso;
+}
+
+/** The notice of a good unattended run on older data: that it succeeded, and which source is old, since when. */
+function oldDataBody(old: { sources: OldSource[]; ranAfter: boolean }, redact: Redaction): string {
+  const names = old.sources.map((s) => oneLine(redact.data(s.asset)));
+  const each = old.sources.slice(0, LISTED_ASSETS).map((s, i) => `${names[i]} since ${since(s.loadedAt)} (${spanText(Math.max(0, s.ageSeconds) * 1000)} ago)`);
+  const more = old.sources.length - each.length;
+  const ran = old.ranAfter ? "The run succeeded and the after command ran" : "The run succeeded";
+  return `${ran}, with old data: ${each.join(", ")}${more > 0 ? ` and ${more} more` : ""}. See it with: croft logs ${names[0]} --failed`;
+}
+
+/** An unattended run's alert, and its notice of an allowed failure. In an alert the failed assets lead when they are
+ *  why the run failed; otherwise the first error does: a failure before the run, a failed after command, a stop. */
 function unattendedMessage(project: string, f: ScheduledFailure, summary: Pick<RunSummary, "ok" | "problems">, redact: Redaction): { title: string; body: string } {
   const job = f.unattended?.job;
-  const title = `croft: ${oneLine(redact.data(project))}${job ? ` (${oneLine(redact.data(job))})` : ""}`;
-  if (f.failed.length > 0 && (summary.ok || f.failed.some((x) => !x.usingLastGood))) {
+  const who = `${oneLine(redact.data(project))}${job ? ` (${oneLine(redact.data(job))})` : ""}`;
+  // The first words tell the two apart on a phone: an alert is "croft: ...", the notice of a good run is not.
+  if (f.unattended?.oldData) return { title: `croft OK, old data: ${who}`, body: oldDataBody(f.unattended.oldData, redact) };
+  const title = `croft: ${who}`;
+  if (f.failed.some((x) => !x.usingLastGood)) {
     return { title, body: desktopMessage(project, f.failed, redact, f.runId ?? "", { unattended: true }).body };
   }
   const first = summary.problems.find((p) => p.severity === "error") ?? summary.problems[0];
@@ -380,6 +402,9 @@ function webhookPayload(project: string, f: ScheduledFailure, s: RunSummary, tex
   // Only the fields `croft run --json` documents: no progress, and no confirmation token.
   const payload = {
     project, ...(f.unattended?.job ? { job: f.unattended.job } : {}), text,
+    // An unattended run's post says which of the two it is; `ok` and `exit` are the run's own.
+    ...(f.unattended ? { outcome: f.unattended.oldData ? "old_data" : "failed" } : {}),
+    ...(f.unattended?.oldData ? { oldSources: f.unattended.oldData.sources } : {}),
     data: { runId: f.runId === null ? null : s.data.runId, status: s.data.status, steps: s.data.steps ?? [] },
     problems: s.problems ?? [], next: s.next ?? [], exit: s.exit, ok: s.ok,
   };

@@ -163,7 +163,7 @@ _Avoid_: Block, lock
 A **Run** started by something else and watched by nobody (`croft run --unattended`, for cron and containers). It asks nothing, approves no code, and tells its end through an **Alert**, a **Ping** and the **After command**. It is not a scheduled run: no **Tick** is involved.
 
 **Alert**:
-The one post to the webhook that says an **Unattended run** was not good, including one that never got as far as a run id.
+The one post to the webhook that says an **Unattended run** was not good, including one that never got as far as a run id. A good one that went on with older data posts a notice instead, which is not an alert: it says which source is old and since when.
 _Avoid_: Notification (that is the desktop's, for a scheduled run)
 
 **Ping**:
