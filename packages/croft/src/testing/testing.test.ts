@@ -476,6 +476,52 @@ export default ingest({ async *rows() {
     }
   });
 
+  test("code that checks a key's form as it loads builds with a key that passes, checks and inputs and all", async () => {
+    const root = makeProject({
+      "lib/client.ts": `const key = process.env.CROFT_KIT_KEY ?? "";\nif (!key.startsWith("sk_")) throw new Error("CROFT_KIT_KEY must start with sk_");\nexport const mine = key;\n`,
+      "assets/orders.ts": `import { ingest } from "@zabaca/croft";
+import { mine } from "../lib/client.ts";
+export default ingest({ key: "id", secrets: ["CROFT_KIT_KEY"], checks: ["id > 0"], async *rows() { yield [{ id: 1, key: mine }]; } });
+`,
+      "assets/tagged.ts": `import { transform } from "@zabaca/croft";
+import { mine } from "../lib/client.ts";
+export default transform({ inputs: ["orders"], checks: ["id > 0"], async *rows({ rows }) { for await (const r of rows("orders")) yield { id: r.id, by: mine }; } });
+`,
+      "assets/report.sql": "SELECT count(*)::INTEGER AS n FROM tagged\n",
+    });
+    const secrets = { CROFT_KIT_KEY: "sk_test" };
+    const own = await build("orders", { root, secrets });
+    expect(own.rows("orders")).toEqual([{ id: 1, key: "sk_test" }]);
+    expect(own.checks("orders").map((c) => c.check)).toContain("id > 0");
+    // `tagged` is found to read `orders` only once it has loaded.
+    const over = await build("report", { root, secrets, given: { orders: [{ id: -1 }] } });
+    expect(over.checks("orders").map((c) => [c.check, c.ok])).toContainEqual(["id > 0", false]);
+    const good = await build("report", { root, secrets, given: { orders: [{ id: 2 }] } });
+    expect([good.rows("tagged"), good.rows("report")]).toEqual([[{ id: 2, by: "sk_test" }], [{ n: 1 }]]);
+    expect(good.checks("tagged").map((c) => [c.check, c.ok])).toContainEqual(["id > 0", true]);
+    for (const given of [undefined, { orders: [{ id: 1 }] }]) {
+      await expect(build(given ? "report" : "orders", { root, secrets: { CROFT_KIT_KEY: "nope" }, ...(given ? { given } : {}) })).rejects.toThrow("CROFT_KIT_KEY must start with sk_");
+    }
+    await expect(build("orders", { root })).rejects.toThrow("must start with sk_");
+  });
+
+  test("planned again, a given asset is run again too: its checks are not what the last build's keys made them", async () => {
+    const root = makeProject({
+      "assets/limited.ts": `import { ingest } from "@zabaca/croft";
+const limit = /^\\d+$/.test(process.env.CROFT_KIT_LIMIT ?? "") ? process.env.CROFT_KIT_LIMIT : "100";
+export default ingest({ secrets: ["CROFT_KIT_LIMIT"], checks: [\`n <= \${limit}\`], async *rows() { yield [{ n: 1 }]; } });
+`,
+      "assets/strict.ts": `import { transform } from "@zabaca/croft";
+if (!(process.env.CROFT_KIT_KEY ?? "").startsWith("sk_")) throw new Error("CROFT_KIT_KEY must start with sk_");
+export default transform({ inputs: ["limited"], secrets: ["CROFT_KIT_KEY"], async *rows({ rows }) { for await (const r of rows("limited")) yield r; } });
+`,
+    });
+    const first = await build("limited", { root, secrets: { CROFT_KIT_LIMIT: "12345" }, http: () => [] });
+    expect(first.rows("limited")).toEqual([{ n: 1 }]);
+    const next = await build("strict", { root, secrets: { CROFT_KIT_KEY: "sk_test" }, given: { limited: [{ n: 500 }] } });
+    expect(next.checks("limited").map((c) => [c.check, c.ok])).toEqual([["n <= 100", false]]);
+  });
+
   test("a name that was not set reads as not set after a build hid it", async () => {
     const root = makeProject({ "assets/a.ts": `import { ingest } from "@zabaca/croft";\nexport default ingest({ secrets: ["CROFT_KIT_UNSET"], async *rows() { yield [{ id: 1, set: "CROFT_KIT_UNSET" in process.env }]; } });\n` });
     const built = await build("a", { root, secrets: { CROFT_KIT_UNSET: "test" } });
