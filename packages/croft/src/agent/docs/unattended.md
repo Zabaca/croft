@@ -32,11 +32,12 @@ missing secret, an unreachable lake, a lock that stayed busy, a flag croft refus
 sends none.
 
 A good run that went on with older data posts one notice instead: an allowFailure source was down (croft docs
-SOURCE_FAILED), or a source, with or without allowFailure, is held for a long Retry-After or a spent request budget
-(croft docs HTTP_WAIT). It goes to the same address. It is not an alert: the run succeeded, pinged and ran "after". Its title begins
-"croft OK, old data:" (an alert's begins "croft:"), and its line says which source is old and since when. In JSON,
-"outcome" is "old_data" (an alert's is "failed") and "oldSources" is [{"asset", "loadedAt", "ageSeconds"}]. croft does
-not remember that it told you: while the source stays down, every run posts it again.
+SOURCE_FAILED), or a source (with or without allowFailure) or a transform is held for a long Retry-After or a spent
+request budget (croft docs HTTP_WAIT). It goes to the same address. It is not an alert: the run succeeded, pinged and
+ran "after". Its title begins "croft OK, old data:" (an alert's begins "croft:"), and its line says which source or
+transform is old and since when. In JSON, "outcome" is "old_data" (an alert's is "failed") and "oldSources" is
+[{"asset", "kind", "loadedAt", "ageSeconds"}]. croft does not remember that it told you: while it stays down or held,
+every run posts it again.
 
 - "webhookFormat": "json" (the default) posts what croft run --json prints, with "text" (one line), "project" and,
   with --job, "job". data.runId is null when there was no run.
@@ -49,9 +50,13 @@ not remember that it told you: while the source stays down, every run posts it a
 
 On Ctrl-C, SIGTERM or SIGHUP the run is stopped, recorded and alerted, and exits 130. A service manager that signals the
 whole process group is fine: repeats are ignored, and only a second Ctrl-C two seconds or more after the first signal
-ends croft at once, with no alert. After a stop a post gets one try of 5 s, so croft is done well within a 30 s stop
-grace (a secretsFrom command that must run for the address adds its own time). After SIGKILL nothing is sent, and a
-running after command is left running.
+ends croft at once, with no alert. A post sent after the stop gets one try of 5 s; one already on its way keeps its
+10 s, since it may arrive. So croft is done well within a 30 s stop grace (a secretsFrom command that must run for the
+address adds its own time). After SIGKILL nothing is sent, and a running after command is left running.
+
+A run killed while its after command runs (SIGKILL, that second Ctrl-C, the machine going down) stays "succeeded": only
+the missing ping tells at once. croft status and croft logs <runId> then say that the command never finished, once
+neither croft nor the command is running (the state folder has to have survived).
 
 ## The ping
 
@@ -67,11 +72,12 @@ is told:
 
   CROFT_RUN_ID         the run
   CROFT_JOB            --job's name, when there is one
-  CROFT_OLD_SOURCES    JSON: [{"asset", "loadedAt", "ageSeconds"}] of the sources that are old; [] when none
+  CROFT_OLD_SOURCES    JSON: [{"asset", "kind", "loadedAt", "ageSeconds"}] of what is old; [] when none
 
-Old are the allowFailure sources that failed and every source the run held (HTTP_WAIT). loadedAt and ageSeconds are
-null when no whole load is on record: the table is missing, or holds none or only part of one. A source the run did not
-select is not listed. Check CROFT_OLD_SOURCES before publishing what must not be old.
+Old are the allowFailure sources that failed, and every source and transform the run held (HTTP_WAIT). kind is
+"ingest" for a source and "transform" for a transform, whose loadedAt is when it was last built. loadedAt and
+ageSeconds are null when no whole load is on record: the table is missing, or holds none or only part of one. What the
+run did not select is not listed. Check CROFT_OLD_SOURCES before publishing what must not be old.
 
 ### What it is handed
 
@@ -79,8 +85,16 @@ Not croft's environment. It gets what a program needs to run (PATH, HOME, USER, 
 folders, SSL_CERT_FILE and the like), CROFT_ENV and croft's other settings that are no secret, and the names after.secrets
 lists, read from the shell, .env or secretsFrom. So a key croft cannot know by name (the one that opens your secret
 store, such as SOPS_AGE_KEY, or a CI token) does not reach it unless you list it. List any other variable it needs the
-same way (HTTPS_PROXY behind a proxy; a shared lake's reader logins if it runs croft query), or set a plain one in the
-command: ["env", "NODE_ENV=production", "bun", "scripts/publish.ts"].
+same way, and each listed name must be set. Ones that are easy to miss:
+
+  SSH_AUTH_SOCK, GIT_SSH_COMMAND                 a git push or a copy over SSH
+  GIT_SSL_CAINFO                                 git with your own certificate authority
+  HTTPS_PROXY, HTTP_PROXY, NO_PROXY              behind a proxy, in the case your machine sets them
+  a shared lake's reader logins                  if it runs croft query
+
+Or set a plain one in the command: ["env", "NODE_ENV=production", "bun", "scripts/publish.ts"]. Run by hand, the
+command has your shell's variables, so it can work there and fail here: _after.log of a failed one names what was left
+out.
 
 This is no sandbox: it runs as you, in your folder, and can read the files there, and a bun script loads the project's
 .env by itself. Add --no-env-file to the command to stop that.

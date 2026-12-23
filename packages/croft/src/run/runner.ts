@@ -1177,9 +1177,9 @@ async function runSteps(o: RunnerOptions): Promise<RunOutcome> {
             : `held: run ${leasedBy.get(asset)} holds it; it stays due`;
           skipped(step, held);
           // A wait that follows an allowed failure: the run still says how old the data in use is. An unattended run
-          // says it of every source it holds, on the HTTP_WAIT itself (run/unattended.ts oldSources).
+          // says it of every source and transform it holds, on the HTTP_WAIT itself (run/unattended.ts oldSources).
           const waiting = step.hold === "retry_after";
-          const listed = waiting && o.unattended === true && (step.kind === "rows" || step.kind === "file");
+          const listed = waiting && o.unattended === true;
           let state: LoadState | undefined;
           if (listed || (waiting && step.spec?.allowFailure)) {
             // Only what is said is at stake: each reader checks the table in its own attempt, so a busy file here is
@@ -1189,7 +1189,10 @@ async function runSteps(o: RunnerOptions): Promise<RunOutcome> {
             } catch {}
           }
           if (hp) {
-            const at = listed ? state?.kind === "good" ? lastGoodAt(state.loadedAt, project.timezone, clock()) : { loadedAt: null, ageSeconds: null } : null;
+            const at = listed ? {
+              kind: step.kind === "rows" || step.kind === "file" ? "ingest" : "transform",
+              ...(state?.kind === "good" ? lastGoodAt(state.loadedAt, project.timezone, clock()) : { loadedAt: null, ageSeconds: null }),
+            } : null;
             problems.push({ ...hp, asset: hp.asset ?? asset, runId, ...(at ? { details: { ...hp.details, ...at } } : {}) });
           }
           if (step.spec?.allowFailure && state?.kind === "good") sayOldData(asset, step.file, state.loadedAt);

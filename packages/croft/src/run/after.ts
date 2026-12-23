@@ -3,22 +3,93 @@
 // is stopped with it: at its time limit, or when croft is told to stop, the group gets SIGTERM, then SIGKILL after a
 // grace. Its output comes back line by line (stdout and stderr as they arrive) for the caller to redact and show, up
 // to AFTER_OUTPUT: a flood must neither fill the disk nor keep croft from its time limit.
+//
+// Its start is left in the run's log folder until its end is on record, so that one croft never saw finish (SIGKILL,
+// a second Ctrl-C, the machine going down) is told apart from one that went well (afterRecord).
 import { type ChildProcess, spawn } from "node:child_process";
-import { resolve } from "node:path";
+import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { join, resolve } from "node:path";
+import { problem } from "../core/errors.ts";
+import { bootId, currentIdentity, isAlive, type ProcessIdentity, procStart } from "../core/proc.ts";
 import type { Problem } from "../core/types.ts";
+import { commandText } from "../project/env.ts";
 
 /** The after command's output in the run's log folder. Its name starts with "_", which no asset name can. */
 export const AFTER_LOG_FILE = "_after.log";
+/** Who is running the after command, while it runs. */
+export const AFTER_STARTED_FILE = "_after.started";
 
 /** How much output is passed on as it comes. Past it only the last lines are, when the command ends. */
 export const AFTER_OUTPUT = { lines: 10_000, chars: 1024 * 1024 };
 const LAST_OUTPUT = { lines: 200, chars: 64 * 1024 };
 
 /** The problem a run's after command left on the run's record (runs.sqlite's summary), or null. */
-export function afterProblem(summary: unknown): Problem | null {
+function afterProblem(summary: unknown): Problem | null {
   const problems = (summary as { problems?: unknown } | null | undefined)?.problems;
   if (!Array.isArray(problems)) return null;
   return (problems as Problem[]).find((p) => (p.code === "AFTER_FAILED" || p.code === "INTERRUPTED") && Array.isArray(p.details?.command)) ?? null;
+}
+
+interface Started { command: string[]; croft: ProcessIdentity; child?: ProcessIdentity }
+
+/** Record, in the run's log folder, that this process starts `command` (already redacted). `child` adds the command's
+ *  own process, which outlives a killed croft; `clear` once its end is on record. */
+export function markAfterStarted(dir: string, command: string[]): { child(pid: number): void; clear(): void } {
+  const path = join(dir, AFTER_STARTED_FILE);
+  const record: Started = { command, croft: currentIdentity() };
+  const save = () => {
+    try {
+      mkdirSync(dir, { recursive: true });
+      writeFileSync(path, JSON.stringify(record), { mode: 0o600 });
+    } catch {
+      // As the log: the command and the run go on without it.
+    }
+  };
+  save();
+  return {
+    child(pid) {
+      const start = procStart(pid);
+      if (start === null) return;
+      record.child = { pid, procStart: start, bootId: bootId() };
+      save();
+    },
+    clear() {
+      try {
+        rmSync(path, { force: true });
+      } catch {
+        // Left behind, it says "never finished" of one that did: the safe way to be wrong.
+      }
+    },
+  };
+}
+
+function startedIn(dir: string): Started | null {
+  try {
+    return JSON.parse(readFileSync(join(dir, AFTER_STARTED_FILE), "utf8")) as Started;
+  } catch {
+    return null;
+  }
+}
+
+/** What became of a run's after command, from its log folder `dir` and its record; null when it ran none. `error`: why
+ *  it failed, which is what the record says, or that croft never saw it finish. */
+export function afterRecord(dir: string, runId: string, summary: unknown): { running: boolean; error: Problem | null } | null {
+  const recorded = afterProblem(summary);
+  if (recorded) return { running: false, error: recorded };
+  const left = startedIn(dir);
+  if (!left) return existsSync(join(dir, AFTER_LOG_FILE)) ? { running: false, error: null } : null;
+  // Still at work: croft is, or the command it left behind.
+  if (isAlive(left.croft) || (left.child && isAlive(left.child))) return { running: true, error: null };
+  return {
+    running: false,
+    error: problem("AFTER_FAILED", {
+      message: `the after command (${commandText(left.command)}) never finished as far as croft saw: croft was killed, or the machine went down, while it ran`,
+      hint: "what it publishes may be out in part, or not at all: check, then run the job again",
+      runId,
+      fix: { kind: "manual", description: "check what the after command published, then run the job again" },
+      details: { command: left.command, reason: "never_finished" },
+    }),
+  };
 }
 
 function capped(onLine: (line: string) => void) {
@@ -59,6 +130,8 @@ export interface AfterInput {
   /** Aborted: stop the command (SIGINT, SIGTERM or SIGHUP reached croft). */
   signal?: AbortSignal;
   onLine: (line: string) => void;
+  /** Told the command's process id once it runs. */
+  onStart?: (pid: number) => void;
   /** Between SIGTERM and SIGKILL (default 5 s: a container is killed 30 s after it is asked to stop). */
   graceMs?: number;
 }
@@ -89,6 +162,7 @@ export async function runAfter(i: AfterInput): Promise<AfterOutcome> {
     return notStarted((e as Error).message);
   }
 
+  if (child.pid !== undefined) i.onStart?.(child.pid);
   const output = capped(i.onLine);
   const partial: (() => void)[] = [];
   const drained = Promise.all([child.stdout, child.stderr].map((stream) => new Promise<void>((done) => {

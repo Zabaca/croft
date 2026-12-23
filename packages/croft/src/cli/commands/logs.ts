@@ -17,7 +17,7 @@ import { DEFAULT_TAIL_LINES, follow, logDir, logPath, tail } from "../../history
 import { FAILED_STATUSES, isRunId, type RunRecord, type RunsDb, type StepRecord } from "../../history/runs-db.ts";
 import { NAME_PATTERN } from "../../project/discover.ts";
 import type { Project } from "../../project/root.ts";
-import { AFTER_LOG_FILE, afterProblem } from "../../run/after.ts";
+import { AFTER_LOG_FILE, afterRecord } from "../../run/after.ts";
 import { usingLastGoodOf } from "../../run/last-good.ts";
 import type { CommandImpl, Ctx } from "../command.ts";
 import { formatCount, formatDuration, formatProblem } from "../render.ts";
@@ -163,8 +163,9 @@ function stepLog(ctx: Ctx, project: Project, s: StepRecord, dead: Set<string>, l
 /** What the run's after command said, when it ran one; with --failed, only when it failed. */
 function afterLog(ctx: Ctx, project: Project, run: RunRecord | null, failed: boolean, lines: number): AfterLog | null {
   if (!run) return null;
-  const error = afterProblem(run.summary);
-  const path = join(logDir(project.paths.stateDir, run.id), AFTER_LOG_FILE);
+  const dir = logDir(project.paths.stateDir, run.id);
+  const error = afterRecord(dir, run.id, run.summary)?.error ?? null;
+  const path = join(dir, AFTER_LOG_FILE);
   const t = tail(path, lines, { redact: (x) => ctx.env.redact(x) });
   if (!error && (failed || !t.exists)) return null;
   return { runId: run.id, log: t.exists ? shown(project, path) : null, lines: t.lines, truncated: t.truncated, error: error ? ctx.env.redactDeep(error) : null };
