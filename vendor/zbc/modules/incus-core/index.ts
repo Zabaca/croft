@@ -1,12 +1,12 @@
 import { z } from 'zod'
 import { type ExecOptions, exec } from '../host-exec'
 
-// incus-core — one door to the incus daemon, for the modules that declare its
+// incus-core: one door to the incus daemon, for the modules that declare its
 // server-side state.
 //
 // Every module that reaches the daemon needs the same two lines: an `incus`
 // invocation with a timeout, and a JSON list read back from it. Written out per
-// module that drifts into a bug rather than merely duplicating — because the
+// module that drifts into a bug rather than merely duplicating, because the
 // `sudo` prefix is a decision about how this repo reaches the daemon, not a
 // coincidence of two modules needing the same wrapper, and there is a second
 // form of it where the prefix becomes `incus --project <p>` and `sudo`
@@ -14,7 +14,7 @@ import { type ExecOptions, exec } from '../host-exec'
 // One place to add that is the point.
 //
 // Same shape as `provision-core`: a directory under `modules/` that is not
-// itself a module. Note what is NOT here — nothing in zbc converges the daemon
+// itself a module. Note what is NOT here: nothing in zbc converges the daemon
 // itself. There is no module to enable the network listener, create a project,
 // or add client-certificate trust, so a `target` naming a remote assumes a
 // daemon someone configured by hand.
@@ -42,7 +42,7 @@ import { type ExecOptions, exec } from '../host-exec'
 export const INCUS_TIMEOUT_MS = 60_000
 
 /**
- * What a plain incus name looks like — a project, a trust entry, an instance.
+ * What a plain incus name looks like: a project, a trust entry, an instance.
  *
  * One copy rather than one per module: every name matched by it is interpolated
  * into an `incus` command built here, so this is a decision about what this
@@ -55,14 +55,14 @@ export const PLAIN_INCUS_NAME = /^[a-z0-9][a-z0-9-]*$/
  * Which incus daemon a command is addressed to, and which project inside it.
  *
  * Absent means the local unix socket and whatever project that endpoint calls
- * default — which is what every declaration in this repo says today, and the
+ * default, which is what every declaration in this repo says today, and the
  * reason the two renderers below are written so that an absent target changes
  * no byte of the command line.
  */
 export interface IncusTarget {
   /** A configured incus remote, e.g. `build-host`. Absent means the local socket. */
   remote?: string
-  /** An incus project, e.g. `zabaca`. Absent means the endpoint's default. */
+  /** An incus project, e.g. `tenant`. Absent means the endpoint's default. */
   project?: string
 }
 
@@ -77,20 +77,20 @@ export const incusTargetSchema = z.object({
 })
 
 /**
- * The `incus` invocation for a target — everything up to the subcommand.
+ * The `incus` invocation for a target: everything up to the subcommand.
  *
  * **`sudo` is a substitution, not decoration.** It is here because the local
  * socket is `root:incus-admin` and the user an apply runs as is in neither
  * group (measured 2026-08-18: `incus version` unprivileged says "Server version:
  * unreachable", `sudo incus version` says 6.0.0). A remote endpoint is TLS and
  * authenticates as whoever holds the client certificate, so `sudo` there is not
- * merely unnecessary — it would elevate to a *local* root that has nothing to
+ * merely unnecessary: it would elevate to a *local* root that has nothing to
  * do with the identity the remote authorises. It would also work by accident on
  * this box, where sudo is passwordless, and fail everywhere else.
  *
  * `--project` is decided separately and by `project` alone, because it scopes
- * what an endpoint shows rather than which socket is opened. Foundry converging
- * its own guest inside `zabaca` would be local, projected, and still root.
+ * what an endpoint shows rather than which socket is opened. A host converging
+ * its own guest inside `tenant` would be local, projected, and still root.
  */
 export function incusCommand(target?: IncusTarget): string {
   return [
@@ -106,11 +106,11 @@ export function incusCommand(target?: IncusTarget): string {
  * a remote.
  *
  * The invocation above is not enough on its own, and the gap is silent: an
- * unqualified name means the *default* remote, so `incus --project zabaca start
- * dev-ws` is a well-formed command that acts on the local daemon and
+ * unqualified name means the *default* remote, so `incus --project tenant start
+ * dev-box` is a well-formed command that acts on the local daemon and
  * reports success. Every call site that names a guest goes through here.
  *
- * With an empty name it is the bare scope — `build-host:` — which is the form
+ * With an empty name it is the bare scope (`build-host:`), which is the form
  * `incus list <remote>:` takes, and empty locally so the caller drops it.
  */
 export function guestRef(target: IncusTarget | undefined, name: string): string {
@@ -122,8 +122,8 @@ export function guestRef(target: IncusTarget | undefined, name: string): string 
  * non-zero exit.
  *
  * Local by construction and deliberately not target-aware: the three modules
- * that use it converge the *substrate* — the listener, the projects, the trust
- * entries — which stay the operator's own and which by definition run
+ * that use it converge the *substrate* (the listener, the projects, the trust
+ * entries), which stay the operator's own and which by definition run
  * on the box holding the socket. `vm` and `vm-provision` are the guest-facing
  * pair and they take a target; they build their own runner on the two
  * renderers above rather than calling this one, and `vm`'s header says why.
@@ -138,7 +138,7 @@ export function incus(args: string, options?: ExecOptions): string {
  *
  * Unparseable output is an error rather than an empty list. Reading it as "there
  * is nothing there" is how a module creates a project that already exists, or
- * issues a second credential for an identity that already holds one — the same
+ * issues a second credential for an identity that already holds one, the same
  * failure `parseServeStatus` refuses one module over. `null` is the exception,
  * because incus genuinely prints it for an empty result in some versions, and it
  * means the list is empty rather than that the read failed.
@@ -174,9 +174,9 @@ export function incusJson<T>(args: string, options?: ExecOptions): T {
  * from the machine: `H` is hours and `m` is *months*, so `1h` and `1M` are both
  * things a reader would write meaning something else.
  *
- * Two callers need it in opposite directions — one refuses a declaration the
+ * Two callers need it in opposite directions (one refuses a declaration the
  * daemon would reject, the other refuses to issue against a daemon whose expiry
- * is not a real one — so it lives here rather than being written twice.
+ * is not a real one), so it lives here rather than being written twice.
  */
 export const EXPIRY_EXPRESSION = /^(\d+)(S|M|H|d|w|m|y)$/
 
@@ -184,7 +184,7 @@ export const EXPIRY_EXPRESSION = /^(\d+)(S|M|H|d|w|m|y)$/
  * Whether what the daemon reports for an expiry key is a real deadline.
  *
  * Empty is what `core.remote_token_expiry` prints when nothing has set it, and
- * incus's own default for that key is documented as "no expiry" — so absent,
+ * incus's own default for that key is documented as "no expiry", so absent,
  * blank and whitespace all mean *tokens never die*, which is the state the
  * enrolment path refuses to issue into. A zero count is refused for the same
  * reason from the other end: `0H` parses, and it is not an expiry policy, it is

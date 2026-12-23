@@ -8,7 +8,7 @@ import { gcpServiceAccountModule } from './index'
  *
  * They call the REAL `apply`/`destroy`/`ready.probe` through a `createTestContext`
  * over a stubbed `globalThis.fetch` that implements the IAM endpoints from
- * declarative per-test state — the pattern `cloudflare-token` established. Every
+ * declarative per-test state, the pattern `cloudflare-token` established. Every
  * call is recorded, so the assertions are about what actually reached Google.
  */
 
@@ -89,7 +89,7 @@ function installFetchStub(state: StubState): { calls: RecordedCall[]; state: Stu
     calls.push(call)
 
     if (url.startsWith('https://oauth2.googleapis.com/token')) {
-      // The assertion carries the client_email of whoever is authenticating —
+      // The assertion carries the client_email of whoever is authenticating,
       // which is how a test can refuse the MINTED key while the bootstrap key
       // still works.
       const assertion = new URLSearchParams(init?.body as string).get('assertion') ?? ''
@@ -229,7 +229,7 @@ test('creates the service account when absent and mints a key for this apply', a
 test('mints a new key on every apply and prunes to maxKeys, oldest first', async () => {
   const { calls, state } = installFetchStub({
     accounts: existingAccount('Scheduler'),
-    // Two keys already there: one from the last apply, one older still — plus a
+    // Two keys already there: one from the last apply, one older still, plus a
     // system-managed key IAM will not let anyone delete.
     keys: [
       userKey('old', '2025-01-01T00:00:00Z'),
@@ -252,7 +252,7 @@ test('mints a new key on every apply and prunes to maxKeys, oldest first', async
 
   // maxKeys: 2 leaves room for the key about to be minted, so each apply drops
   // exactly one: the first saw {old, previous} and dropped `old`, the second saw
-  // {previous, minted-1} and dropped `previous` — oldest first, so the key the
+  // {previous, minted-1} and dropped `previous`: oldest first, so the key the
   // previous apply handed out survives a full cycle. The system-managed key is
   // never a candidate.
   const deleted = calls
@@ -290,7 +290,7 @@ test('converges a drifted display name with the mask IAM reads', async () => {
 
 test('retries the keys endpoint while a just-created account 404s it', async () => {
   const stub = installFetchStub({ keysListStatus: 404 })
-  // The window ceo and foothill each hand-rolled a retry loop around — it is
+  // The window two projects each hand-rolled a retry loop around: it is
   // inside apply, before `ready` is ever consulted.
   setTimeout(() => {
     stub.state.keysListStatus = undefined
@@ -333,7 +333,7 @@ test('readiness holds until the minted key can obtain a token', async () => {
   if (!probe) throw new Error('gcp-service-account must declare a readiness probe')
 
   const outputs = await gcpServiceAccountModule.apply(config, ctx())
-  // What a dependent does with these outputs is authenticate AS the account —
+  // What a dependent does with these outputs is authenticate AS the account,
   // and a key is not live at the token endpoint the instant IAM hands it over.
   await expect(probe(outputs, config, ctx())).rejects.toThrow(/token grant refused/)
 

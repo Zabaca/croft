@@ -5,10 +5,10 @@ import { cloudflareZoneModule } from './index'
  * End-to-end tests for the cloudflare-zone module, at the provisioning seam:
  * given a declared zone and a recorded API surface, the right calls are made.
  *
- * Same pattern as `vendor/zbc/modules/cloudflare-token/index.test.ts` — the
+ * Same pattern as `vendor/zbc/modules/cloudflare-token/index.test.ts`: the
  * REAL `apply` runs against a stubbed `globalThis.fetch`. The difference is
  * that this stub is a tiny in-memory Cloudflare DNS: POST/PATCH/DELETE mutate
- * its record store. That is what makes the no-op assertion honest — apply
+ * its record store. That is what makes the no-op assertion honest: apply
  * twice against one stub and the second pass sees the world the first pass
  * left behind, so "zero mutating calls" means the converge really settled.
  *
@@ -31,6 +31,7 @@ interface CfRecord {
   ttl: number
   proxied?: boolean
   priority?: number
+  data?: Record<string, unknown>
 }
 
 interface CfSetting {
@@ -40,8 +41,8 @@ interface CfSetting {
 }
 
 interface StubState {
-  /** zone name → the zone as the API would report it. */
-  zones?: Record<string, { id: string; accountId: string; nameServers?: string[] }>
+  /** zone name → the zone as the API would report it. `POST /zones` adds to it. */
+  zones?: Record<string, { id: string; accountId: string; nameServers?: string[]; status?: string }>
   /** zone id → its records. Mutated in place by POST/PATCH/DELETE. */
   records?: Record<string, CfRecord[]>
   /** zone id → its settings, as `GET /zones/:id/settings` reports them. */
@@ -50,8 +51,31 @@ interface StubState {
   override?: (method: string, url: string) => unknown | undefined
 }
 
+/**
+ * What Cloudflare stores for a written SRV, as read back live on 2026-09-30:
+ * `content` is `weight port target` with no priority, and priority is a field
+ * of its own. The write sends only `data`; the stub derives the rest the same
+ * way, so a second apply compares against the shape the real API returns.
+ */
+function srvFields(data: Record<string, unknown>): Partial<CfRecord> {
+  return {
+    content: `${data.weight} ${data.port} ${data.target}`,
+    priority: data.priority as number,
+    data,
+  }
+}
+
 const realFetch = globalThis.fetch
 const MUTATING = new Set(['POST', 'PUT', 'PATCH', 'DELETE'])
+
+/** A stub zone as `GET /zones` and `POST /zones` report it. */
+const zoneView = (name: string, zone: NonNullable<StubState['zones']>[string]) => ({
+  id: zone.id,
+  name,
+  status: zone.status ?? 'active',
+  account: { id: zone.accountId },
+  name_servers: zone.nameServers ?? ['ns1.example', 'ns2.example'],
+})
 
 function installFetchStub(state: StubState): { calls: RecordedCall[]; state: StubState } {
   const calls: RecordedCall[] = []
@@ -83,20 +107,19 @@ function installFetchStub(state: StubState): { calls: RecordedCall[]; state: Stu
     if (method === 'GET' && path === '/client/v4/zones') {
       const name = u.searchParams.get('name') ?? ''
       const zone = state.zones?.[name]
-      return respond(
-        envelope(
-          zone
-            ? [
-                {
-                  id: zone.id,
-                  name,
-                  account: { id: zone.accountId },
-                  name_servers: zone.nameServers ?? ['ns1.example', 'ns2.example'],
-                },
-              ]
-            : [],
-        ),
-      )
+      return respond(envelope(zone ? [zoneView(name, zone)] : []))
+    }
+    if (method === 'POST' && path === '/client/v4/zones') {
+      // A new zone, as Cloudflare answers it: pending, with its own pair.
+      const body = call.body as { name: string; account: { id: string } }
+      const zone = {
+        id: `zone-created-${nextId++}`,
+        accountId: body.account.id,
+        nameServers: ['ana.ns.cloudflare.com', 'bob.ns.cloudflare.com'],
+        status: 'pending',
+      }
+      state.zones = { ...state.zones, [body.name]: zone }
+      return respond(envelope(zoneView(body.name, zone)))
     }
 
     const listMatch = /^\/client\/v4\/zones\/([^/]+)\/dns_records$/.exec(path)
@@ -120,6 +143,7 @@ function installFetchStub(state: StubState): { calls: RecordedCall[]; state: Stu
         ttl: Number(body.ttl ?? 1),
         proxied: body.proxied as boolean | undefined,
         priority: body.priority as number | undefined,
+        ...(body.data ? srvFields(body.data as Record<string, unknown>) : {}),
       }
       state.records ??= {}
       ;(state.records[zoneId] ??= []).push(created)
@@ -148,6 +172,7 @@ function installFetchStub(state: StubState): { calls: RecordedCall[]; state: Stu
           ttl: Number(body.ttl ?? list[index]!.ttl),
           proxied: 'proxied' in body ? (body.proxied as boolean) : list[index]!.proxied,
           priority: 'priority' in body ? (body.priority as number) : list[index]!.priority,
+          ...(body.data ? srvFields(body.data as Record<string, unknown>) : {}),
         }
         list[index] = updated
         return respond(envelope(updated))
@@ -251,7 +276,7 @@ async function captureLog(fn: () => Promise<unknown>): Promise<string> {
 const APEX_AAAA = { type: 'AAAA', name: '@', content: '100::', proxied: true }
 const WWW_AAAA = { type: 'AAAA', name: 'www', content: '100::', proxied: true }
 
-describe('cloudflare-zone apply — create path', () => {
+describe('cloudflare-zone apply: create path', () => {
   test('declared records absent from the zone are created, and nothing else is called', async () => {
     const { result, error, calls } = await runApply({
       config: {
@@ -286,7 +311,7 @@ describe('cloudflare-zone apply — create path', () => {
       ttl: 1,
       proxied: true,
     })
-    // A TXT record must not carry `proxied` at all — Cloudflare has no such
+    // A TXT record must not carry `proxied` at all: Cloudflare has no such
     // concept for it, and sending `false` would look like a deliberate choice.
     expect(posts[2]!.body).toEqual({
       type: 'TXT',
@@ -321,7 +346,7 @@ describe('cloudflare-zone apply — create path', () => {
   })
 })
 
-describe('cloudflare-zone apply — the no-op criterion', () => {
+describe('cloudflare-zone apply: the no-op criterion', () => {
   test('a second converge with no changes issues ZERO mutating calls and reports no drift', async () => {
     const stub = installFetchStub({ zones: ZONES, records: { 'zone-1': [] } })
     const config = {
@@ -351,7 +376,7 @@ describe('cloudflare-zone apply — the no-op criterion', () => {
   })
 })
 
-describe('cloudflare-zone apply — updates, not delete-then-create', () => {
+describe('cloudflare-zone apply: updates, not delete-then-create', () => {
   test('a changed record value produces a PATCH on the same record id', async () => {
     const { error, calls, result } = await runApply({
       config: { records: [{ type: 'A', name: 'www', content: '203.0.113.9', proxied: true }] },
@@ -430,7 +455,7 @@ describe('cloudflare-zone apply — updates, not delete-then-create', () => {
   })
 })
 
-describe('cloudflare-zone apply — drift and deletion gating', () => {
+describe('cloudflare-zone apply: drift and deletion gating', () => {
   const strayState = (): StubState => ({
     zones: ZONES,
     records: {
@@ -486,7 +511,7 @@ describe('cloudflare-zone apply — drift and deletion gating', () => {
   })
 })
 
-describe('cloudflare-zone apply — email-provisioned records are never deleted', () => {
+describe('cloudflare-zone apply: email-provisioned records are never deleted', () => {
   // Exactly what `vendor/zbc/modules/cloudflare-email` provisions server-side
   // when a domain is onboarded for sending. None of it is declared here, and
   // an authoritative zone module that deleted undeclared records would take
@@ -570,7 +595,7 @@ describe('cloudflare-zone apply — email-provisioned records are never deleted'
       'rec-spf',
     ])
     expect(result?.emailProvisioned).toHaveLength(6)
-    // The email records are not even reported as drift — they have an owner,
+    // The email records are not even reported as drift: they have an owner,
     // it is just not this module. Only the genuinely stray record is.
     expect(result?.undeclared).toEqual(['A x.example.test -> 198.51.100.7'])
   })
@@ -625,7 +650,7 @@ describe('cloudflare-zone apply — email-provisioned records are never deleted'
   })
 })
 
-describe('cloudflare-zone configSchema — `proxied` is required, and only where it means something', () => {
+describe('cloudflare-zone configSchema: `proxied` is required, and only where it means something', () => {
   for (const type of ['A', 'AAAA', 'CNAME'] as const) {
     test(`${type} without \`proxied\` is rejected`, () => {
       expect(() =>
@@ -640,7 +665,7 @@ describe('cloudflare-zone configSchema — `proxied` is required, and only where
     })
   }
 
-  test('TXT with `proxied` is rejected — the flag has no meaning there', () => {
+  test('TXT with `proxied` is rejected: the flag has no meaning there', () => {
     expect(() =>
       parseConfig({ records: [{ type: 'TXT', name: '@', content: 'hi', proxied: true }] }),
     ).toThrow()
@@ -661,7 +686,7 @@ describe('cloudflare-zone configSchema — `proxied` is required, and only where
   })
 })
 
-describe('cloudflare-zone apply — hard errors are fail-fast', () => {
+describe('cloudflare-zone apply: hard errors are fail-fast', () => {
   test('the token reference must resolve; a bad one throws before any call', async () => {
     const stub = installFetchStub({ zones: ZONES })
     const { error } = await runApply({ imports: {}, stub })
@@ -680,7 +705,7 @@ describe('cloudflare-zone apply — hard errors are fail-fast', () => {
     expect(mutations(calls)).toHaveLength(0)
   })
 
-  test('a zone owned by another account is refused — zones are per account', async () => {
+  test('a zone owned by another account is refused: zones are per account', async () => {
     const { error, calls } = await runApply({
       config: { accountId: 'acct-other' },
       state: { zones: ZONES },
@@ -707,7 +732,121 @@ describe('cloudflare-zone apply — hard errors are fail-fast', () => {
   })
 })
 
-describe('cloudflare-zone apply — zone settings', () => {
+const isZoneCreate = (c: RecordedCall) => c.method === 'POST' && c.url.endsWith('/zones')
+
+describe('cloudflare-zone apply: creating the zone', () => {
+  const NEW = 'new-client.test'
+
+  test('with createIfAbsent false (the default) an absent zone is an error naming the key, and nothing is created', async () => {
+    const { error, calls } = await runApply({ config: { zone: NEW }, state: { zones: {} } })
+    expect(error?.message).toContain(NEW)
+    expect(error?.message).toContain('createIfAbsent')
+    expect(mutations(calls)).toHaveLength(0)
+  })
+
+  test('with createIfAbsent true an absent zone is created in the declared account, then its records', async () => {
+    const { result, error, calls } = await runApply({
+      config: { zone: NEW, createIfAbsent: true, records: [APEX_AAAA] },
+      state: { zones: {} },
+    })
+    expect(error).toBeUndefined()
+    const posts = byMethod(calls, 'POST')
+    expect(posts).toHaveLength(2)
+    expect(posts[0]!.url).toBe('https://api.cloudflare.com/client/v4/zones')
+    expect(posts[0]!.body).toEqual({ name: NEW, account: { id: 'acct-1' }, type: 'full' })
+    // The record lands in the zone just created.
+    expect(posts[1]!.url).toMatch(/\/zones\/zone-created-\d+\/dns_records$/)
+    expect(result!.zoneCreated).toBe(true)
+    expect(result!.zoneStatus).toBe('pending')
+    expect(result!.nameServers).toEqual(['ana.ns.cloudflare.com', 'bob.ns.cloudflare.com'])
+  })
+
+  test('the apply after the creating one finds the zone and mutates nothing', async () => {
+    const stub = installFetchStub({ zones: {} })
+    const config = { zone: NEW, createIfAbsent: true, records: [APEX_AAAA] }
+    const first = await runApply({ config, stub })
+    expect(first.error).toBeUndefined()
+    const second = await runApply({ config, stub })
+    expect(second.error).toBeUndefined()
+    expect(mutations(second.calls)).toHaveLength(0)
+    expect(second.result!.zoneCreated).toBe(false)
+    expect(second.result!.zoneId).toBe(first.result!.zoneId)
+  })
+
+  test('a zone that already exists is never created, whatever createIfAbsent says', async () => {
+    const { result, error, calls } = await runApply({ config: { createIfAbsent: true } })
+    expect(error).toBeUndefined()
+    expect(calls.filter(isZoneCreate)).toHaveLength(0)
+    expect(result!.zoneCreated).toBe(false)
+    expect(result!.zoneStatus).toBe('active')
+  })
+
+  test('a zone in another account is refused before any create, even with createIfAbsent', async () => {
+    const { error, calls } = await runApply({
+      config: { accountId: 'acct-other', createIfAbsent: true },
+      state: { zones: ZONES },
+    })
+    expect(error?.message).toContain('acct-other')
+    expect(mutations(calls)).toHaveLength(0)
+  })
+
+  test('a refused create says the zone may exist where the token cannot read it, and writes no record', async () => {
+    const { error, calls } = await runApply({
+      config: { zone: NEW, createIfAbsent: true, records: [APEX_AAAA] },
+      state: {
+        zones: {},
+        override: (method, url) =>
+          method === 'POST' && url.endsWith('/zones')
+            ? {
+                success: false,
+                errors: [{ code: 1061, message: `${NEW} already exists` }],
+                result: null,
+              }
+            : undefined,
+      },
+    })
+    expect(error?.message).toContain('already exists')
+    expect(error?.message).toContain('Zone Read')
+    expect(calls.filter((c) => c.url.includes('/dns_records'))).toHaveLength(0)
+  })
+
+  test('every apply prints the nameservers and status; only a pending zone points at the registrar', async () => {
+    const pending = await captureLog(() =>
+      runApply({ config: { zone: NEW, createIfAbsent: true }, state: { zones: {} } }),
+    )
+    expect(pending).toContain(`Created zone ${NEW}`)
+    expect(pending).toContain('Nameservers (pending): ana.ns.cloudflare.com, bob.ns.cloudflare.com')
+    expect(pending).toContain('registrar')
+    const active = await captureLog(() => runApply({}))
+    expect(active).toContain('Nameservers (active): ns1.example, ns2.example')
+    expect(active).not.toContain('registrar')
+  })
+
+  test('an apply that creates the zone and then refuses still printed the pair, and says the zone exists', async () => {
+    let outcome: Awaited<ReturnType<typeof runApply>> | undefined
+    // The new zone reports no settings, so the declared one is refused in the
+    // plan, after the create and before any record is written.
+    const log = await captureLog(async () => {
+      outcome = await runApply({
+        config: {
+          zone: NEW,
+          createIfAbsent: true,
+          records: [APEX_AAAA],
+          settings: { always_use_https: 'on' },
+        },
+        state: { zones: {} },
+      })
+    })
+    expect(outcome!.error?.message).toContain('created the zone itself (pending)')
+    expect(outcome!.error?.message).not.toContain('exactly as the last apply left it')
+    expect(log).toContain('Nameservers (pending): ana.ns.cloudflare.com, bob.ns.cloudflare.com')
+    expect(
+      outcome!.calls.filter((c) => c.url.includes('/dns_records') && c.method === 'POST'),
+    ).toHaveLength(0)
+  })
+})
+
+describe('cloudflare-zone apply: zone settings', () => {
   const insecure = (): StubState => ({
     zones: ZONES,
     records: { 'zone-1': [] },
@@ -757,7 +896,7 @@ describe('cloudflare-zone apply — zone settings', () => {
     })
     expect(error?.message).toContain('min_tls_version')
     expect(error?.message).toContain('editable')
-    // Nothing was written — not the setting that WAS editable, and not the record.
+    // Nothing was written: not the setting that WAS editable, and not the record.
     expect(mutations(calls)).toHaveLength(0)
   })
 
@@ -818,5 +957,179 @@ describe('cloudflare-zone apply — zone settings', () => {
     expect(error).toBeUndefined()
     expect(result!.settingsChanged).toEqual(['always_use_https: off => on'])
     expect(result!.changed).toBe(true)
+  })
+})
+
+/**
+ * The record Outlook uses to find a mail server, as a client zone carries it.
+ * `liveAutodiscover` is that record exactly as `GET /dns_records` returned it
+ * on 2026-09-30: the dashboard shows `10 10 443 target`, the API's `content`
+ * drops the priority and reports it beside.
+ */
+const AUTODISCOVER = {
+  type: 'SRV',
+  name: '_autodiscover._tcp',
+  priority: 10,
+  weight: 10,
+  port: 443,
+  target: 'autodiscover.hostingplatform.com',
+}
+const liveAutodiscover = (overrides: Partial<CfRecord> = {}): CfRecord => ({
+  id: 'rec-srv',
+  type: 'SRV',
+  name: `_autodiscover._tcp.${ZONE}`,
+  content: '10 443 autodiscover.hostingplatform.com',
+  priority: 10,
+  data: { port: 443, priority: 10, target: 'autodiscover.hostingplatform.com', weight: 10 },
+  ttl: 1,
+  proxied: false,
+  ...overrides,
+})
+
+describe('cloudflare-zone configSchema: SRV', () => {
+  test('a complete SRV parses, with the automatic TTL by default', () => {
+    const config = parseConfig({ records: [AUTODISCOVER] })
+    expect(config.records[0]).toEqual({ ...AUTODISCOVER, ttl: 1 } as never)
+  })
+
+  test('SRV with `proxied` is rejected; an SRV cannot pass through the proxy', () => {
+    expect(() => parseConfig({ records: [{ ...AUTODISCOVER, proxied: false }] })).toThrow()
+  })
+
+  test('SRV with a `content` string is rejected; its fields are declared one by one', () => {
+    expect(() =>
+      parseConfig({
+        records: [{ ...AUTODISCOVER, content: '10 10 443 autodiscover.hostingplatform.com' }],
+      }),
+    ).toThrow()
+  })
+
+  for (const field of ['priority', 'weight', 'port', 'target'] as const) {
+    test(`SRV without \`${field}\` is rejected`, () => {
+      const { [field]: _, ...rest } = AUTODISCOVER
+      expect(() => parseConfig({ records: [rest] })).toThrow()
+    })
+  }
+
+  for (const field of ['priority', 'weight', 'port'] as const) {
+    for (const value of [-1, 65536, 1.5]) {
+      test(`SRV with ${field} ${value} is rejected`, () => {
+        expect(() => parseConfig({ records: [{ ...AUTODISCOVER, [field]: value }] })).toThrow()
+      })
+    }
+  }
+})
+
+describe('cloudflare-zone apply: SRV', () => {
+  test('a declared SRV is created from `data`, not `content`', async () => {
+    const { error, calls } = await runApply({
+      config: { records: [AUTODISCOVER] },
+      state: { records: { 'zone-1': [] } },
+    })
+    expect(error).toBeUndefined()
+    const posts = byMethod(calls, 'POST')
+    expect(posts).toHaveLength(1)
+    // No `content` (Cloudflare derives it), no `proxied`, no top-level priority.
+    expect(posts[0]!.body).toEqual({
+      type: 'SRV',
+      name: '_autodiscover._tcp.example.test',
+      ttl: 1,
+      data: { priority: 10, weight: 10, port: 443, target: 'autodiscover.hostingplatform.com' },
+    })
+  })
+
+  test('a second converge over a created SRV issues ZERO mutating calls', async () => {
+    const stub = installFetchStub({ zones: ZONES, records: { 'zone-1': [] } })
+    const first = await runApply({ config: { records: [AUTODISCOVER] }, stub })
+    expect(mutations(first.calls)).toHaveLength(1)
+    const second = await runApply({ config: { records: [AUTODISCOVER] }, stub })
+    expect(second.error).toBeUndefined()
+    expect(mutations(second.calls)).toHaveLength(0)
+    expect(second.result?.changed).toBe(false)
+  })
+
+  // The adoption case: the record already exists, and declaring it must be a
+  // no-op however Cloudflare or the operator spelled the target.
+  const spellings: Array<[string, { live: string; declared: string }]> = [
+    [
+      'as the API returns it',
+      { live: 'autodiscover.hostingplatform.com', declared: 'autodiscover.hostingplatform.com' },
+    ],
+    [
+      'with a trailing dot live',
+      { live: 'autodiscover.hostingplatform.com.', declared: 'autodiscover.hostingplatform.com' },
+    ],
+    [
+      'with a trailing dot declared',
+      { live: 'autodiscover.hostingplatform.com', declared: 'autodiscover.hostingplatform.com.' },
+    ],
+    [
+      'uppercased live',
+      { live: 'AutoDiscover.HostingPlatform.com', declared: 'autodiscover.hostingplatform.com' },
+    ],
+    [
+      'uppercased declared',
+      { live: 'autodiscover.hostingplatform.com', declared: 'AUTODISCOVER.HOSTINGPLATFORM.COM' },
+    ],
+  ]
+  for (const [label, { live, declared }] of spellings) {
+    test(`declaring the live SRV ${label} converges with ZERO mutating calls`, async () => {
+      const { result, error, calls } = await runApply({
+        config: { records: [{ ...AUTODISCOVER, target: declared }] },
+        state: { records: { 'zone-1': [liveAutodiscover({ content: `10 443 ${live}` })] } },
+      })
+      expect(error).toBeUndefined()
+      expect(mutations(calls)).toHaveLength(0)
+      expect(result?.changed).toBe(false)
+      expect(result?.undeclared).toEqual([])
+    })
+  }
+
+  // Priority is the case most likely to be missed: it is not in `content`.
+  for (const change of [{ port: 8443 }, { weight: 20 }, { priority: 0 }]) {
+    const [field, value] = Object.entries(change)[0]!
+    test(`a changed ${field} is a PATCH on the same record id, and then settles`, async () => {
+      const stub = installFetchStub({ zones: ZONES, records: { 'zone-1': [liveAutodiscover()] } })
+      const wanted = { ...AUTODISCOVER, ...change }
+      const { result, error, calls } = await runApply({ config: { records: [wanted] }, stub })
+      expect(error).toBeUndefined()
+      const patches = byMethod(calls, 'PATCH')
+      expect(patches).toHaveLength(1)
+      expect(patches[0]!.url).toContain('/dns_records/rec-srv')
+      expect((patches[0]!.body as { data: Record<string, unknown> }).data).toEqual({
+        priority: wanted.priority,
+        weight: wanted.weight,
+        port: wanted.port,
+        target: wanted.target,
+      })
+      expect((patches[0]!.body as { data: Record<string, unknown> }).data[field]).toBe(value)
+      expect(byMethod(calls, 'POST')).toHaveLength(0)
+      expect(byMethod(calls, 'DELETE')).toHaveLength(0)
+      expect(result?.updated).toBe(1)
+
+      const again = await runApply({ config: { records: [wanted] }, stub })
+      expect(mutations(again.calls)).toHaveLength(0)
+    })
+  }
+
+  test('an undeclared SRV is drift, printed with all four numbers, and not email-provisioned', async () => {
+    const stub = installFetchStub({ zones: ZONES, records: { 'zone-1': [liveAutodiscover()] } })
+    const { result, error } = await runApply({ config: { records: [] }, stub })
+    expect(error).toBeUndefined()
+    expect(result?.undeclared).toEqual([
+      'SRV _autodiscover._tcp.example.test -> 10 10 443 autodiscover.hostingplatform.com',
+    ])
+    expect(result?.emailProvisioned).toEqual([])
+    expect(byMethod(stub.calls, 'DELETE')).toHaveLength(0)
+  })
+
+  test('an undeclared SRV is deleted only with allowDelete', async () => {
+    const stub = installFetchStub({ zones: ZONES, records: { 'zone-1': [liveAutodiscover()] } })
+    const { result, error } = await runApply({ config: { records: [], allowDelete: true }, stub })
+    expect(error).toBeUndefined()
+    const deletes = byMethod(stub.calls, 'DELETE')
+    expect(deletes).toHaveLength(1)
+    expect(deletes[0]!.url).toContain('/dns_records/rec-srv')
+    expect(result?.deleted).toBe(1)
   })
 })

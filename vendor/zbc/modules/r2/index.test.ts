@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, test } from 'bun:test'
-import { r2Module } from './index'
+import { lifecycleBody, r2Module } from './index'
 
 /**
  * The r2 module had no test until 2026-09-02, which is how it kept a private
@@ -7,10 +7,13 @@ import { r2Module } from './index'
  * was nothing to notice that the copy and the seam had drifted.
  *
  * These drive the REAL apply/destroy against a stubbed `globalThis.fetch`, so
- * what is asserted is what reached the API — a converge that creates nothing
+ * what is asserted is what reached the API: a converge that creates nothing
  * when the bucket is already there, a create when it is not, the scope hint on
- * a 10000, and a destroy that reports rather than throws.
+ * a 10000, and a destroy that says when the bucket is still there.
  */
+
+/** What the engine reads to let an ephemeral apply go on past a delete that failed. */
+const LEFT_STANDING = Symbol.for('zbc.destroy.leftStanding')
 
 interface RecordedCall {
   method: string
@@ -59,7 +62,7 @@ const creates = (calls: RecordedCall[]) =>
   calls.filter((c) => c.method === 'POST' && c.path.endsWith('/r2/buckets'))
 
 describe('apply converges', () => {
-  test('an existing bucket is left alone — no create, no delete', async () => {
+  test('an existing bucket is left alone: no create, no delete', async () => {
     const calls = installFetchStub({ buckets: ['proj-prod', 'other'] })
     const out = await r2Module.apply(config(), CTX)
 
@@ -103,6 +106,13 @@ describe('apply converges', () => {
   })
 })
 
+const refused = (status: number, code: number, message: string) => ({
+  override: (method: string): [unknown, number] | undefined =>
+    method === 'DELETE'
+      ? [{ success: false, result: null, errors: [{ code, message }] }, status]
+      : undefined,
+})
+
 describe('destroy', () => {
   test('deletes the bucket', async () => {
     const calls = installFetchStub({ buckets: ['proj-prod'] })
@@ -113,17 +123,166 @@ describe('destroy', () => {
     expect(deletes[0]!.path).toBe('/client/v4/accounts/acct-1/r2/buckets/proj-prod')
   })
 
-  test('an absent (or non-empty) bucket is reported, not thrown', async () => {
-    // A throw here would abort the rest of a `zbc destroy`, and the most common
-    // cause — a bucket that still has objects — is something an operator has to
-    // read about rather than have retried.
-    installFetchStub({
-      override: (method) =>
-        method === 'DELETE'
-          ? [{ success: false, result: null, errors: [{ code: 10006, message: 'not found' }] }, 404]
-          : undefined,
-    })
+  const thrown = () =>
+    r2Module.destroy!(config(), CTX).then(
+      () => undefined,
+      (e: Error) => e,
+    )
 
-    expect(await r2Module.destroy!(config(), CTX)).toBeUndefined()
+  test('a bucket that is already gone is a success', async () => {
+    installFetchStub(refused(404, 10006, 'The specified bucket does not exist.'))
+    expect(await thrown()).toBeUndefined()
+  })
+
+  test.each([
+    ['a non-empty bucket', 409, 10008, 'The bucket you tried to delete is not empty'],
+    ['a rejected token', 403, 10000, 'Authentication error'],
+    ['a server error', 500, 10001, 'internal'],
+  ])('%s is a failed destroy, and says the bucket stands', async (_what, status, code, message) => {
+    installFetchStub(refused(status, code, message))
+    const error = await thrown()
+    expect(error?.message).toContain('Bucket "proj-prod" was not deleted')
+    expect((error as never)?.[LEFT_STANDING]).toBe(true)
+  })
+
+  test('a network failure is a failed destroy', async () => {
+    globalThis.fetch = (async () => {
+      throw new Error('ECONNRESET')
+    }) as unknown as typeof fetch
+    expect((await thrown())?.message).toContain('ECONNRESET')
+  })
+})
+
+describe('apiToken', () => {
+  /** Every Authorization header the API saw, wrapped around the usual stub. */
+  function recordTokens(): string[] {
+    const tokens: string[] = []
+    const stub = globalThis.fetch
+    globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
+      tokens.push(new Headers(init?.headers).get('authorization') ?? '')
+      return stub(input, init)
+    }) as typeof fetch
+    return tokens
+  }
+  const rejected = () =>
+    installFetchStub({
+      override: () => [
+        {
+          success: false,
+          result: null,
+          errors: [{ code: 10000, message: 'Authentication error' }],
+        },
+        403,
+      ],
+    })
+  const minted = { ...CTX, imports: { 'bucket-token': { tokenValue: 'minted-tok' } } }
+  const fromImport = { apiToken: { from: 'bucket-token', output: 'tokenValue' } }
+
+  test('an imported token is the one apply and destroy use', async () => {
+    installFetchStub({ buckets: [] })
+    const tokens = recordTokens()
+    await r2Module.apply(config(fromImport), minted)
+    await r2Module.destroy!(config(fromImport), minted)
+    expect(new Set(tokens)).toEqual(new Set(['Bearer minted-tok']))
+  })
+
+  test('a named secret is read in place of CLOUDFLARE_API_TOKEN', async () => {
+    installFetchStub({ buckets: [] })
+    const tokens = recordTokens()
+    await r2Module.apply(config({ apiToken: { secret: 'CLIENT_R2_TOKEN' } }), {
+      ...CTX,
+      secrets: { CLIENT_R2_TOKEN: 'client-tok' },
+    })
+    expect(new Set(tokens)).toEqual(new Set(['Bearer client-tok']))
+  })
+
+  test('an instance that is not imported fails before any call', async () => {
+    const calls = installFetchStub({ buckets: [] })
+    const error = await r2Module
+      .apply(config({ apiToken: { from: 'ghost', output: 'tokenValue' } }), CTX)
+      .then(
+        () => undefined,
+        (e: Error) => e,
+      )
+    expect(error?.message).toContain('ghost')
+    expect(calls).toHaveLength(0)
+  })
+
+  test('a rejected imported token is named by where it came from, not as CLOUDFLARE_API_TOKEN', async () => {
+    rejected()
+    const error = await r2Module.apply(config(fromImport), minted).then(
+      () => undefined,
+      (e: Error) => e,
+    )
+    expect(error?.message).toContain('bucket-token')
+    expect(error?.message).toContain('Workers R2 Storage: Edit')
+    expect(error?.message).not.toContain('CLOUDFLARE_API_TOKEN')
+  })
+
+  test('a rejected named secret is named by its key', async () => {
+    rejected()
+    const error = await r2Module
+      .apply(config({ apiToken: { secret: 'CLIENT_R2_TOKEN' } }), {
+        ...CTX,
+        secrets: { CLIENT_R2_TOKEN: 'client-tok' },
+      })
+      .then(
+        () => undefined,
+        (e: Error) => e,
+      )
+    expect(error?.message).toContain('CLIENT_R2_TOKEN')
+    expect(error?.message).not.toContain('CLOUDFLARE_API_TOKEN')
+  })
+})
+
+describe('lifecycle', () => {
+  test('days become maxAge seconds under the declared prefix, and an absent prefix is the whole bucket', () => {
+    expect(
+      lifecycleBody([
+        { id: 'tapes-90d', prefix: 'tapes/', deleteAfterDays: 90, enabled: true },
+        { id: 'all', deleteAfterDays: 1, enabled: false },
+      ]),
+    ).toEqual({
+      rules: [
+        {
+          id: 'tapes-90d',
+          enabled: true,
+          conditions: { prefix: 'tapes/' },
+          deleteObjectsTransition: { condition: { type: 'Age', maxAge: 7776000 } },
+        },
+        {
+          id: 'all',
+          enabled: false,
+          conditions: { prefix: '' },
+          deleteObjectsTransition: { condition: { type: 'Age', maxAge: 86400 } },
+        },
+      ],
+    })
+  })
+
+  test('declared rules are PUT whole on every apply; an absent key sends nothing', async () => {
+    const puts = (calls: RecordedCall[]) => calls.filter((c) => c.path.endsWith('/lifecycle'))
+
+    const untouched = installFetchStub({ buckets: ['proj-prod'] })
+    await r2Module.apply(config(), CTX)
+    expect(puts(untouched)).toHaveLength(0)
+
+    const declared = installFetchStub({ buckets: ['proj-prod'] })
+    await r2Module.apply(
+      config({ lifecycle: [{ id: 'old', prefix: 'tmp/', deleteAfterDays: 30 }] }),
+      CTX,
+    )
+    expect(puts(declared)).toEqual([
+      {
+        method: 'PUT',
+        path: '/client/v4/accounts/acct-1/r2/buckets/proj-prod/lifecycle',
+        body: lifecycleBody([{ id: 'old', prefix: 'tmp/', deleteAfterDays: 30, enabled: true }]),
+      },
+    ])
+
+    // No rules is a declaration too, and is sent.
+    const cleared = installFetchStub({ buckets: ['proj-prod'] })
+    await r2Module.apply(config({ lifecycle: [] }), CTX)
+    expect(puts(cleared)[0]?.body).toEqual({ rules: [] })
   })
 })

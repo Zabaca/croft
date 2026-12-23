@@ -3,15 +3,15 @@
 // the RS256 JWT grant, and unwrapping the error shape every Google API answers
 // with.
 //
-// Extracted for the reason `cloudflare-api` was: ceo and foothill each carry a
+// Extracted for the reason `cloudflare-api` was: two projects each carry a
 // `gcp` module whose first sixty lines are this file, hand-rolled, twice. It is
-// deliberately raw REST rather than `googleapis` or a shelled-out `gcloud` —
+// deliberately raw REST rather than `googleapis` or a shelled-out `gcloud`:
 // the grant is twenty lines, an SDK is a hundred megabytes and a second auth
 // story, and `gcloud` is a binary a CI runner does not have.
 
 import { createSign } from 'node:crypto'
 
-/** Google's OAuth2 token endpoint — the JWT bearer grant's audience. */
+/** Google's OAuth2 token endpoint, the JWT bearer grant's audience. */
 export const TOKEN_URI = 'https://oauth2.googleapis.com/token'
 /** The IAM API root, where service accounts and their keys live. */
 export const IAM_API = 'https://iam.googleapis.com/v1'
@@ -47,7 +47,7 @@ export function parseServiceAccountKey(raw: string, secretName: string): GcpCred
     parsed = JSON.parse(raw)
   } catch (err) {
     throw new Error(
-      `${secretName} is not valid JSON — it must be the whole service-account key file, verbatim`,
+      `${secretName} is not valid JSON; it must be the whole service-account key file, verbatim`,
       { cause: err },
     )
   }
@@ -58,10 +58,10 @@ export function parseServiceAccountKey(raw: string, secretName: string): GcpCred
   const clientEmail = fields.client_email
   const privateKey = fields.private_key
   if (typeof clientEmail !== 'string' || clientEmail === '') {
-    throw new Error(`${secretName} has no "client_email" — is it a service-account key file?`)
+    throw new Error(`${secretName} has no "client_email". Is it a service-account key file?`)
   }
   if (typeof privateKey !== 'string') {
-    throw new Error(`${secretName} has no "private_key" — is it a service-account key file?`)
+    throw new Error(`${secretName} has no "private_key". Is it a service-account key file?`)
   }
   // The `\n` form is what a key survives as when it is pasted through a JSON
   // string; unescape FIRST so the PEM check below judges the bytes that will
@@ -69,7 +69,7 @@ export function parseServiceAccountKey(raw: string, secretName: string): GcpCred
   const pem = privateKey.replace(/\\n/g, '\n')
   if (!/-----BEGIN [A-Z ]*PRIVATE KEY-----\n[\s\S]*\n/.test(pem)) {
     throw new Error(
-      `${secretName}'s "private_key" is not a PEM block with real newlines — a key whose newlines were eaten by a YAML scalar looks exactly like this, and would fail much later inside the signer`,
+      `${secretName}'s "private_key" is not a PEM block with real newlines; a key whose newlines were eaten by a YAML scalar looks exactly like this, and would fail much later inside the signer`,
     )
   }
   return {
@@ -157,7 +157,7 @@ export class GcpError extends Error {
  * One authenticated Google REST call, unwrapped.
  *
  * Google answers a failure with `{ error: { code, message, status } }` and a
- * matching HTTP status — unlike Cloudflare it does not lie about the status
+ * matching HTTP status; unlike Cloudflare it does not lie about the status
  * line, so `res.ok` is the whole test. An empty body comes back as `undefined`.
  */
 export async function gcp<T>(
@@ -176,9 +176,9 @@ export async function gcp<T>(
   })
   const text = await res.text()
   if (!res.ok) {
-    throw new GcpError(res.status, `${method} ${url} — ${describeError(text)}`)
+    throw new GcpError(res.status, `${method} ${url}: ${describeError(text)}`)
   }
-  // An empty body — some IAM mutations answer 200 with `{}`, others 204 with
+  // An empty body: some IAM mutations answer 200 with `{}`, others 204 with
   // nothing at all. Neither carries a result any caller here reads.
   if (text.trim() === '') return undefined as T
   return JSON.parse(text) as T
@@ -193,7 +193,7 @@ function describeError(text: string): string {
       return parsed.error?.status ? `${parsed.error.status}: ${message}` : message
     }
   } catch {
-    // Not JSON — an HTML error page from a proxy, most often. Fall through.
+    // Not JSON: an HTML error page from a proxy, most often. Fall through.
   }
   return text.slice(0, 400)
 }

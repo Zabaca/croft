@@ -13,5 +13,5 @@
   "secrets": ["TURSO_API_TOKEN"],
   "signupUrl": "https://turso.tech",
   "tokenUrl": "https://app.turso.tech/account/api-tokens",
-  "instructions": "Add TURSO_API_TOKEN to packages/infra/environments/<env>/secrets.yaml. Optional deps (@libsql/client, drizzle-orm) only needed if using migrationsDir."
+  "instructions": "Add TURSO_API_TOKEN to packages/infra/environments/<env>/secrets.yaml. Optional deps (@libsql/client, drizzle-orm) only needed if using migrationsDir. With migrationsDir every apply reads drizzle's ledger back and fails naming a journal entry that did not run. On a production database add `requireMerged: true`: nothing is touched unless every migration the journal names is on the main branch of the `origin` remote. Set it `false` on a preview; unset, each apply says it is. `ZBC_ALLOW_UNMERGED`, with the value the refusal prints, lets those files through for one run; that is a person's decision, so an agent asks its user first."
 }

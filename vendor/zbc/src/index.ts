@@ -1,6 +1,9 @@
 export { defineModule } from './define-module'
 export { defineConfig } from './config'
 export {
+  assertCanStore,
+  canStoreInEnvironment,
+  canStoreSecret,
   createApplyContext,
   ensureApplyContext,
   resolveOutput,
@@ -23,4 +26,7 @@ export type {
   ActionFn,
   ActionDeclaration,
   BoundAction,
+  PlanFn,
+  PlanStep,
+  ModulePlan,
 } from './types'

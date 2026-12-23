@@ -5,15 +5,15 @@ import { dirname, isAbsolute, join } from 'node:path'
 import { z } from 'zod'
 import { defineModule } from '../../src/define-module'
 
-// systemd-mask — a user unit that must never start, declared instead of
+// systemd-mask: a user unit that must never start, declared instead of
 // remembered.
 //
 // **Why this exists.** `xdg-desktop-portal` and `xdg-desktop-portal-gtk` failed
-// 291 times a day on this box. There is no monitor attached and James never logs
+// 291 times a day on this box. There is no monitor attached and nobody ever logs
 // in, so there is no graphical session: the GTK backend exits `cannot open
 // display`, and the portal then waits out a 90s D-Bus timeout for a backend that
 // cannot arrive. Something asks for a portal, two units fail, and the cycle
-// repeats — measured at 145 activations a day.
+// repeats, measured at 145 activations a day.
 //
 // Chasing the requester was the wrong fix and I tried it first: a
 // `GTK_USE_PORTAL=0` flag on the one Chrome launch I could find, which I
@@ -24,13 +24,13 @@ import { defineModule } from '../../src/define-module'
 //
 // **A mask is a symlink to /dev/null and nothing else.** An empty regular file
 // at the same path is a unit with no ExecStart, which systemd will try to start
-// and fail — the opposite of masking, and indistinguishable from it by anything
+// and fail: the opposite of masking, and indistinguishable from it by anything
 // that only checks the path exists.
 //
 // **It refuses to replace a regular file.** A real unit file at that path is
 // somebody's declared unit, possibly one of ours; overwriting it with /dev/null
 // would delete a service and report success. A symlink pointing elsewhere *is*
-// replaced — that is a unit the package manager enabled, and it is exactly the
+// replaced: that is a unit the package manager enabled, and it is exactly the
 // state this module is for.
 //
 // User scope only. A system-scope mask needs root and a different directory,
@@ -67,7 +67,7 @@ export const maskPlan = (path: string): MaskPlan => {
   }
 
   throw new Error(
-    `${path} is a regular file, not a mask — refusing to replace a declared unit with ${MASK_TARGET}`,
+    `${path} is a regular file, not a mask: refusing to replace a declared unit with ${MASK_TARGET}`,
   )
 }
 
@@ -77,7 +77,7 @@ export const maskPlan = (path: string): MaskPlan => {
  * Throws on a blank or relative `home` rather than joining it into a
  * plausible-looking path relative to the caller's cwd. `apply` would then
  * mkdir, symlink, daemon-reload and report `changed: true` against that path
- * while the real unit stayed live and unmasked — the same silent success this
+ * while the real unit stayed live and unmasked: the same silent success this
  * module refuses for a regular file, reached through a bad home instead.
  */
 export const userUnitPath = (name: string, home: string): string => {
@@ -109,8 +109,8 @@ export const systemdMaskModule = defineModule({
   // that was masked for a reason nobody is re-reading at that moment.
   apply: async (config) => {
     // The OS user database, not the environment. HOME goes missing in a
-    // stripped environment — a unit invoked without a login shell, a
-    // subprocess whose env was filtered — and `homedir()` falls back to the
+    // stripped environment (a unit invoked without a login shell, a
+    // subprocess whose env was filtered), and `homedir()` falls back to the
     // passwd entry for the running user instead of going blank. It is the same
     // authority `git` and `ssh` ask. It is not a complete answer on its own: a
     // *relative* HOME is returned verbatim, which is what `userUnitPath`
@@ -130,7 +130,7 @@ export const systemdMaskModule = defineModule({
     symlinkSync(MASK_TARGET, path)
 
     // Or systemd keeps answering D-Bus activation from its loaded state and the
-    // mask does nothing until the next login — which on this box is never.
+    // mask does nothing until the next login, which on this box is never.
     execFileSync('systemctl', ['--user', 'daemon-reload'], { stdio: 'inherit' })
     // A masked unit that is currently failed stays failed, and a failed unit is
     // what the watchdog and the unit-failures source both report. Clearing it
@@ -142,7 +142,7 @@ export const systemdMaskModule = defineModule({
       throw new Error(`${config.unit} did not mask: ${JSON.stringify(after)}`)
 
     console.log(
-      `  ${config.unit} masked${plan.replacing === undefined ? '' : ` (was → ${plan.replacing})`} — ${config.reason}`,
+      `  ${config.unit} masked${plan.replacing === undefined ? '' : ` (was → ${plan.replacing})`}: ${config.reason}`,
     )
     return { unit: config.unit, path, changed: true }
   },

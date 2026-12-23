@@ -9,7 +9,7 @@ import { withExec } from './host-exec/index'
 
 /**
  * Shape guard for the host-converging modules: they import '../../src/define-module', so this test breaks if
- * the core split layout ever moves the engine out from under them — and it
+ * the core split layout ever moves the engine out from under them, and it
  * pins each module's converge identity (name + minimal valid config).
  */
 
@@ -71,7 +71,7 @@ test('host-file creates secret-bearing files with the target mode from the first
 // `host-exec`, and the other two reach it through `node:fs` alone.
 //
 // `host-exec` is the reason this block is not just four more copies of the
-// paragraph above. It is not a module — it exports no `defineModule` — it is
+// paragraph above. It is not a module (it exports no `defineModule`); it is
 // the seam a test stands in front of, and it makes `host-dir` the FIRST core
 // module to import a sibling module directory. Core's other nine import
 // `../../src/define-module` and nothing else, so nothing here has ever pinned
@@ -106,7 +106,7 @@ describe('the host primitives parse in the core layout', () => {
     expect(parsed.target).toBe('/opt/x')
     expect(() => hostSymlinkModule.configSchema.parse({ path: '.x', target: '/opt/x' })).toThrow()
     // A link stores its target verbatim and resolves it against the LINK's
-    // directory, not the cwd — so a relative target is a second rule for no gain.
+    // directory, not the cwd, so a relative target is a second rule for no gain.
     expect(() =>
       hostSymlinkModule.configSchema.parse({ path: '/home/u/.x', target: '../x' }),
     ).toThrow()
@@ -142,7 +142,7 @@ test('host-dir converges through the host-exec seam, so the sibling edge resolve
     const fake = (command: string): string => {
       commands.push(command)
       if (command.startsWith('stat ')) return `${owner}\n`
-      // `sudo chown <user>:<group> <path>` — the sudo is the module's, and
+      // `sudo chown <user>:<group> <path>`: the sudo is the module's, and
       // matching on the whole prefix is what caught this fake being wrong.
       const chown = /^sudo chown (?<owner>\S+) /.exec(command)
       if (chown) {
@@ -166,7 +166,7 @@ test('host-dir converges through the host-exec seam, so the sibling edge resolve
     expect(fs.statSync(target).mode & 0o777).toBe(0o750)
     expect(commands.some((c) => c.startsWith('sudo chown '))).toBe(true)
 
-    // Second apply: settled. The seam is what makes this observable — a real
+    // Second apply: settled. The seam is what makes this observable: a real
     // `execSync` here would report the machine's owner, not the fake's.
     commands.length = 0
     const second = await withExec(fake, () =>

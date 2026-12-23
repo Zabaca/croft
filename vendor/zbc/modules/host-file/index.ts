@@ -4,7 +4,7 @@ import * as path from 'node:path'
 import { defineModule } from '../../src/define-module'
 
 // Writes a file on this host, converging on content + mode. Content comes
-// either inline (`content`) or from a SOPS secret (`secretKey` — the value in
+// either inline (`content`) or from a SOPS secret (`secretKey`, the value in
 // environments/<env>/secrets.yaml). Idempotent: only rewrites when the
 // on-disk bytes differ, so downstream instances can key restarts off
 // `outputs.changed`.
@@ -33,7 +33,7 @@ export const hostFileModule = defineModule({
     const mode = parseInt(config.mode, 8)
     if (changed) {
       fs.mkdirSync(path.dirname(config.path), { recursive: true })
-      // mode at create time — a default-umask write followed by chmod leaves
+      // mode at create time: a default-umask write followed by chmod leaves
       // a window where a secret-bearing file is world-readable. (The mode
       // option is ignored when overwriting; chmodSync below converges that.)
       fs.writeFileSync(config.path, desired, { mode })

@@ -1,7 +1,7 @@
 {
   "name": "gcp-api",
   "kind": "library",
-  "description": "The Google REST root, the RS256 JWT bearer grant and the error shape — so the modules that call Google do not each hand-roll the same sixty lines",
+  "description": "The Google REST root, the RS256 JWT bearer grant and the error shape, so the modules that call Google do not each hand-roll the same sixty lines",
   "files": [{ "path": "index.ts" }],
   "dependencies": {},
   "secrets": [],

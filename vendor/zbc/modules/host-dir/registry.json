@@ -1,7 +1,7 @@
 {
   "name": "host-dir",
   "modules": ["host-exec"],
-  "description": "Converge a directory on the host running apply — mode enforced past the umask, owner set through `sudo chown`, and every state the path can be found in told apart rather than assumed",
+  "description": "Converge a directory on the host running apply: mode enforced past the umask, owner set through `sudo chown`, and every state the path can be found in told apart rather than assumed",
   "files": [{ "path": "index.ts" }],
   "dependencies": {
     "zod": "^3.24.0"

@@ -16,7 +16,7 @@ import {
 // `bun run apply`, so changing the toolchain here updates existing guests in
 // place instead of requiring a rebuild.
 //
-// Work is delivered over `incus exec`, not SSH — it needs no IP, no key
+// Work is delivered over `incus exec`, not SSH: it needs no IP, no key
 // material and no "wait for sshd" retry loop, and it behaves identically for
 // containers and VMs. The guest's SSH keys stay purely for human access. For
 // machines we do not host, remote-provision does the same job over SSH; the
@@ -47,8 +47,8 @@ export interface VmOutputs {
 /**
  * The one legitimate raw reader of `ctx.imports`.
  *
- * Every other lookup in core names what it wants — `ctx.output({ from, output
- * }, field)` — because the instance file said so. This one has nothing to name:
+ * Every other lookup in core names what it wants (`ctx.output({ from, output
+ * }, field)`) because the instance file said so. This one has nothing to name:
  * it SEARCHES the imports for outputs shaped like a vm, so that an instance
  * importing exactly one vm need not repeat that vm's name. A ref-based
  * resolver cannot express "whichever one it is", which is why this stays.
@@ -70,11 +70,11 @@ export function resolveInstanceName(
   if (explicit) return explicit
   const candidates = findVmOutputs(imports)
   if (candidates.length === 0) {
-    throw new Error('no vm instance to provision — set config.instance or import a vm instance')
+    throw new Error('no vm instance to provision: set config.instance or import a vm instance')
   }
   if (candidates.length > 1) {
     throw new Error(
-      `ambiguous vm imports (${candidates.map((c) => c.name).join(', ')}) — set config.instance explicitly`,
+      `ambiguous vm imports (${candidates.map((c) => c.name).join(', ')}): set config.instance explicitly`,
     )
   }
   return candidates[0]!.name
@@ -106,14 +106,14 @@ export const vmProvisionModule = defineModule({
     // `target` in this module's schema: two declarations of one endpoint could
     // disagree, and the one that disagreed would provision a guest on a machine
     // its vm never touched. `config.instance` with no matching import has
-    // nothing to inherit and is therefore local — which is what it has always
+    // nothing to inherit and is therefore local, which is what it has always
     // been, and guessing otherwise would aim it at a machine no declaration
     // names.
     const reach = `${incusCommand(vm?.target)} exec ${guestRef(vm?.target, instance)}`
 
     const env: Record<string, string> = { ...config.env }
     for (const [key, secretKey] of Object.entries(config.envSecrets)) {
-      // Presence is the contract, not non-emptiness — an intentionally blank
+      // Presence is the contract, not non-emptiness: an intentionally blank
       // placeholder lets a script no-op the step it gates until the real value
       // is filled in, at which point the digest changes and it re-provisions.
       env[key] = ctx.secret(secretKey, { allowBlank: true, field: `envSecrets.${key}` })
@@ -130,12 +130,12 @@ export const vmProvisionModule = defineModule({
     } catch (e) {
       const err = e as { stderr?: Buffer; message?: string }
       // The daemon's own words when it said any, and the error's message when
-      // it did not. A command that failed before it reached a daemon at all —
-      // a guest named to an endpoint that is not there — carries no stderr, and
+      // it did not. A command that failed before it reached a daemon at all
+      // (a guest named to an endpoint that is not there) carries no stderr, and
       // an empty reason here would strip the only diagnosis there was. Same
       // call, and the same reason, as `execStatus`'s fallback in host-exec.
       const reason = err.stderr?.toString().trim() || (err.message ?? '')
-      throw new Error(`${instance}: cannot exec into guest — is it running? ${reason}`)
+      throw new Error(`${instance}: cannot exec into guest: is it running? ${reason}`)
     }
 
     if (!shouldProvision({ current, digest, volatileEnv, force: config.force })) {
@@ -166,8 +166,8 @@ export const vmProvisionModule = defineModule({
       markerWrite(config.marker, digest)
 
     console.log(`  ${instance}: provisioning (${digest.slice(0, 12)})`)
-    // `stream` because this is the one command here that takes minutes — apt
-    // plus a whole toolchain install inside the guest — and an operator
+    // `stream` because this is the one command here that takes minutes (apt
+    // plus a whole toolchain install inside the guest) and an operator
     // watching an apply needs to see it happening rather than a silent gap.
     // The payload goes over stdin so that the secrets it exports never reach a
     // process list; both were `execSync` options before the conversion and

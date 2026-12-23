@@ -15,14 +15,14 @@ import { maskPlan, MASK_TARGET, userUnitPath } from './index'
 
 // A mask is a symlink to /dev/null and nothing else. An empty regular file at
 // the same path is a *unit with no ExecStart*, which systemd will happily try to
-// start and fail — the opposite of what masking is for, and indistinguishable
+// start and fail: the opposite of what masking is for, and indistinguishable
 // from a mask by anything that only checks the path exists.
 
 // A fixture root this file owns and removes.
 //
 // One root per file, removed in `afterAll`, rather than a `mkdtempSync` per
 // test. `process.on('exit')` never fires under `bun test`, so per-test temp
-// directories are never reaped — roughly 50 files doing it that way had leaked
+// directories are never reaped: roughly 50 files doing it that way had leaked
 // 24 GB into /tmp before the discipline landed.
 const ROOT = mkdtempSync(join(tmpdir(), 'systemd-mask-'))
 afterAll(() => rmSync(ROOT, { recursive: true, force: true }))
@@ -52,7 +52,7 @@ describe('what the plan does with each state on disk', () => {
   })
 
   // The case that decides whether this module is safe to run. A real unit file
-  // at this path is somebody's declared unit — possibly one of ours — and
+  // at this path is somebody's declared unit (possibly one of ours), and
   // replacing it with /dev/null would delete a service and report success.
   test('a regular file is refused rather than replaced', () => {
     const path = join(dir(), 'x.service')
@@ -65,8 +65,8 @@ describe('what the plan does with each state on disk', () => {
 //
 // Two defects in one line, `const home = process.env.HOME ?? ''`:
 //
-// 1. The source. An env var goes missing in a stripped environment — a systemd
-//    unit invoked without a login shell, a subprocess whose env was filtered —
+// 1. The source. An env var goes missing in a stripped environment (a systemd
+//    unit invoked without a login shell, a subprocess whose env was filtered),
 //    and the fallback is a blank string rather than a lookup.
 // 2. The lack of a check. `join('', '.config', 'systemd', 'user', name)` does
 //    not throw. It returns a path relative to whatever the caller's cwd happens
@@ -77,7 +77,7 @@ describe('what the plan does with each state on disk', () => {
 //
 // Fixing the source does not fix the check. Measured here: `os.homedir()`
 // falls back to the passwd entry for an unset *and* for an empty HOME, but
-// returns a relative HOME verbatim — `HOME=relative/path` yields
+// returns a relative HOME verbatim: `HOME=relative/path` yields
 // `"relative/path"`. So the guard below is not redundant with the homedir()
 // call above it; it covers the one case homedir() passes through.
 describe('where the home directory comes from', () => {
