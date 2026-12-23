@@ -183,13 +183,13 @@ export interface ResolvedAsset {
  */
 export async function resolveProject(input: ResolveInput): Promise<ResolvedProject> {
   // A lake project's SQL and checks are also kept from the lake's catalog, credentials and storage (D140).
-  const i: ResolveInput = input.lake === undefined ? { ...input, lake: hasLake(input.root) } : input;
+  const i: ResolveInput = input.lake === undefined ? { ...input, lake: hasLake(input.root, input.isolated ? {} : process.env) } : input;
   const discovery = await discoverAssets(i.root);
   const names = discovery.assets.map((a) => a.name);
   const selectors = i.selectors ?? [];
   const selected = selectAssets(names, selectors, discovery.problems, i.retry ? { retry: i.retry } : {});
   // Asset output that escapes its import (a timer started at top level) reaches stderr redacted (core/output.ts).
-  if (i.keepOutput) defaultOutputRedactor(() => (t) => ProjectEnv.load(i.root, {}).redact(t));
+  if (i.keepOutput) defaultOutputRedactor(() => (t) => ProjectEnv.load(i.root, {}, i.isolated ? { settings: {} } : {}).redact(t));
 
   let memory: Awaited<ReturnType<typeof openMemory>> | undefined;
   let conn: DuckDBConnection | undefined;

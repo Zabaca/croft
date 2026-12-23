@@ -15,7 +15,7 @@ import { readdirSync, readFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { CroftError, problem } from "../core/errors.ts";
 import type { Problem } from "../core/types.ts";
-import { CONFIG_FILE, parseConfig, type SecretsFrom } from "./root.ts";
+import { CONFIG_FILE, secretsFromOf, type SecretsFrom } from "./root.ts";
 
 export interface DotenvIssue { line: number; message: string }
 export interface DotenvParse { values: Map<string, string>; issues: DotenvIssue[] }
@@ -184,8 +184,10 @@ export class ProjectEnv {
   }
 
   /** Read <root>/.env (a missing file is fine), note .env.local and .env.* files croft ignores, and take
-   *  croft.json's secretsFrom (none when croft.json does not load: every command that runs assets refuses then). */
-  static load(root: string | null, shell: Record<string, string | undefined> = process.env, o: { commandTimeoutMs?: number } = {}): ProjectEnv {
+   *  croft.json's secretsFrom (none when croft.json does not load: every command that runs assets refuses then).
+   *  `settings`: whose CROFT_ENV selects the settings; not `shell`, which a caller may empty to keep shell values out. */
+  static load(root: string | null, shell: Record<string, string | undefined> = process.env,
+    o: { commandTimeoutMs?: number; settings?: Record<string, string | undefined> } = {}): ProjectEnv {
     if (!root) return new ProjectEnv({ root: null, shell });
     let text = "";
     try {
@@ -198,7 +200,7 @@ export class ProjectEnv {
     try {
       ignoredFiles = readdirSync(root).filter((f) => f.startsWith(".env.") && !TEMPLATES.has(f)).sort();
     } catch { /* unreadable root: nothing to report */ }
-    return new ProjectEnv({ root, fileValues: values, shell, ignoredFiles, issues, secretsFrom: secretsFromOf(root), ...o });
+    return new ProjectEnv({ root, fileValues: values, shell, ignoredFiles, issues, secretsFrom: secretsFromOf(root, o.settings), commandTimeoutMs: o.commandTimeoutMs });
   }
 
   /** A value and where it came from, without running anything. A non-empty shell variable wins over .env; an empty
@@ -383,16 +385,6 @@ export class ProjectEnv {
       return;
     }
     this.#commandRun = "ok";
-  }
-}
-
-/** croft.json's secretsFrom, or null when it names none or croft.json does not load. */
-function secretsFromOf(root: string): SecretsFrom | null {
-  try {
-    const r = parseConfig(readFileSync(join(root, CONFIG_FILE), "utf8"));
-    return r.ok ? r.config.secretsFrom : null;
-  } catch {
-    return null;
   }
 }
 

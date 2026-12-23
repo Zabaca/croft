@@ -668,6 +668,35 @@ describe("the project is left alone", () => {
   });
 });
 
+describe("settings for a server", () => {
+  const given = { n: [{ id: 1 }] };
+  const under = async <T>(env: string | undefined, fn: () => Promise<T>): Promise<T> => {
+    if (env !== undefined) process.env.CROFT_ENV = env;
+    try {
+      return await fn();
+    } finally {
+      delete process.env.CROFT_ENV;
+    }
+  };
+
+  // The first build loads the project and keeps its plan for the builds after it: under the server's settings it must
+  // keep croft.json's, and a later CROFT_ENV must find nothing of an earlier one.
+  test("a build reads croft.json alone, whatever CROFT_ENV says, and so does the plan kept for the next", async () => {
+    const root = makeProject({ "assets/n.ts": `import { ingest } from "@zabaca/croft";\nexport default ingest({ key: "id", async *rows() { yield []; } });\n`,
+      "assets/dbs.sql": "SELECT count(*) > 0 AS some FROM n, duckdb_databases()\n",
+      // A lake of the server's: its gate refuses duckdb_databases(), which this project's own settings allow.
+      "croft.server.json": JSON.stringify({ stateDir: ".croft/server", lake: { catalog: { kind: "postgres", host: "db.invalid", database: "c",
+        writer: { user: "w", passwordSecret: "PW" }, reader: { user: "r", passwordSecret: "PR" } },
+        bucket: { name: "my-bucket", folder: "x/", endpoint: "store.invalid",
+          writer: { keyIdSecret: "A", secretKeySecret: "B" }, reader: { keyIdSecret: "C", secretKeySecret: "D" } } } }),
+    });
+    for (const env of ["server", undefined, "no-such-file", "server"]) {
+      const built = await under(env, () => build("dbs", { root, given }));
+      expect(built.rows("dbs")).toEqual([{ some: true }]);
+    }
+  });
+});
+
 test("a build running beside other tests leaves the runner's report on the terminal", () => {
   const root = makeProject({
     "assets/a.ts": `import { ingest } from "@zabaca/croft";

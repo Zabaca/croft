@@ -1686,8 +1686,8 @@ function question(req: ConfirmRequest): string {
 export async function runExample(root: string, o: { env?: Record<string, string | undefined>; asset?: string } = {}): Promise<ExampleResult> {
   const asset = o.asset ?? "example_sales";
   try {
-    const project = loadProject({ root });
-    const env = ProjectEnv.load(project.root, o.env ?? process.env);
+    const project = loadProject({ root, env: o.env });
+    const env = ProjectEnv.load(project.root, o.env ?? process.env, { settings: o.env });
     const out = await executeRun({ project, env, selectors: [asset], argv: ["run", asset], trigger: "manual", human: true, interactive: false });
     const step = out.data.steps.find((s) => s.asset === asset);
     const ok = step !== undefined && (step.status === "ok" || step.status === "unchanged");

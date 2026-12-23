@@ -108,7 +108,7 @@ export async function build(assets: string | readonly string[], options: BuildOp
 /** The project as croft.json has it, with its warehouse and state folder in `dir`, and no lake, secrets command or
  *  request budget: nothing of the project's own is opened for writing, and nothing outside the machine is reached. */
 function scratchProject(root: string, dir: string): Project {
-  const p = loadProject({ root });
+  const p = loadProject({ root, env: {} });          // croft.json alone: a server's settings are not the test's (D214)
   return {
     ...p,
     config: { ...p.config, lake: null, secretsFrom: null, http: { budgets: {} } },

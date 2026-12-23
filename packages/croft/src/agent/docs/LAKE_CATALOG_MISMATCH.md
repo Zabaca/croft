@@ -12,6 +12,11 @@ lake to make it fit. `details.kind` says which:
 - `data_path`: the database holds a lake whose files are in another bucket folder (`details.catalogDataPath`) than the
   one `lake.bucket` names (`details.settingsDataPath`). Either the settings point at the wrong folder, or the database
   holds another lake. croft never overrides a lake's data path: files already in the first folder would be left behind.
+- `folder_in_use`: the catalog database holds no lake yet, and the bucket folder (`details.folder`) already holds
+  files, so croft makes no lake there. Two catalogs over one folder would delete each other's files with
+  `croft maintain --orphans`. Give the new lake an empty folder of its own (`lake.bucket.folder`). If the files are this
+  lake's, point `lake.catalog` back at the database that has it, or restore its dump there (croft docs backup). If they
+  are left over from a lake that is gone, the user empties the folder.
 
 Nothing was written to the lake, the bucket or the project's files, and trying again will not help: croft does not
 retry it (each step that needs the lake says it once, with this code, and the steps that read their output are

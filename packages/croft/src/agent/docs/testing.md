@@ -4,6 +4,7 @@
 in CI. build() runs croft's own steps in a warehouse in a temporary folder that is deleted before it returns: the
 same SQL, time zone, column types, dependency order and checks as `croft run`. The project's warehouse, lake and
 run state are not touched, a lake project is not contacted, and the asset under test gets no real key (see below).
+The settings are croft.json's alone: CROFT_ENV and a server's file (croft docs config) are not read.
 The project needs no dependency beyond @zabaca/croft. Tests may run in parallel.
 
 ## One example

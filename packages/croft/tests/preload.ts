@@ -5,6 +5,8 @@
 // spawns.
 process.env.CROFT_FORBID_OS_JOBS = "1";
 process.env.CROFT_NOTIFY_DRY = "1";
+// A CROFT_ENV left in the shell would make every test project ask for a settings file of its own.
+delete process.env.CROFT_ENV;
 // CROFT_NO_FETCH: a mode whose extension file is missing is EXTENSION_MISSING, never a download (db/extension-fetch.ts, D195); and the
 // repository is a port nothing listens on, so a test that clears the first still cannot reach DuckDB's servers. A test of the fetch
 // path names a stand-in server of its own.

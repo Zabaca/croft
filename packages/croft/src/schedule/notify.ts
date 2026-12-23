@@ -101,7 +101,7 @@ export async function notifyScheduledFailure(root: string, failure: ScheduledFai
   let out: Outbox | undefined;
   try {
     const processEnv = o.processEnv ?? process.env;
-    const { notify, stateDir, assetsDir } = projectSettings(root);
+    const { notify, stateDir, assetsDir } = projectSettings(root, processEnv);
     const redact = redactorFor(root, assetsDir, processEnv, o.env);
     out = new Outbox(stateDir, safeLine(failure.runId), redact.text, processEnv);
     const dry = processEnv.CROFT_NOTIFY_DRY === "1";
@@ -362,9 +362,9 @@ function scrubUrl(text: string, url: URL): string {
 
 /** croft.json's notify settings and the folders notify reads and writes, or the defaults when croft.json cannot
  *  be read (the notification still goes out, recorded under <root>/.croft). */
-function projectSettings(root: string): { notify: NotifyConfig; stateDir: string; assetsDir: string } {
+function projectSettings(root: string, processEnv: Env): { notify: NotifyConfig; stateDir: string; assetsDir: string } {
   try {
-    const config = readConfig(root);
+    const config = readConfig(root, undefined, processEnv);
     const paths = resolvePaths(root, config);
     return { notify: config.notify, stateDir: paths.stateDir, assetsDir: paths.assetsDir };
   } catch {
@@ -376,7 +376,7 @@ function redactorFor(root: string, assetsDir: string, processEnv: Env, given: Pr
   let env = given;
   if (!env) {
     try {
-      env = ProjectEnv.load(root, processEnv);
+      env = ProjectEnv.load(root, processEnv, { settings: processEnv });
     } catch {
       env = new ProjectEnv({ root, shell: processEnv });
     }

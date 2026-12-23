@@ -128,6 +128,7 @@ export const CODES = {
   SERVE_KEYS_UNREADABLE: { category: "environment", severity: "error", exit: 2 },
   CLAUDE_FILES_OUTDATED: { category: "environment", severity: "warning", exit: 0 },
   SCHEDULER_STALE: { category: "environment", severity: "warning", exit: 0 },
+  SCHEDULE_OTHER_SETTINGS: { category: "environment", severity: "warning", exit: 0 },
   PROJECT_NOT_WRITABLE: { category: "environment", severity: "error", exit: 2 },
   DB_UNREADABLE: { category: "environment", severity: "error", exit: 2 },
   INSTALL_FAILED: { category: "environment", severity: "error", exit: 2 },
