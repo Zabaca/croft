@@ -14,7 +14,7 @@ import { discoverAssets } from "../project/discover.ts";
 import { parseDotenv, staticSecrets } from "../project/env.ts";
 import type { Project } from "../project/root.ts";
 import { resolveProject } from "../project/resolve.ts";
-import { type LoadedTsAsset, loadTsAsset, scanImportGraph } from "../project/ts-asset.ts";
+import { type LoadedTsAsset, loadTsAsset, scanImportGraph, type Unimportable } from "../project/ts-asset.ts";
 import { type PlannedStep, planRun, type RunPlan } from "../run/plan.ts";
 import { hideFrom, newRequests, type Requests, runNow, withRequests } from "./sandbox.ts";
 
@@ -25,6 +25,8 @@ export interface ProjectCode {
   /** The files of the project that are never run here, for a top-level await in them or in what they import: each
    *  with the file that has it, root-relative. */
   awaits: ReadonlyMap<string, string>;
+  /** Why an asset file may not be imported: one of `awaits`. */
+  unimportable: Unimportable;
   /** The bind check of every SQL asset over the declared columns (`croft validate` with nothing built). */
   bound(): Promise<BoundProject>;
 }
@@ -148,9 +150,7 @@ async function load(project: Project): Promise<{ code: ProjectCode; beyond: stri
       return work();
     });
   });
-  const planned = await unanswered(() => planRun({ ...at, selectors: [], catalog: [], isolated: true, unimportable }));
-  // What an asset printed as it loaded here belongs to no build: each prints its own as it imports.
-  const plan: RunPlan = { ...planned, steps: planned.steps.map(({ output: _, ...step }) => step) };
+  const plan = await unanswered(() => planOf(at, unimportable));
   let bound: Promise<BoundProject> | undefined;
   const inside = [project.paths.assetsDir, project.paths.libDir];
   // Code the assets import from elsewhere in the project or a linked package.
@@ -161,6 +161,7 @@ async function load(project: Project): Promise<{ code: ProjectCode; beyond: stri
       plan,
       declared: [...new Set([...named, ...plan.steps.flatMap((s) => s.spec?.secrets ?? [])])],
       awaits,
+      unimportable,
       bound: () => bound ??= unanswered(async () => {
         const resolved = await resolveProject({ ...at, builtHashes: () => null, isolated: true, keepOutput: true, unimportable });
         const { order } = resolved.graph;
@@ -169,6 +170,13 @@ async function load(project: Project): Promise<{ code: ProjectCode; beyond: stri
       }),
     },
   };
+}
+
+/** Every asset, as a first `croft run` would plan it. */
+async function planOf(at: { root: string; timezone: string }, unimportable: Unimportable): Promise<RunPlan> {
+  const plan = await planRun({ ...at, selectors: [], catalog: [], isolated: true, unimportable });
+  // What an asset printed as it loaded here belongs to no build: each prints its own as it imports.
+  return { ...plan, steps: plan.steps.map(({ output: _, ...step }) => step) };
 }
 
 const under = (dir: string, file: string): boolean => {
@@ -196,8 +204,13 @@ export interface Imported {
   unstubbable?: { package: string; file: string };
 }
 
-/** Run the TypeScript of these steps again, as the code of `store`'s build at `time`. */
-export function importAnew(project: Project, code: ProjectCode, steps: readonly PlannedStep[], store: Requests, time: number | undefined): Promise<Map<string, Imported>> {
+/**
+ * Run the TypeScript of these steps again, as the code of `store`'s build at `time`. With `replan`, also plan the
+ * project again from what loaded: the kept plan has nothing of an asset that did not load with a stand-in for each
+ * key and no stub (no inputs, key or checks), and this one has, when it loads with the build's.
+ */
+export function importAnew(project: Project, code: ProjectCode, steps: readonly PlannedStep[], store: Requests, time: number | undefined,
+  replan: boolean): Promise<{ imported: Map<string, Imported>; plan?: RunPlan }> {
   return serially(async () => {
     const wanted = steps.map((step) => {
       const files = scanImportGraph(step.path, project.root).files.map(real);
@@ -219,7 +232,8 @@ export function importAnew(project: Project, code: ProjectCode, steps: readonly 
         ...(bad ? { unstubbable: { package: bad.package, file: relative(real(project.root), bad.file) } } : {}),
       });
     }
-    return out;
+    // Here, before another build runs these files again: the plan's imports find them as they are now.
+    return { imported: out, ...(replan ? { plan: await planOf({ root: project.root, timezone: project.timezone }, code.unimportable) } : {}) };
   });
 }
 

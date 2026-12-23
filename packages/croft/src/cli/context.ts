@@ -52,7 +52,7 @@ export class CliContext implements Ctx {
   findProject(): Project | null {
     if (!this.#project) {
       try {
-        this.#project = { value: this.root ? loadProject({ root: this.root }) : null };
+        this.#project = { value: this.root ? loadProject({ root: this.root, env: this.processEnv }) : null };
       } catch (error) {
         this.#project = { error };
       }
@@ -68,7 +68,7 @@ export class CliContext implements Ctx {
   }
 
   get env(): ProjectEnv {
-    this.#env ??= ProjectEnv.load(this.root, this.processEnv);
+    this.#env ??= ProjectEnv.load(this.root, this.processEnv, { settings: this.processEnv });
     return this.#env;
   }
 

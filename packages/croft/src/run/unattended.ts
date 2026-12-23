@@ -260,7 +260,7 @@ export async function alertUnattendedStop(ctx: Ctx, failure: Problem, exit: numb
       project: root, runId: null, failed: [], scheduled: false, unattended: { job }, problems: [failure], exit,
     }, { ...(env ? { env } : {}), processEnv: ctx.processEnv, ...(failure.code === "INTERRUPTED" ? STOPPED_SEND : {}) });
     said(d, "alert", say);
-    if (d.status === "none") say(looseAlertSettings(root) === null ? "croft.json cannot be read as JSON, so there is no address to alert" : NOBODY);
+    if (d.status === "none") say(looseAlertSettings(root, ctx.processEnv) === null ? "croft.json cannot be read as JSON, so there is no address to alert" : NOBODY);
   } catch (e) {
     say(`the alert could not be sent: ${(e as Error).message}`);
   }

@@ -816,6 +816,21 @@ describe("croft status: scheduling", () => {
     }
   }
 
+  test("on with the OS job, and CROFT_ENV here: SCHEDULE_OTHER_SETTINGS", async () => {
+    const p = await pipeline({ files: { "assets/github_issues.ts": SCHEDULED_TS, "croft.server.json": "{}" } });
+    turnOn(p, { via: "os-job", heartbeat: "2026-09-24T17:00:00.000Z" });
+    const env = { ...ENV, CROFT_ENV: "server" };
+    process.env.CROFT_ENV = "server";
+    try {
+      const r = await run(p, ["--json"], { scheduleView: async () => new Map() as never }, env);
+      expect(r.json.problems.map((x: { code: string }) => x.code)).toContain("SCHEDULE_OTHER_SETTINGS");
+    } finally {
+      delete process.env.CROFT_ENV;
+    }
+    const plain = await run(p, ["--json"], { scheduleView: async () => new Map() as never });
+    expect(plain.json.problems.map((x: { code: string }) => x.code)).not.toContain("SCHEDULE_OTHER_SETTINGS");
+  });
+
   test("off: a scheduled ingest's NEXT says its schedule is off, and the scheduler's view is not read", async () => {
     const p = await pipeline({ files: { "assets/github_issues.ts": SCHEDULED_TS } });
     const r = await run(p, ["--json"], { scheduleView: never });

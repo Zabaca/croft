@@ -1,0 +1,796 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "title": "croft.server.json",
+  "description": "What differs on one machine, laid over croft.json when CROFT_ENV names it: croft.server.json for CROFT_ENV=server. Objects merge key by key, a list or a value replaces, null removes the key. \"timezone\" cannot differ (croft docs config).",
+  "type": "object",
+  "additionalProperties": false,
+  "properties": {
+    "$schema": {
+      "description": "this schema, so editors can check the file",
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "database": {
+      "description": "the DuckDB file, relative to the project folder (absolute after relocation)",
+      "type": [
+        "string",
+        "null"
+      ],
+      "pattern": "\\.duckdb$",
+      "default": "warehouse.duckdb"
+    },
+    "readCopy": {
+      "description": "keep warehouse.read.duckdb, a copy for GUIs and notebooks, refreshed after runs",
+      "type": [
+        "boolean",
+        "null"
+      ],
+      "default": false
+    },
+    "serverMode": {
+      "description": "server mode: croft serve answers from a readers' process on the read copy (croft docs server-mode)",
+      "type": [
+        "object",
+        "null"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "enabled": {
+          "description": "server mode: croft serve answers apps and each person's key from a readers' process on the read copy and never opens the warehouse file; turns the read copy on, read-only on disk. With a lake there is no copy: the process attaches the lake read-only (croft docs server-mode)",
+          "type": [
+            "boolean",
+            "null"
+          ],
+          "default": false
+        },
+        "acceptFullCopyCost": {
+          "description": "accept that every refresh of the read copy is a full copy of a warehouse over 1 GB (the filesystem cannot clone it); without this, server mode refuses to start there",
+          "type": [
+            "boolean",
+            "null"
+          ],
+          "default": false
+        },
+        "quackHost": {
+          "description": "the address croft serve listens on for DuckDB 2.0 clients over Quack (croft docs quack); anything but loopback must sit behind an HTTPS reverse proxy",
+          "type": [
+            "string",
+            "null"
+          ],
+          "pattern": "^[^\\s/?#@]+$",
+          "default": "127.0.0.1"
+        },
+        "quackPort": {
+          "description": "the port for Quack; 0 picks a free one and the banner says which",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "minimum": 0,
+          "maximum": 65535,
+          "default": 9494
+        },
+        "quackPlaintextOnNetwork": {
+          "description": "accept that a quackHost other than loopback carries keys and queries in plaintext, behind an HTTPS reverse proxy of your own; without this croft serve refuses to start with such an address (ask the user first)",
+          "type": [
+            "boolean",
+            "null"
+          ],
+          "default": false
+        },
+        "quackMaxConcurrent": {
+          "description": "Quack queries running at once, over all sessions; past it a query is refused with a retryable answer (1-64)",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "minimum": 1,
+          "maximum": 64,
+          "default": 4
+        }
+      }
+    },
+    "lake": {
+      "description": "lake mode: keep the warehouse in a DuckLake instead of the file. A shared lake is a Postgres catalog and an S3-compatible bucket; a SQLite catalog and a local folder are for croft's own tests and are refused otherwise (croft docs lake)",
+      "type": [
+        "object",
+        "null"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "enabled": {
+          "description": "lake mode: false names a lake the project is not in yet; the warehouse stays the file until croft move-to-lake copies it into the lake and sets this to true. Setting it back to false returns to the untouched file (writes made in the lake since are not carried back)",
+          "type": [
+            "boolean",
+            "null"
+          ],
+          "default": true
+        },
+        "catalog": {
+          "description": "where the lake keeps its table list",
+          "type": [
+            "object",
+            "null"
+          ],
+          "additionalProperties": false,
+          "properties": {
+            "kind": {
+              "description": "lake mode: keep the warehouse in a DuckLake. \"postgres\" is a shared lake (a Postgres catalog and a bucket); \"sqlite\" (a local lake) is for croft's own tests and is refused otherwise (croft docs lake)",
+              "type": [
+                "string",
+                "null"
+              ],
+              "enum": [
+                "postgres",
+                "sqlite",
+                null
+              ]
+            },
+            "host": {
+              "description": "the Postgres server that holds the lake's catalog, e.g. \"db.example.com\"",
+              "type": [
+                "string",
+                "null"
+              ],
+              "pattern": "^[^\\s/?#@:]+$|^\\[[0-9A-Fa-f:.]+\\]$"
+            },
+            "port": {
+              "description": "the Postgres server's port",
+              "type": [
+                "integer",
+                "null"
+              ],
+              "minimum": 1,
+              "maximum": 65535,
+              "default": 5432
+            },
+            "database": {
+              "description": "the Postgres database that holds the lake's catalog and nothing else",
+              "type": [
+                "string",
+                "null"
+              ],
+              "pattern": "^[A-Za-z_][A-Za-z0-9_$-]*$"
+            },
+            "sslMode": {
+              "description": "how croft uses TLS to the catalog: \"verify-full\" checks the server's certificate and host name (the right choice for any catalog on another machine), \"require\" encrypts and does not check the host name, \"prefer\" encrypts when the server offers it, \"disable\" never encrypts (croft docs lake)",
+              "type": [
+                "string",
+                "null"
+              ],
+              "enum": [
+                "verify-full",
+                "require",
+                "prefer",
+                "disable",
+                null
+              ]
+            },
+            "sslRootCert": {
+              "description": "with \"verify-full\": the PEM file of certificate authorities the catalog's certificate must be signed by, relative to the project folder, `~/` for the home folder; leave it out to use the operating system's bundle (a hosted Postgres such as Neon)",
+              "type": [
+                "string",
+                "null"
+              ],
+              "minLength": 1
+            },
+            "writer": {
+              "description": "the login croft writes the catalog with",
+              "type": [
+                "object",
+                "null"
+              ],
+              "additionalProperties": false,
+              "properties": {
+                "user": {
+                  "description": "the login croft writes the catalog with",
+                  "type": [
+                    "string",
+                    "null"
+                  ],
+                  "pattern": "^[A-Za-z_][A-Za-z0-9_$.-]*$"
+                },
+                "passwordSecret": {
+                  "description": "the NAME of the secret (.env, the shell or secretsFrom) that holds the writer login's password",
+                  "type": [
+                    "string",
+                    "null"
+                  ],
+                  "pattern": "^[A-Za-z_][A-Za-z0-9_]*$"
+                }
+              }
+            },
+            "reader": {
+              "description": "the read-only login that croft serve and every command that only reads use; it must differ from the writer's",
+              "type": [
+                "object",
+                "null"
+              ],
+              "additionalProperties": false,
+              "properties": {
+                "user": {
+                  "description": "the read-only login that croft serve and every command that only reads use; it must differ from the writer's",
+                  "type": [
+                    "string",
+                    "null"
+                  ],
+                  "pattern": "^[A-Za-z_][A-Za-z0-9_$.-]*$"
+                },
+                "passwordSecret": {
+                  "description": "the NAME of the secret that holds the read-only login's password",
+                  "type": [
+                    "string",
+                    "null"
+                  ],
+                  "pattern": "^[A-Za-z_][A-Za-z0-9_]*$"
+                }
+              }
+            },
+            "path": {
+              "description": "a local lake's SQLite catalog file, relative to the project folder, e.g. \"lake/catalog.sqlite\"",
+              "type": [
+                "string",
+                "null"
+              ],
+              "minLength": 1
+            }
+          }
+        },
+        "bucket": {
+          "description": "the S3-compatible bucket and folder that hold the lake's Parquet files (a lake with a Postgres catalog)",
+          "type": [
+            "object",
+            "null"
+          ],
+          "additionalProperties": false,
+          "properties": {
+            "name": {
+              "description": "the S3-compatible bucket that holds the lake's Parquet files",
+              "type": [
+                "string",
+                "null"
+              ],
+              "pattern": "^[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]$"
+            },
+            "folder": {
+              "description": "a folder of the bucket that holds NOTHING BUT this lake: DuckLake's own cleanup deletes files in it that it does not recognise",
+              "type": [
+                "string",
+                "null"
+              ],
+              "pattern": "^[A-Za-z0-9._-]+(/[A-Za-z0-9._-]+)*/?$"
+            },
+            "endpoint": {
+              "description": "host[:port] of the S3-compatible store, without a scheme, e.g. \"abc123.r2.cloudflarestorage.com\"",
+              "type": [
+                "string",
+                "null"
+              ],
+              "pattern": "^[^\\s/?#@]+$"
+            },
+            "region": {
+              "description": "the store's region name, e.g. \"us-east-1\" or \"auto\"",
+              "type": [
+                "string",
+                "null"
+              ],
+              "pattern": "^[A-Za-z0-9-]{1,30}$"
+            },
+            "urlStyle": {
+              "description": "how the store's addresses are written",
+              "type": [
+                "string",
+                "null"
+              ],
+              "enum": [
+                "path",
+                "vhost",
+                null
+              ],
+              "default": "path"
+            },
+            "useSsl": {
+              "description": "reach the store over HTTPS; false only for a store on this machine",
+              "type": [
+                "boolean",
+                "null"
+              ],
+              "default": true
+            },
+            "sslRootCert": {
+              "description": "a PEM file of the certificate authorities the store's certificate is signed by, relative to the project folder; for a store with a private authority's certificate (default: this machine's CA bundle, else Bun's own roots)",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "writer": {
+              "description": "the bucket key croft writes with, by the names of the secrets that hold it",
+              "type": [
+                "object",
+                "null"
+              ],
+              "additionalProperties": false,
+              "properties": {
+                "keyIdSecret": {
+                  "description": "the NAME of the secret that holds the writer bucket key's id",
+                  "type": [
+                    "string",
+                    "null"
+                  ],
+                  "pattern": "^[A-Za-z_][A-Za-z0-9_]*$"
+                },
+                "secretKeySecret": {
+                  "description": "the NAME of the secret that holds the writer bucket key's secret",
+                  "type": [
+                    "string",
+                    "null"
+                  ],
+                  "pattern": "^[A-Za-z_][A-Za-z0-9_]*$"
+                },
+                "sessionTokenSecret": {
+                  "description": "the NAME of the secret that holds the writer key's session token, when the key is temporary",
+                  "type": [
+                    "string",
+                    "null"
+                  ],
+                  "pattern": "^[A-Za-z_][A-Za-z0-9_]*$"
+                }
+              }
+            },
+            "reader": {
+              "description": "the read-only bucket key every command that only reads uses, and croft serve, by the names of the secrets that hold it",
+              "type": [
+                "object",
+                "null"
+              ],
+              "additionalProperties": false,
+              "properties": {
+                "keyIdSecret": {
+                  "description": "the NAME of the secret that holds the read-only bucket key's id",
+                  "type": [
+                    "string",
+                    "null"
+                  ],
+                  "pattern": "^[A-Za-z_][A-Za-z0-9_]*$"
+                },
+                "secretKeySecret": {
+                  "description": "the NAME of the secret that holds the read-only bucket key's secret",
+                  "type": [
+                    "string",
+                    "null"
+                  ],
+                  "pattern": "^[A-Za-z_][A-Za-z0-9_]*$"
+                },
+                "sessionTokenSecret": {
+                  "description": "the NAME of the secret that holds the read-only key's session token, when the key is temporary",
+                  "type": [
+                    "string",
+                    "null"
+                  ],
+                  "pattern": "^[A-Za-z_][A-Za-z0-9_]*$"
+                }
+              }
+            }
+          }
+        },
+        "dataPath": {
+          "description": "a local lake's folder for its Parquet files, relative to the project folder, e.g. \"lake/data\"; it holds nothing else",
+          "type": [
+            "string",
+            "null"
+          ],
+          "minLength": 1
+        },
+        "maintenance": {
+          "description": "when croft runs the lake's maintenance by itself (croft docs lake)",
+          "type": [
+            "object",
+            "null"
+          ],
+          "additionalProperties": false,
+          "properties": {
+            "enabled": {
+              "description": "lake mode: croft runs the lake's maintenance by itself (flush, expire, merge, rewrite, clean up) after a run and from the scheduler; false leaves it to croft maintain by hand",
+              "type": [
+                "boolean",
+                "null"
+              ],
+              "default": true
+            },
+            "everyHours": {
+              "description": "lake mode: how many hours after the last pass the next one is due (1 to 720); what a pass keeps is the trash's promise, 30 days or 5 versions per asset, and is not a setting",
+              "type": [
+                "integer",
+                "null"
+              ],
+              "minimum": 1,
+              "maximum": 720,
+              "default": 24
+            }
+          }
+        }
+      }
+    },
+    "notify": {
+      "description": "what happens when a scheduled or unattended run fails, or an ingest with allowFailure does",
+      "type": [
+        "object",
+        "null"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "desktop": {
+          "description": "desktop notification when a scheduled run fails, or one of its ingests with allowFailure does",
+          "type": [
+            "boolean",
+            "null"
+          ],
+          "default": true
+        },
+        "webhook": {
+          "description": "http(s) URL that receives the failure envelope of a scheduled run, of a failed croft run --unattended, and of a run not at a terminal in which an ingest with allowFailure failed or whose only failure is NO_GOOD_LOAD",
+          "type": [
+            "string",
+            "null"
+          ],
+          "pattern": "^https?://\\S+$",
+          "default": null
+        },
+        "webhookSecret": {
+          "description": "instead of webhook: the NAME of the secret (.env, the shell or secretsFrom) that holds that address",
+          "type": [
+            "string",
+            "null"
+          ],
+          "pattern": "^[A-Za-z_][A-Za-z0-9_.-]*$",
+          "default": null
+        },
+        "webhookFormat": {
+          "description": "what the webhook receives: the failure envelope as JSON, or one line of plain text",
+          "type": [
+            "string",
+            "null"
+          ],
+          "enum": [
+            "json",
+            "text",
+            null
+          ],
+          "default": "json"
+        },
+        "pingSecret": {
+          "description": "the NAME of the secret that holds an address requested after each good croft run --unattended",
+          "type": [
+            "string",
+            "null"
+          ],
+          "pattern": "^[A-Za-z_][A-Za-z0-9_.-]*$",
+          "default": null
+        }
+      }
+    },
+    "concurrency": {
+      "description": "extractions that run at the same time in one run (1-64)",
+      "type": [
+        "integer",
+        "null"
+      ],
+      "minimum": 1,
+      "maximum": 64,
+      "default": 4
+    },
+    "run": {
+      "description": "DuckDB's limits while croft builds: croft run, croft preview, read-copy refreshes and a lake's maintenance. croft serve's queries have their own",
+      "type": [
+        "object",
+        "null"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "memoryLimit": {
+          "description": "DuckDB's memory_limit for each instance a build opens, e.g. \"2GB\" or \"512MiB\"; unset, DuckDB's own default (80% of the machine's memory)",
+          "type": [
+            "string",
+            "null"
+          ],
+          "pattern": "^(?=[0-9.]*[1-9])[0-9]+(\\.[0-9]+)? ?[KkMmGgTt][Ii]?[Bb]$"
+        },
+        "threads": {
+          "description": "DuckDB's threads while croft builds (1-1024); unset, one per core",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "minimum": 1,
+          "maximum": 1024
+        }
+      }
+    },
+    "http": {
+      "description": "settings for ctx.http, the requests assets make",
+      "type": [
+        "object",
+        "null"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "budgets": {
+          "description": "requests ctx.http may send to each host across runs and previews, e.g. {\"api.example.com\": {\"perHour\": 50, \"perDay\": 125}} (perMinute, perHour, perDay)",
+          "type": [
+            "object",
+            "null"
+          ],
+          "default": {},
+          "propertyNames": {
+            "pattern": "^([a-z0-9.-]+|\\[[0-9a-f:.]+\\])(:[0-9]+)?$"
+          },
+          "additionalProperties": {
+            "description": "the most requests to this host in any rolling minute, hour or day",
+            "type": [
+              "object",
+              "null"
+            ],
+            "additionalProperties": false,
+            "properties": {
+              "perMinute": {
+                "description": "requests in any 60 seconds",
+                "type": [
+                  "integer",
+                  "null"
+                ],
+                "minimum": 1,
+                "maximum": 1000000000
+              },
+              "perHour": {
+                "description": "requests in any 60 minutes",
+                "type": [
+                  "integer",
+                  "null"
+                ],
+                "minimum": 1,
+                "maximum": 1000000000
+              },
+              "perDay": {
+                "description": "requests in any 24 hours",
+                "type": [
+                  "integer",
+                  "null"
+                ],
+                "minimum": 1,
+                "maximum": 1000000000
+              }
+            }
+          }
+        }
+      }
+    },
+    "serve": {
+      "description": "the read server, the local HTTP server apps query through",
+      "type": [
+        "object",
+        "null"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "port": {
+          "description": "read server port",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "minimum": 1,
+          "maximum": 65535,
+          "default": 7447
+        },
+        "host": {
+          "description": "read server address; anything but loopback must sit behind HTTPS",
+          "type": [
+            "string",
+            "null"
+          ],
+          "pattern": "\\S",
+          "default": "127.0.0.1"
+        },
+        "queryTimeoutMs": {
+          "description": "deadline for one query over HTTP",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "minimum": 100,
+          "maximum": 3600000,
+          "default": 30000
+        },
+        "maxConcurrent": {
+          "description": "queries running in DuckDB at once; the rest queue",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "minimum": 1,
+          "maximum": 64,
+          "default": 4
+        },
+        "maxBytes": {
+          "description": "largest result in bytes; bigger results fail with QUERY_TOO_MANY_ROWS",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "minimum": 1024,
+          "maximum": 9007199254740991,
+          "default": 67108864
+        },
+        "maxRows": {
+          "description": "most rows one answer carries, whatever limit asks; more fail with QUERY_TOO_MANY_ROWS",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "minimum": 1,
+          "maximum": 10000000,
+          "default": 100000
+        },
+        "allowOrigins": {
+          "description": "browser origins allowed to call the read server, e.g. \"http://localhost:3000\"",
+          "type": [
+            "array",
+            "null"
+          ],
+          "items": {
+            "type": "string",
+            "pattern": "^https?://(\\[[0-9A-Fa-f:.]+\\]|[^/?#\\s:\\[\\]]+)(:[0-9]{1,5})?$"
+          },
+          "default": []
+        },
+        "sharedTables": {
+          "description": "the tables a key may read, by asset name, e.g. [\"orders\", \"customers\"]; none by default, and with none every key's query is refused (croft docs keys)",
+          "type": [
+            "array",
+            "null"
+          ],
+          "items": {
+            "type": "string",
+            "pattern": "^[a-z][a-z0-9_]*$"
+          },
+          "default": []
+        }
+      }
+    },
+    "stateDir": {
+      "description": "state folder; croft sets it when it moves state off a synced folder",
+      "type": [
+        "string",
+        "null"
+      ],
+      "pattern": "\\S"
+    },
+    "secretsFrom": {
+      "description": "where secrets come from besides the shell and .env (croft docs secrets)",
+      "type": [
+        "object",
+        "null"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "command": {
+          "description": "a command, run from the project folder without a shell, that prints the secrets the shell and .env lack as KEY=value lines, e.g. [\"sops\", \"-d\", \"--output-type\", \"dotenv\", \"secrets.enc.yaml\"] (croft docs secrets)",
+          "type": [
+            "array",
+            "null"
+          ],
+          "minItems": 1,
+          "items": {
+            "type": "string",
+            "minLength": 1
+          }
+        }
+      }
+    },
+    "after": {
+      "description": "a command run after each good croft run --unattended (croft docs unattended)",
+      "type": [
+        "object",
+        "null"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "command": {
+          "description": "the program and its arguments, run from the project folder without a shell",
+          "type": [
+            "array",
+            "null"
+          ],
+          "minItems": 1,
+          "items": {
+            "type": "string",
+            "minLength": 1
+          }
+        },
+        "timeout": {
+          "description": "how long it may take before it is stopped, e.g. \"10m\" (1 second to 24 hours)",
+          "type": [
+            "string",
+            "null"
+          ],
+          "default": "30m"
+        },
+        "secrets": {
+          "description": "the NAMES of the secrets it is handed; it gets no other secret croft knows of",
+          "type": [
+            "array",
+            "null"
+          ],
+          "items": {
+            "type": "string",
+            "pattern": "^[A-Za-z_][A-Za-z0-9_.-]*$"
+          }
+        }
+      }
+    },
+    "jobs": {
+      "description": "named jobs for croft run --unattended --job <name>",
+      "type": [
+        "object",
+        "null"
+      ],
+      "propertyNames": {
+        "type": "string",
+        "pattern": "^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$"
+      },
+      "additionalProperties": {
+        "type": [
+          "object",
+          "null"
+        ],
+        "additionalProperties": false,
+        "properties": {
+          "after": {
+            "description": "a command run after each good croft run --unattended (croft docs unattended)",
+            "type": [
+              "object",
+              "null"
+            ],
+            "additionalProperties": false,
+            "properties": {
+              "command": {
+                "description": "the program and its arguments, run from the project folder without a shell",
+                "type": [
+                  "array",
+                  "null"
+                ],
+                "minItems": 1,
+                "items": {
+                  "type": "string",
+                  "minLength": 1
+                }
+              },
+              "timeout": {
+                "description": "how long it may take before it is stopped, e.g. \"10m\" (1 second to 24 hours)",
+                "type": [
+                  "string",
+                  "null"
+                ],
+                "default": "30m"
+              },
+              "secrets": {
+                "description": "the NAMES of the secrets it is handed; it gets no other secret croft knows of",
+                "type": [
+                  "array",
+                  "null"
+                ],
+                "items": {
+                  "type": "string",
+                  "pattern": "^[A-Za-z_][A-Za-z0-9_.-]*$"
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+}

@@ -16,13 +16,13 @@ export interface CatalogTls { sslMode: CatalogSslMode; sslRootCert?: string }
 
 /**
  * The catalog's TLS as DuckDB is given it. `verify-full` resolves its CA file: the one `sslRootCert` names (relative to the project folder,
- * `~/` for the home folder), else this machine's CA bundle. A file that is not there, or no bundle at all, is CONFIG_INVALID naming the
+ * `~/` for the home folder), else this machine's CA bundle, else Bun's own roots. A named file that is not there is CONFIG_INVALID naming the
  * setting: nothing has been attached, and a check that cannot be made must not be skipped.
  */
 export function catalogTls(
   catalog: { sslMode: CatalogSslMode; sslRootCert?: string },
   root: string,
-  o: { home?: string; env?: NodeJS.ProcessEnv; file?: (p: string) => boolean } = {},
+  o: { stateDir: string; home?: string; env?: NodeJS.ProcessEnv; file?: (p: string) => boolean; roots?: readonly string[] },
 ): CatalogTls {
   if (catalog.sslMode !== "verify-full") return { sslMode: catalog.sslMode };
   const file = o.file ?? isFile;
@@ -39,7 +39,7 @@ export function catalogTls(
     }
     return { sslMode: "verify-full", sslRootCert: path };
   }
-  const bundle = findCaBundle({ needs: `"lake.catalog.sslMode" is "verify-full"`, setting: "lake.catalog.sslRootCert", ...(o.env ? { env: o.env } : {}), file });
+  const bundle = findCaBundle({ needs: `"lake.catalog.sslMode" is "verify-full"`, setting: "lake.catalog.sslRootCert", stateDir: o.stateDir, ...(o.env ? { env: o.env } : {}), ...(o.roots ? { roots: o.roots } : {}), file });
   return { sslMode: "verify-full", sslRootCert: bundle };
 }
 

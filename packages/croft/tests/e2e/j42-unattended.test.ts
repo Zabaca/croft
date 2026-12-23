@@ -1,4 +1,4 @@
-// Journey 41: a project run from somebody's own cron (DESIGN.md §8 "Unattended runs", D213). Each night
+// Journey 42: a project run from somebody's own cron (DESIGN.md §8 "Unattended runs", D213). Each night
 // `croft run --unattended --job nightly` loads the orders and then publishes a report with the project's own script.
 // The alert address carries a token, so it is a secret in .env, like the ping's. A good night pings; a night the API
 // is down sends one alert; a night the publish script fails sends one alert and keeps the loaded data; a night the
@@ -7,7 +7,7 @@ import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { join } from "node:path";
 import { cleanupAll, initProject, json, type MockApi, mockApi, ndjson, show } from "./harness.ts";
 
-const KEY = "shop-key-j41-0123456789abcdef";
+const KEY = "shop-key-j42-0123456789abcdef";
 let api: MockApi;
 let hook: ReturnType<typeof Bun.serve>;
 const posts: { path: string; body: string }[] = [];
@@ -51,7 +51,7 @@ appendFileSync("report.ndjson", JSON.stringify({ run: process.env.CROFT_RUN_ID, 
   token: process.env.PUBLISH_TOKEN, rows: JSON.parse(q.stdout.toString()).data.rows }) + "\\n");
 `;
 
-describe("journey 41: unattended runs from cron", () => {
+describe("journey 42: unattended runs from cron", () => {
   test("a good night pings and publishes; every bad night sends one alert and nothing else", async () => {
     let apiDown = false;
     api.route("/v1/orders", () => (apiDown ? json({ error: "maintenance" }, { status: 400 }) : json([{ id: 1 }, { id: 2 }, { id: 3 }])));

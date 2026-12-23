@@ -10,9 +10,11 @@ import { checkTimeZone, parseDuration, systemTimeZone } from "../core/time.ts";
 import type { Fix, Problem } from "../core/types.ts";
 import { joinPath, scanJson, type JsonPosition } from "./json-locate.ts";
 import { type LakeConfig, lakeLabel, lakeLocationIssues, validateLake } from "./lake-config.ts";
+import { ENV_VAR, mergeSettings, otherWarehouse, type Overlay, selectOverlay, unknownRemovals } from "./overlay.ts";
 import { didYouMean } from "./suggest.ts";
 
 export { type LakeConfig } from "./lake-config.ts";
+export { ENV_VAR, type Overlay } from "./overlay.ts";
 
 export const CONFIG_FILE = "croft.json";
 
@@ -111,7 +113,7 @@ export const CONFIG_KEYS: { key: string; type: string; default: string; descript
   { key: "lake.catalog.port", type: "integer", default: "5432", description: "the Postgres server's port" },
   { key: "lake.catalog.database", type: "string", default: "(required, postgres)", description: "the Postgres database that holds the lake's catalog and nothing else" },
   { key: "lake.catalog.sslMode", type: "\"verify-full\" | \"require\" | \"prefer\" | \"disable\"", default: "\"verify-full\" (\"prefer\" for a host on this machine)", description: "how croft uses TLS to the catalog: \"verify-full\" checks the server's certificate and host name (the right choice for any catalog on another machine), \"require\" encrypts and does not check the host name, \"prefer\" encrypts when the server offers it, \"disable\" never encrypts (croft docs lake)" },
-  { key: "lake.catalog.sslRootCert", type: "string", default: "(this machine's CA bundle)", description: "with \"verify-full\": the PEM file of certificate authorities the catalog's certificate must be signed by, relative to the project folder, `~/` for the home folder; leave it out to use the operating system's bundle (a hosted Postgres such as Neon)" },
+  { key: "lake.catalog.sslRootCert", type: "string", default: "(this machine's CA bundle, else Bun's own roots)", description: "with \"verify-full\": the PEM file of certificate authorities the catalog's certificate must be signed by, relative to the project folder, `~/` for the home folder; leave it out to use the operating system's bundle (a hosted Postgres such as Neon)" },
   { key: "lake.catalog.writer.user", type: "string", default: "(required, postgres)", description: "the login croft writes the catalog with" },
   { key: "lake.catalog.writer.passwordSecret", type: "string", default: "(required, postgres)", description: "the NAME of the secret (.env, the shell or secretsFrom) that holds the writer login's password" },
   { key: "lake.catalog.reader.user", type: "string", default: "(required, postgres)", description: "the read-only login that croft serve and every command that only reads use; it must differ from the writer's" },
@@ -123,7 +125,7 @@ export const CONFIG_KEYS: { key: string; type: string; default: string; descript
   { key: "lake.bucket.region", type: "string", default: "(the store's default)", description: "the store's region name, e.g. \"us-east-1\" or \"auto\"" },
   { key: "lake.bucket.urlStyle", type: "\"path\" | \"vhost\"", default: "\"path\"", description: "how the store's addresses are written" },
   { key: "lake.bucket.useSsl", type: "boolean", default: "true", description: "reach the store over HTTPS; false only for a store on this machine" },
-  { key: "lake.bucket.sslRootCert", type: "string", default: "(this machine's CA bundle)", description: "a PEM file of the certificate authorities the store's certificate is signed by, relative to the project folder (~/ for the home folder); for a store with a private authority's certificate" },
+  { key: "lake.bucket.sslRootCert", type: "string", default: "(this machine's CA bundle, else Bun's own roots)", description: "a PEM file of the certificate authorities the store's certificate is signed by, relative to the project folder (~/ for the home folder); for a store with a private authority's certificate" },
   { key: "lake.bucket.writer.keyIdSecret", type: "string", default: "(required, postgres)", description: "the NAME of the secret that holds the writer bucket key's id" },
   { key: "lake.bucket.writer.secretKeySecret", type: "string", default: "(required, postgres)", description: "the NAME of the secret that holds the writer bucket key's secret" },
   { key: "lake.bucket.writer.sessionTokenSecret", type: "string", default: "(none)", description: "the NAME of the secret that holds the writer key's session token, when the key is temporary" },
@@ -186,10 +188,12 @@ export interface ConfigIssue {
   line?: number;
   column?: number;
   fix?: Fix;
+  /** The settings file it is in, when not croft.json. */
+  file?: string | null;               // the file it is in; croft.json when unset, null for one in no file (CROFT_ENV's value)
 }
 export type ConfigResult = { ok: true; config: CroftConfig } | { ok: false; issues: ConfigIssue[] };
 
-type Locate = (path: string) => JsonPosition | undefined;
+type Locate = (path: string) => (JsonPosition & { file?: string }) | undefined;
 
 /** Where a croft.json lives, so its paths can be checked against the project folder (and ~). */
 export interface ConfigPlace { root: string; home?: string }
@@ -199,17 +203,76 @@ export function withoutBom(text: string): string {
   return text.charCodeAt(0) === 0xfeff ? text.slice(1) : text;
 }
 
-/** Parse and validate the text of croft.json. With `place`, stateDir and database are checked on disk too. */
-export function parseConfig(text: string, place?: ConfigPlace): ConfigResult {
+type Parsed = { ok: true; raw: unknown; paths: Map<string, JsonPosition> } | { ok: false; issues: ConfigIssue[] };
+
+function parseSettings(text: string, file: string): Parsed {
   const scan = scanJson(text);
   if (!scan.ok) {
     return { ok: false, issues: [{
-      path: "", message: `croft.json is not valid JSON: ${scan.message}`, line: scan.at.line, column: scan.at.column,
+      path: "", message: `${file} is not valid JSON: ${scan.message}`, line: scan.at.line, column: scan.at.column,
       hint: `fix the JSON at line ${scan.at.line}, column ${scan.at.column}`,
+      ...(file === CONFIG_FILE ? {} : { file }),
     }] };
   }
-  const raw: unknown = JSON.parse(withoutBom(text));
-  return validateConfig(raw, (path) => scan.paths.get(path), place);
+  return { ok: true, raw: JSON.parse(withoutBom(text)), paths: scan.paths };
+}
+
+/** Parse and validate the text of croft.json, with `over`'s text laid over it (project/overlay.ts). With `place`, stateDir
+ *  and database are checked on disk too. */
+export function parseConfig(text: string, place?: ConfigPlace, over?: { file: string; text: string }): ConfigResult {
+  const base = parseSettings(text, CONFIG_FILE);
+  if (!base.ok) return base;
+  if (!over) return validateConfig(base.raw, (path) => base.paths.get(path), place);
+  const top = parseSettings(over.text, over.file);
+  if (!top.ok) return top;
+  const { file } = over;
+  if (!isPlainObject(top.raw)) {
+    return { ok: false, issues: [{ path: "", file, message: `${file} must hold a JSON object of the keys that differ; found ${kindOf(top.raw)}`, hint: `write ${file} as {…}, or {} when nothing differs` }] };
+  }
+  if (!isPlainObject(base.raw)) return validateConfig(base.raw, (path) => base.paths.get(path), place);
+
+  const own: ConfigIssue[] = [];
+  const at = (path: string) => {
+    const p = top.paths.get(path);
+    return p ? { file, line: p.line, column: p.column } : { file };
+  };
+  const layer = { ...top.raw };
+  if ("timezone" in layer) {
+    own.push({
+      path: "timezone", ...at("timezone"),
+      message: `"timezone" cannot be set in ${file}: the time zone is part of every transform's code version, so a machine with another one would rebuild them all and read dates and JSON timestamps differently`,
+      hint: `remove "timezone" from ${file}; the one in croft.json applies on every machine`,
+    });
+    delete layer.timezone;
+  }
+  const keys = CONFIG_KEYS.map((k) => k.key);
+  for (const i of unknownRemovals(base.raw, layer, keys, { "http.budgets": BUDGET_KEYS, jobs: JOB_KEYS })) own.push({ ...i, ...at(i.path) });
+
+  const shared = new Set<string>();
+  const merged = mergeSettings(base.raw, layer, shared);
+  const result = validateConfig(merged, (path) => {
+    const p = shared.has(path) ? undefined : top.paths.get(path);
+    return p ? { ...p, file } : base.paths.get(path);
+  }, place);
+  // Another warehouse needs a state folder of its own: the one there would describe this one's data as the other's.
+  if (result.ok) own.push(...sharedState(base.raw, merged, file, at("stateDir"), place));
+  if (!own.length) return result;
+  return { ok: false, issues: [...own, ...(result.ok ? [] : result.issues)] };
+}
+
+function sharedState(base: Record<string, unknown>, merged: Record<string, unknown>, file: string, where: { file: string }, place?: ConfigPlace): ConfigIssue[] {
+  const root = place?.root ?? "/project";
+  const path = (v: string) => resolve(root, expandHome(v, place?.home ?? homedir()));
+  const changed = otherWarehouse(base, merged, DEFAULTS.database, path);
+  const stateDir = (c: Record<string, unknown>) => path(typeof c.stateDir === "string" && c.stateDir ? c.stateDir : ".croft");
+  if (!changed.length || stateDir(base) !== stateDir(merged)) return [];
+  const names = changed.map((n) => `"${n}"`).join(" and ");
+  const own = `${typeof base.stateDir === "string" && base.stateDir ? base.stateDir.replace(/\/+$/, "") : ".croft"}/${file.split(".")[1]}`;
+  return [{
+    path: "stateDir", ...where,
+    message: `${file} changes ${names}, so it names another warehouse than ${CONFIG_FILE}, and it keeps the same state folder: the run history in it would describe one warehouse's data as the other's, and a run could skip what was never built`,
+    hint: `give it a state folder of its own: add "stateDir": "${own}" to ${file}`,
+  }];
 }
 
 /**
@@ -231,11 +294,12 @@ export function validateConfig(raw: unknown, locate: Locate = () => undefined, p
   const issues: ConfigIssue[] = [];
   const add = (path: string, message: string, hint: string, fix?: Fix) => {
     const at = locate(path);
-    issues.push({ path, message, hint, ...(at ? { line: at.line, column: at.column } : {}), ...(fix ? { fix } : {}) });
+    issues.push({ path, message, hint, ...(at ? { line: at.line, column: at.column } : {}), ...(at?.file ? { file: at.file } : {}), ...(fix ? { fix } : {}) });
   };
+  const fileOf = (path: string): string => locate(path)?.file ?? CONFIG_FILE;
   const editFix = (path: string, description: string, from: string, to: string): Fix => {
     const at = locate(path);
-    return { kind: "edit", description, file: CONFIG_FILE, ...(at ? { line: at.line } : {}), replace: { from, to } };
+    return { kind: "edit", description, file: fileOf(path), ...(at ? { line: at.line } : {}), replace: { from, to } };
   };
 
   if (!isPlainObject(raw)) {
@@ -251,8 +315,8 @@ export function validateConfig(raw: unknown, locate: Locate = () => undefined, p
       const guess = didYouMean(key, known.filter((k) => k !== "$schema"));
       if (guess) add(path, `unknown key "${path}"; did you mean "${joinPath(parent, guess)}"?`, `rename "${key}" to "${guess}"`,
         editFix(path, `rename "${key}" to "${guess}"`, `"${key}"`, `"${guess}"`));
-      else add(path, `unknown key "${path}"; ${parent ? `"${parent}"` : "croft.json"} takes ${known.filter((k) => k !== "$schema").map((k) => `"${k}"`).join(", ")}`,
-        `remove "${key}" from croft.json (croft docs config lists every key)`);
+      else add(path, `unknown key "${path}"; ${parent ? `"${parent}"` : fileOf(path)} takes ${known.filter((k) => k !== "$schema").map((k) => `"${k}"`).join(", ")}`,
+        `remove "${key}" from ${fileOf(path)} (croft docs config lists every key)`);
     }
   };
   unknownKeys(raw, TOP_KEYS, "");
@@ -356,7 +420,7 @@ export function validateConfig(raw: unknown, locate: Locate = () => undefined, p
     // Server mode over a lake (D183) is allowed: croft serve's process attaches the lake itself, so there is no copy.
     if (raw.readCopy === true) {
       add("readCopy", `"readCopy" does not apply to a lake: readers attach the lake itself and always see its last snapshot`,
-        'remove "readCopy" from croft.json');
+        `remove "readCopy" from ${fileOf("readCopy")}`);
     }
   }
 
@@ -598,15 +662,15 @@ function locationIssues(database: string, stateDir: string | null, place: Config
 /** One CONFIG_INVALID problem per issue (for `doctor` and `validate`, which report all of them). */
 export function configProblems(issues: ConfigIssue[], file = CONFIG_FILE): Problem[] {
   return issues.map((i) => problem("CONFIG_INVALID", {
-    message: i.message, hint: i.hint, file,
+    message: i.message, hint: i.hint, ...(i.file === null ? {} : { file: i.file ?? file }),
     ...(i.line !== undefined ? { line: i.line, column: i.column } : {}),
     fix: i.fix ?? { kind: "manual", description: i.hint },
     details: { key: i.path || null },
   }));
 }
 
-/** Read and validate <root>/croft.json. Throws CONFIG_INVALID listing every issue. */
-export function readConfig(root: string, home?: string): CroftConfig {
+/** <root>/croft.json and, when CROFT_ENV selects one, the file laid over it, read and validated. */
+function loadSettings(root: string, env: Record<string, string | undefined>, home?: string): { result: ConfigResult; overlay: Overlay | null } {
   const file = join(root, CONFIG_FILE);
   let text: string;
   try {
@@ -618,9 +682,30 @@ export function readConfig(root: string, home?: string): CroftConfig {
       file: CONFIG_FILE,
     });
   }
-  const result = parseConfig(text, { root, home });
+  const overlay = selectOverlay(root, env);
+  if (overlay && "message" in overlay) return { result: { ok: false, issues: [{ path: "", ...overlay }] }, overlay: null };
+  if (!overlay) return { result: parseConfig(text, { root, home }), overlay: null };
+  let over: string;
+  try {
+    over = readFileSync(join(root, overlay.file), "utf8");
+  } catch (e) {
+    const missing = (e as NodeJS.ErrnoException).code === "ENOENT";
+    return { overlay, result: { ok: false, issues: [{
+      path: "", file: overlay.file,
+      message: missing
+        ? `${ENV_VAR} is "${overlay.env}", but there is no ${overlay.file} in ${root}; croft does not fall back to croft.json alone`
+        : `${ENV_VAR} is "${overlay.env}", but ${overlay.file} cannot be read: ${(e as Error).message}`,
+      hint: missing ? `add ${overlay.file} with the keys that differ on this machine ({} when none do), or unset ${ENV_VAR}` : `check that ${overlay.file} is a readable file`,
+    }] } };
+  }
+  return { result: parseConfig(text, { root, home }, { file: overlay.file, text: over }), overlay };
+}
+
+/** The project's settings: <root>/croft.json, with what `env`'s CROFT_ENV lays over it. Throws CONFIG_INVALID listing every issue. */
+export function readConfig(root: string, home?: string, env: Record<string, string | undefined> = process.env): CroftConfig {
+  const { result, overlay } = loadSettings(root, env, home);
   if (result.ok) return result.config;
-  throw configError(result.issues);
+  throw configError(result.issues, overlay);
 }
 
 /** What an alert needs from croft.json: where to send it, and the command that may hold the address. */
@@ -629,15 +714,22 @@ export interface AlertSettings { notify: NotifyConfig; secretsFrom: SecretsFrom 
 /**
  * The alert settings of a croft.json that does not validate (D213): a run that fails for its config can still say so, as
  * far as the keys that name the address are readable. Null when the file cannot be read or is not JSON: then there is no
- * address to know. Each key is taken only when it is usable as it is; nothing is reported here.
+ * address to know. Each key is taken only when it is usable as it is; nothing is reported here. The file CROFT_ENV lays
+ * over croft.json counts where it can be read, so a server's own address is the one used.
  */
-export function looseAlertSettings(root: string): AlertSettings | null {
-  let raw: unknown;
-  try {
-    raw = JSON.parse(withoutBom(readFileSync(join(root, CONFIG_FILE), "utf8")));
-  } catch {
-    return null;
-  }
+export function looseAlertSettings(root: string, env: Record<string, string | undefined> = process.env): AlertSettings | null {
+  const read = (file: string): unknown => {
+    try {
+      return JSON.parse(withoutBom(readFileSync(join(root, file), "utf8")));
+    } catch {
+      return undefined;
+    }
+  };
+  let raw = read(CONFIG_FILE);
+  if (raw === undefined) return null;
+  const overlay = selectOverlay(root, env);
+  const over = overlay && "env" in overlay ? read(overlay.file) : undefined;
+  if (isPlainObject(raw) && isPlainObject(over)) raw = mergeSettings(raw, over, new Set());
   const n = isPlainObject(raw) && isPlainObject(raw.notify) ? raw.notify : {};
   const name = (v: unknown) => (typeof v === "string" && SECRET_KEY.test(v) ? v : null);
   const webhook = typeof n.webhook === "string" && isHttpUrl(n.webhook) ? n.webhook : null;
@@ -661,14 +753,16 @@ export function afterSecretNames(config: Pick<CroftConfig, "after" | "jobs">): s
   return [...new Set([config.after, ...Object.values(config.jobs).map((j) => j.after)].flatMap((a) => a?.secrets ?? []))];
 }
 
-function configError(issues: ConfigIssue[]): CroftError {
+function configError(issues: ConfigIssue[], overlay: Overlay | null): CroftError {
   const first = issues[0]!;
+  const what = overlay ? `${CONFIG_FILE} with ${overlay.file} over it` : CONFIG_FILE;
+  const where = (i: ConfigIssue) => (i.line === undefined ? "" : `${overlay || i.file ? `${i.file ?? CONFIG_FILE} ` : ""}line ${i.line}: `);
   const message = issues.length === 1 ? first.message
-    : `croft.json has ${issues.length} problems:\n${issues.map((i) => `${i.line ? `line ${i.line}: ` : ""}${i.message}`).join("\n")}`;
+    : `${what} has ${issues.length} problems:\n${issues.map((i) => `${where(i)}${i.message}`).join("\n")}`;
   return new CroftError("CONFIG_INVALID", {
     message,
     hint: issues.length === 1 ? first.hint : `${first.hint} (and fix the other ${issues.length - 1}; croft docs config lists every key)`,
-    file: CONFIG_FILE,
+    ...(first.file === null ? {} : { file: first.file ?? CONFIG_FILE }),
     ...(first.line !== undefined ? { line: first.line, column: first.column } : {}),
     fix: first.fix ?? { kind: "manual", description: first.hint },
     details: { issues },
@@ -713,6 +807,12 @@ export interface Project {
   timezone: string;
   databaseLabel: string;             // for the envelope: relative to the root when inside it
   relocated: boolean;                // database or state lives outside the project folder
+  overlay?: Overlay;                 // the file laid over croft.json, when CROFT_ENV selects one
+}
+
+/** Which settings the project runs with, for doctor and status: "croft.json", or with the file laid over it. */
+export function settingsWords(project: Pick<Project, "overlay">): string {
+  return project.overlay ? `${CONFIG_FILE} with ${project.overlay.file} over it (${ENV_VAR}=${project.overlay.env})` : CONFIG_FILE;
 }
 
 /**
@@ -724,11 +824,11 @@ export function warehouseExists(project: Project): boolean {
   return project.config.lake !== null || isFile(project.paths.database);
 }
 
-/** Whether the project at `root` names a lake, read from its croft.json without validating the rest (false when it cannot be read). For
- *  callers that are given a root and no loaded project, such as the resolver, which gates an asset's SQL differently in a lake (D140). */
-export function hasLake(root: string): boolean {
+/** Whether the project at `root` names a lake, by its settings (false when they cannot be read). For callers that are given a
+ *  root and no loaded project, such as the resolver, which gates an asset's SQL differently in a lake (D140). */
+export function hasLake(root: string, env: Record<string, string | undefined> = process.env): boolean {
   try {
-    const r = parseConfig(readFileSync(join(root, CONFIG_FILE), "utf8"));
+    const r = loadSettings(root, env).result;
     return r.ok && r.config.lake !== null;
   } catch {
     return false;
@@ -750,18 +850,31 @@ export function resolvePaths(root: string, config: CroftConfig, home = homedir()
   };
 }
 
-/** Find, read and validate the project. Throws PROJECT_NOT_FOUND or CONFIG_INVALID. */
-export function loadProject(opts: { cwd?: string; root?: string; home?: string } = {}): Project {
+/** The project's secretsFrom command by its settings, or null when it names none or they do not load. */
+export function secretsFromOf(root: string, env: Record<string, string | undefined> = process.env): SecretsFrom | null {
+  try {
+    const r = loadSettings(root, env).result;
+    return r.ok ? r.config.secretsFrom : null;
+  } catch {
+    return null;
+  }
+}
+
+/** Find, read and validate the project. Throws PROJECT_NOT_FOUND or CONFIG_INVALID. `env`: whose CROFT_ENV selects the settings. */
+export function loadProject(opts: { cwd?: string; root?: string; home?: string; env?: Record<string, string | undefined> } = {}): Project {
   const cwd = resolve(opts.cwd ?? process.cwd());
   const root = opts.root ? resolve(opts.root) : findRoot(cwd);
   if (!root || !isFile(join(root, CONFIG_FILE))) throw notFound(opts.root ? resolve(opts.root) : cwd, !!opts.root);
-  const config = readConfig(root, opts.home);
+  const env = opts.env ?? process.env;
+  const config = readConfig(root, opts.home, env);
+  const overlay = selectOverlay(root, env);
   const paths = resolvePaths(root, config, opts.home);
   const inside = (p: string) => p === root || p.startsWith(root + sep);
   return {
     root, config, paths, timezone: config.timezone,
     databaseLabel: config.lake ? lakeLabel(config.lake, root, opts.home) : inside(paths.database) ? relative(root, paths.database) : paths.database,
     relocated: !inside(paths.database) || !inside(paths.stateDir),
+    ...(overlay && "env" in overlay ? { overlay } : {}),
   };
 }
 

@@ -253,3 +253,39 @@ describe("croft.schema.json", () => {
     expect(pkg.files).toContain("croft.schema.json");
   });
 });
+
+/** croft.server.schema.json is croft.schema.json for a file that holds only what differs: nothing required, anything may be
+ *  null (which removes the key), and no timezone (D214). */
+function overlayOf(s: Schema): Schema {
+  const { required: _required, minProperties: _min, type, enum: values, properties, additionalProperties, ...rest } = s;
+  return {
+    ...rest,
+    ...(type === undefined ? {} : { type: [...new Set([type, "null"].flat())] }),
+    ...(values === undefined ? {} : { enum: [...values, null] }),
+    ...(properties === undefined ? {} : { properties: Object.fromEntries(Object.entries(properties).map(([k, v]) => [k, overlayOf(v)])) }),
+    ...(additionalProperties === undefined ? {} : { additionalProperties: typeof additionalProperties === "object" ? overlayOf(additionalProperties) : additionalProperties }),
+  };
+}
+
+describe("croft.server.schema.json", () => {
+  const path = fileURLToPath(new URL("../../croft.server.schema.json", import.meta.url));
+  const over = JSON.parse(readFileSync(path, "utf8")) as Schema;
+
+  test("is croft.schema.json for a partial file, without a timezone (change it with croft.schema.json)", () => {
+    const { timezone: _timezone, ...properties } = overlayOf(schema).properties!;
+    const { title: _title, description: _description, properties: own, ...rest } = over;
+    const { title: _t, description: _d, properties: _p, type: _type, ...expected } = overlayOf(schema);
+    expect(rest).toEqual({ ...expected, type: "object" });
+    const { $schema: ownSchema, ...ownRest } = own!;
+    const { $schema: baseSchema, ...baseRest } = properties;
+    expect(ownRest).toEqual(baseRest);
+    expect(ownSchema!.type).toEqual(baseSchema!.type!);
+  });
+
+  test("accepts a partial file and refuses a timezone and an unknown key", () => {
+    for (const ok of [{}, { secretsFrom: null, concurrency: 1 }, { lake: { enabled: true, catalog: { host: "db" }, bucket: { folder: "x/" } } }]) {
+      expect(valid(over, ok), JSON.stringify(ok)).toBe(true);
+    }
+    for (const bad of [{ timezone: "UTC" }, { concurency: 1 }, { concurrency: "1" }]) expect(valid(over, bad), JSON.stringify(bad)).toBe(false);
+  });
+});

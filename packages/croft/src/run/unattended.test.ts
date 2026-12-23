@@ -479,3 +479,17 @@ test("a scheduled run's alert with a croft.json that does not validate goes wher
   expect((await notifyScheduledFailure(root, { ...failure, scheduled: false, unattended: { job: null } }, { processEnv: cliEnv() })).status).toBe("sent");
   expect(alerts()).toHaveLength(1);
 });
+
+test("croft.server.json's address is the one used on a server, also when croft.json does not validate with it (D214)", async () => {
+  world.down = 400;
+  const root = project({ notify: { webhook: `${URL_}/hook/laptop` }, after: null });
+  writeFileSync(join(root, "croft.server.json"), JSON.stringify({ notify: { webhook: null, webhookSecret: "WEBHOOK_URL" } }));
+  expect((await unattended(root, [], { CROFT_ENV: "server" })).code).toBe(1);
+  expect(posts.map((p) => p.path)).toEqual(["/hook/T0-hook-secret-path"]);
+
+  posts.length = 0;
+  writeFileSync(join(root, "croft.server.json"), JSON.stringify({ notify: { webhook: null, webhookSecret: "WEBHOOK_URL" }, concurency: 2 }));
+  const r = await unattended(root, [], { CROFT_ENV: "server" });
+  expect(r.code, r.stderr + r.stdout).toBe(2);
+  expect(posts.map((p) => p.path)).toEqual(["/hook/T0-hook-secret-path"]);
+});

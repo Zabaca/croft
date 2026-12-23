@@ -332,12 +332,12 @@ describe("the pieces", () => {
 
   test("storeCaFile: the named file, relative to the project, ~/ for home; nothing without TLS; a missing file names the setting", () => {
     const file = (p: string) => p === "/proj/certs/ca.pem" || p === "/home/me/ca.pem" || p === "/abs/ca.pem";
-    expect(storeCaFile({ useSsl: true, sslRootCert: "certs/ca.pem" }, "/proj", { file })).toBe("/proj/certs/ca.pem");
-    expect(storeCaFile({ useSsl: true, sslRootCert: "~/ca.pem" }, "/proj", { file, home: "/home/me" })).toBe("/home/me/ca.pem");
-    expect(storeCaFile({ useSsl: true, sslRootCert: "/abs/ca.pem" }, "/proj", { file })).toBe("/abs/ca.pem");
-    expect(storeCaFile({ useSsl: false, sslRootCert: "certs/ca.pem" }, "/proj", { file })).toBeUndefined();
+    expect(storeCaFile({ useSsl: true, sslRootCert: "certs/ca.pem" }, "/proj", { stateDir: "/proj/.croft", file })).toBe("/proj/certs/ca.pem");
+    expect(storeCaFile({ useSsl: true, sslRootCert: "~/ca.pem" }, "/proj", { stateDir: "/proj/.croft", file, home: "/home/me" })).toBe("/home/me/ca.pem");
+    expect(storeCaFile({ useSsl: true, sslRootCert: "/abs/ca.pem" }, "/proj", { stateDir: "/proj/.croft", file })).toBe("/abs/ca.pem");
+    expect(storeCaFile({ useSsl: false, sslRootCert: "certs/ca.pem" }, "/proj", { stateDir: "/proj/.croft", file })).toBeUndefined();
     let err: unknown;
-    try { storeCaFile({ useSsl: true, sslRootCert: "nope.pem" }, "/proj", { file }); } catch (e) { err = e; }
+    try { storeCaFile({ useSsl: true, sslRootCert: "nope.pem" }, "/proj", { stateDir: "/proj/.croft", file }); } catch (e) { err = e; }
     expect(err).toBeInstanceOf(CroftError);
     expect((err as CroftError).code).toBe("CONFIG_INVALID");
     expect((err as CroftError).message).toContain("lake.bucket.sslRootCert");
@@ -346,13 +346,13 @@ describe("the pieces", () => {
   test("storeCaFile finds the machine's bundle with the catalog's finder: $SSL_CERT_FILE first, then the usual places; none is LAKE_STORE_TLS, no-ca-file, before anything is attached", () => {
     const has = (...files: string[]) => (p: string) => files.includes(p);
     const bucket = { useSsl: true };
-    expect(storeCaFile(bucket, "/proj", { env: { SSL_CERT_FILE: "/corp/ca.pem" }, file: has("/corp/ca.pem", "/etc/ssl/cert.pem") })).toBe("/corp/ca.pem");
-    expect(storeCaFile(bucket, "/proj", { env: {}, file: has("/etc/ssl/certs/ca-certificates.crt") })).toBe("/etc/ssl/certs/ca-certificates.crt");
+    expect(storeCaFile(bucket, "/proj", { stateDir: "/proj/.croft", env: { SSL_CERT_FILE: "/corp/ca.pem" }, file: has("/corp/ca.pem", "/etc/ssl/cert.pem") })).toBe("/corp/ca.pem");
+    expect(storeCaFile(bucket, "/proj", { stateDir: "/proj/.croft", env: {}, file: has("/etc/ssl/certs/ca-certificates.crt") })).toBe("/etc/ssl/certs/ca-certificates.crt");
     // A named setting beats the environment; a store without TLS needs none.
-    expect(storeCaFile({ useSsl: true, sslRootCert: "mine.pem" }, "/proj", { env: { SSL_CERT_FILE: "/corp/ca.pem" }, file: has("/corp/ca.pem", "/proj/mine.pem") })).toBe("/proj/mine.pem");
-    expect(storeCaFile({ useSsl: false }, "/proj", { env: {}, file: has() })).toBeUndefined();
+    expect(storeCaFile({ useSsl: true, sslRootCert: "mine.pem" }, "/proj", { stateDir: "/proj/.croft", env: { SSL_CERT_FILE: "/corp/ca.pem" }, file: has("/corp/ca.pem", "/proj/mine.pem") })).toBe("/proj/mine.pem");
+    expect(storeCaFile({ useSsl: false }, "/proj", { stateDir: "/proj/.croft", env: {}, file: has() })).toBeUndefined();
     let err: unknown;
-    try { storeCaFile(bucket, "/proj", { env: { SSL_CERT_FILE: "/gone.pem" }, file: has() }); } catch (e) { err = e; }
+    try { storeCaFile(bucket, "/proj", { stateDir: "/proj/.croft", env: { SSL_CERT_FILE: "/gone.pem" }, file: has(), roots: [] }); } catch (e) { err = e; }
     expect(err).toBeInstanceOf(CroftError);
     expect((err as CroftError).code).toBe("LAKE_STORE_TLS");
     expect((err as CroftError).problem).toMatchObject({ retryable: false, details: { kind: "no-ca-file", key: "lake.bucket.sslRootCert" } });

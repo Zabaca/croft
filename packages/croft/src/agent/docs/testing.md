@@ -4,6 +4,7 @@
 in CI. build() runs croft's own steps in a warehouse in a temporary folder that is deleted before it returns: the
 same SQL, time zone, column types, dependency order and checks as `croft run`. The project's warehouse, lake and
 run state are not touched, a lake project is not contacted, and the asset under test gets no real key (see below).
+The settings are croft.json's alone: CROFT_ENV and a server's file (croft docs config) are not read.
 The project needs no dependency beyond @zabaca/croft. Tests may run in parallel.
 
 ## One example
@@ -114,10 +115,11 @@ build() reject, with croft's error code first in the message (`UNKNOWN_COLUMN: .
 ## No request leaves
 
 ctx.http and fetch go to `http`. A request it does not answer fails the build, even where the code catches the
-error. The waits a run would accept (Retry-After) are accepted and not slept. node:http clients and raw sockets are
-refused, so an SDK that uses them cannot be stubbed: give that asset's rows in `given`. An asset whose files import
-`node-fetch`, `undici`, `cross-fetch`, `isomorphic-fetch`, `ws` or `node:http2` is refused before it runs. Once a
-build has ended, what its code left running (a worker still paging, a timer) can send nothing.
+error. A source that fails fails the build of an ingest with `allowFailure` too: a test has no earlier load for its
+readers to go on. The waits a run would accept (Retry-After) are accepted and not slept. node:http clients and raw
+sockets are refused, so an SDK that uses them cannot be stubbed: give that asset's rows in `given`. An asset whose
+files import `node-fetch`, `undici`, `cross-fetch`, `isomorphic-fetch`, `ws` or `node:http2` is refused before it
+runs. Once a build has ended, what its code left running (a worker still paging, a timer) can send nothing.
 
 Asset code also gets no real key from the environment, although `bun test` loads .env itself: the secrets the
 project's assets declare, and every name in the .env files of the project and of the folder bun was started in,

@@ -128,7 +128,7 @@ export async function notifyScheduledFailure(root: string, failure: ScheduledFai
   try {
     const processEnv = o.processEnv ?? process.env;
     const unattended = failure.unattended !== undefined;
-    const settings = projectSettings(root, unattended);
+    const settings = projectSettings(root, processEnv, unattended);
     const { notify, stateDir, assetsDir } = settings;
     const redact = redactorFor(root, assetsDir, processEnv, settings, o.env);
     out = new Outbox(stateDir, safeLine(failure.runId ?? "-"), redact.text, processEnv);
@@ -175,7 +175,7 @@ export async function sendPing(root: string, runId: string, o: NotifyOptions = {
   let out: Outbox | undefined;
   try {
     const processEnv = o.processEnv ?? process.env;
-    const settings = projectSettings(root, true); // only an unattended run pings
+    const settings = projectSettings(root, processEnv, true); // only an unattended run pings
     const redact = redactorFor(root, settings.assetsDir, processEnv, settings, o.env);
     out = new Outbox(settings.stateDir, safeLine(runId), redact.text, processEnv);
     const target = addressOf("ping", null, settings.notify.pingSecret, redact.env, true);
@@ -495,13 +495,13 @@ interface Settings { notify: NotifyConfig; stateDir: string; assetsDir: string; 
  * whose address a secret holds (notify.webhookSecret), also get the address keys that can still be read
  * (looseAlertSettings, D213): an unattended run has nobody else to tell.
  */
-function projectSettings(root: string, unattended: boolean): Settings {
+function projectSettings(root: string, processEnv: Env, unattended: boolean): Settings {
   try {
-    const config = readConfig(root);
+    const config = readConfig(root, undefined, processEnv);
     const paths = resolvePaths(root, config);
     return { notify: config.notify, stateDir: paths.stateDir, assetsDir: paths.assetsDir, secretsFrom: config.secretsFrom };
   } catch {
-    const loose = looseAlertSettings(root);
+    const loose = looseAlertSettings(root, processEnv);
     const folders = { stateDir: join(root, ".croft"), assetsDir: join(root, "assets") };
     if (!loose || (!unattended && loose.notify.webhookSecret === null)) return { notify: { ...DEFAULTS.notify }, ...folders };
     return { notify: loose.notify, secretsFrom: loose.secretsFrom, ...folders };
@@ -512,7 +512,7 @@ function redactorFor(root: string, assetsDir: string, processEnv: Env, settings:
   let env = given;
   if (!env) {
     try {
-      env = ProjectEnv.load(root, processEnv, settings.secretsFrom === undefined ? {} : { secretsFrom: settings.secretsFrom });
+      env = ProjectEnv.load(root, processEnv, { settings: processEnv, ...(settings.secretsFrom === undefined ? {} : { secretsFrom: settings.secretsFrom }) });
     } catch {
       env = new ProjectEnv({ root, shell: processEnv });
     }

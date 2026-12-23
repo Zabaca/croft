@@ -21,6 +21,10 @@ Addresses that carry a token are secrets: the value of ALERT_URL comes from .env
 secrets), and croft never prints it. notify.webhook still takes an address written in croft.json. Without these keys an
 unattended run sends nothing and runs nothing after.
 
+On a server, croft.server.json (CROFT_ENV=server, croft docs config) may hold its own addresses, "after" and "jobs". There
+null removes a key, as everywhere in that file: "after": null turns croft.json's command off, while
+"jobs": {"x": {"after": null}} only removes that job's own entry, which leaves it the command above it.
+
 ## The alert
 
 One per run that was not good, also when it stopped before it had a run id: a croft.json that does not validate, a

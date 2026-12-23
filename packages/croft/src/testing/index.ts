@@ -41,7 +41,7 @@ import type { StepInput, StepOutcome } from "../run/step.ts";
 import { runTransform } from "../run/transform.ts";
 import type { FileIngest, IngestContext, RowsIngest, RowSource, TransformConfig, TransformContext } from "../types.ts";
 import type { BuildOptions, Built, ColumnPin, GivenRows, Row, TestCheck, TestColumn } from "./api.d.ts";
-import { awaitRefusal, dotenvNames, importAnew, type ProjectCode, projectCode } from "./code.ts";
+import { awaitRefusal, dotenvNames, importAnew, type Imported, type ProjectCode, projectCode } from "./code.ts";
 import { atTime, hideFrom, newRequests, type Requests, withClock, withRequests } from "./sandbox.ts";
 
 export type * from "./api.d.ts";
@@ -108,7 +108,7 @@ export async function build(assets: string | readonly string[], options: BuildOp
 /** The project as croft.json has it, with its warehouse and state folder in `dir`, and no lake, secrets command or
  *  request budget: nothing of the project's own is opened for writing, and nothing outside the machine is reached. */
 function scratchProject(root: string, dir: string): Project {
-  const p = loadProject({ root });
+  const p = loadProject({ root, env: {} });          // croft.json alone: a server's settings are not the test's (D214)
   return {
     ...p,
     config: { ...p.config, lake: null, secretsFrom: null, http: { budgets: {} } },
@@ -124,33 +124,46 @@ async function buildIn(dir: string, project: Project, targets: string[], options
   // Every asset, as a first `croft run` would plan it, with nothing of the project's run state.
   const code = await projectCode(project);
   hideFrom(requests, [...dotenvNames(project), ...code.declared]);
-  const plan = await withProjectChecks(code.plan, project, env);
-  const byName = new Map(plan.steps.map((s) => [s.asset, s]));
+  let plan = await withProjectChecks(code.plan, project, env);
+  let byName = new Map(plan.steps.map((s) => [s.asset, s]));
   const given = options.given ?? {};
-  const needed = closure(byName, plan.problems, targets, given, options);
-  for (const name of needed) {
-    const step = byName.get(name)!;
-    const at = step.kind === "sql" ? undefined : code.awaits.get(realpathSync(step.path));
-    if (at === undefined) continue;
-    const why = awaitRefusal(step.file, at);
-    fail("ASSET_INVALID", why.message, why.hint, { asset: name, file: step.file });
+  let needed = closure(byName, plan.problems, targets, given, options);
+  // TypeScript that did not load for the kept plan, as code that checks a key's form will not with a stand-in for it:
+  // planned again from how it loads in this build, until no more of it is needed.
+  const unloaded = new Set(plan.steps.filter((s) => s.kind !== "sql" && loadErrors(s).length).map((s) => s.asset));
+  let imported = new Map<string, Imported>();
+  for (let done = new Set<string>(); ;) {
+    for (const name of needed) {
+      const step = byName.get(name)!;
+      const at = step.kind === "sql" ? undefined : code.awaits.get(realpathSync(step.path));
+      if (at === undefined) continue;
+      const why = awaitRefusal(step.file, at);
+      fail("ASSET_INVALID", why.message, why.hint, { asset: name, file: step.file });
+    }
+    // The code this build runs, run for it. Planned again, the given assets' too: the plan reads each as it last
+    // ran, which was for another build.
+    const replan = [...needed].some((n) => unloaded.has(n));
+    const wanted = plan.order.filter((n) => needed.has(n) && byName.get(n)!.kind !== "sql" && (replan || !Object.hasOwn(given, n)));
+    if (wanted.every((n) => done.has(n))) break;
+    done = new Set(wanted);
+    const loaded = await importAnew(project, code, wanted.map((n) => byName.get(n)!), requests, time, replan);
+    imported = loaded.imported;
+    if (!loaded.plan) break;
+    plan = await withProjectChecks(loaded.plan, project, env);
+    byName = new Map(plan.steps.map((s) => [s.asset, s]));
+    needed = closure(byName, plan.problems, targets, given, options);
   }
   const outputs = await sqlOutputs(code, Object.keys(given).filter((n) => byName.get(n)!.kind === "sql"));
-  // The code this build runs, run for it.
-  const own = plan.order.filter((n) => needed.has(n) && !Object.hasOwn(given, n) && byName.get(n)!.kind !== "sql").map((n) => byName.get(n)!);
-  const imported = await importAnew(project, code, own, requests, time);
-  for (const step of own) {
-    const { loaded, output, unstubbable } = imported.get(step.asset)!;
+  for (const name of plan.order.filter((n) => needed.has(n) && !Object.hasOwn(given, n) && byName.get(n)!.kind !== "sql")) {
+    const step = byName.get(name)!;
+    const { loaded, output, unstubbable } = imported.get(name)!;
     const broken = loaded.problems.find((p) => p.severity === "error");
-    if (broken) {
-      const hint = `${broken.hint ? `${broken.hint}. ` : ""}A test hides real keys and .env values from process.env: pass one its top level needs to build(), in secrets`;
-      throw new BuildError({ ...broken, hint, asset: step.asset, file: broken.file ?? step.file });
-    }
+    if (broken) throw new BuildError(didNotLoad(broken, step));
     if (unstubbable) {
-      fail("HTTP_ERROR", `${step.asset} imports ${unstubbable.package} (in ${unstubbable.file}), whose requests a test cannot stub`,
-        "use ctx.http or fetch there, or give this asset's rows in `given`. Nothing was run", { asset: step.asset, file: step.file });
+      fail("HTTP_ERROR", `${name} imports ${unstubbable.package} (in ${unstubbable.file}), whose requests a test cannot stub`,
+        "use ctx.http or fetch there, or give this asset's rows in `given`. Nothing was run", { asset: name, file: step.file });
     }
-    byName.set(step.asset, { ...step, loaded, spec: loaded.spec!, ...(output.length ? { output } : {}) });
+    byName.set(name, { ...step, loaded, spec: loaded.spec!, ...(output.length ? { output } : {}) });
   }
 
   const stateDir = project.paths.stateDir;
@@ -175,7 +188,7 @@ async function buildIn(dir: string, project: Project, targets: string[], options
         continue;
       }
       const broken = isGiven && step.kind === "sql" ? undefined : loadErrors(step)[0];
-      if (broken) throw new BuildError({ ...broken, asset: name, file: broken.file ?? step.file });
+      if (broken) throw new BuildError(step.kind === "sql" ? { ...broken, asset: name, file: broken.file ?? step.file } : didNotLoad(broken, step));
 
       const logFile = join(dir, "logs", `${name}.log`);
       const log = new LogWriter(logFile, { redact: (t) => env.redact(t) });
@@ -223,6 +236,12 @@ async function buildIn(dir: string, project: Project, targets: string[], options
     runs.close();
   }
   return results;
+}
+
+/** A TypeScript asset's load error, saying that the keys its top level reads are the test's to pass. */
+function didNotLoad(broken: Problem, step: PlannedStep): Problem {
+  const hint = `${broken.hint ? `${broken.hint}. ` : ""}A test hides real keys and .env values from process.env: pass one its top level needs to build(), in secrets`;
+  return { ...broken, hint, asset: step.asset, file: broken.file ?? step.file };
 }
 
 /** The assets to build or seed: the targets, what they read (directly or not) down to the given ones, and the
