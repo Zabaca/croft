@@ -90,7 +90,8 @@ describe("journey 41: settings per machine", () => {
     expect(schedule.json.problems[0].message).toContain("does not pass CROFT_ENV");
   }, 60_000);
 
-  const lakes = !LAKE && lakeRigReady().ready ? test : test.skip;
+  const ready = lakeRigReady();
+  const lakes = !LAKE && ready.ready ? test : test.skip;
   lakes("a lake project reaches its own lake in each environment", async () => {
     const rig = await lakeRig();
     const [laptop, server] = [await rig.lake(), await rig.lake()];
@@ -100,11 +101,14 @@ describe("journey 41: settings per machine", () => {
     const { catalog, bucket } = server.block as { catalog: { database: string }; bucket: { folder: string } };
     p.write("croft.server.json", JSON.stringify({ stateDir: ".croft-server", lake: { catalog: { database: catalog.database }, bucket: { folder: bucket.folder } } }));
 
-    await run(p);
-    await run(p, SERVER);
-    expect(await builtOn(p)).toEqual(["laptop"]);
-    expect(await builtOn(p, SERVER)).toEqual(["server"]);
-    expect((await p.json(["status"])).json.database).toContain(laptop.folder);
-    expect((await p.json(["status"], SERVER)).json.database).toContain(server.folder);
+    // Outside a lake run the harness passes no extension folder on (j36 does the same).
+    const extensions = { CROFT_EXTENSION_DIR: ready.ready ? ready.dir : "" };
+    const here = { env: extensions }, there = { env: { ...extensions, ...SERVER.env } };
+    await run(p, here);
+    await run(p, there);
+    expect(await builtOn(p, here)).toEqual(["laptop"]);
+    expect(await builtOn(p, there)).toEqual(["server"]);
+    expect((await p.json(["status"], here)).json.database).toContain(laptop.folder);
+    expect((await p.json(["status"], there)).json.database).toContain(server.folder);
   }, 180_000);
 });
