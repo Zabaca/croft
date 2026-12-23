@@ -421,6 +421,36 @@ export default ingest({ async *rows() {
     }
   });
 
+  test("builds side by side: a file reached with await import() while another build runs never has a real key", async () => {
+    const g = globalThis as { started?: () => void; go?: Promise<void> };
+    let go!: () => void;
+    g.go = new Promise<void>((done) => (go = done));
+    const started = new Promise<void>((done) => (g.started = done));
+    try {
+      await withEnv(async (root) => {
+        writeFiles(root, {
+          "lib/later.ts": `export const key = process.env.CROFT_KIT_FILE ?? "none";\n`,
+          "assets/slow.ts": `import { ingest } from "@zabaca/croft";
+export default ingest({ async *rows() {
+  (globalThis as any).started();
+  await (globalThis as any).go;
+  const { key } = await import("../lib/later.ts");
+  yield [{ id: 1, key }];
+} });
+`,
+        });
+        const slow = build("slow", { root });
+        await started;
+        await build("keys", { root });
+        go();
+        expect((await slow).rows("slow")).toEqual([{ id: 1, key: "none" }]);
+      });
+    } finally {
+      delete g.started;
+      delete g.go;
+    }
+  });
+
   test("a package with its own way to the network is refused before anything runs", async () => {
     let reached = 0;
     const server = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: () => (reached++, Response.json([])) });
@@ -597,6 +627,33 @@ describe("the project is left alone", () => {
     }
   });
 });
+
+test("a build running beside other tests leaves the runner's report on the terminal", () => {
+  const root = makeProject({
+    "assets/a.ts": `import { ingest } from "@zabaca/croft";
+export default ingest({ async *rows() {
+  (globalThis as any).started();
+  await (globalThis as any).go;
+  yield [{ id: 1 }];
+} });
+`,
+    "side.test.ts": `import { expect, test } from "bun:test";
+import { build } from ${JSON.stringify(join(import.meta.dir, "index.ts"))};
+const g = globalThis as any;
+let go!: () => void;
+g.go = new Promise<void>((done) => (go = done));
+const started = new Promise<void>((done) => (g.started = done));
+test.concurrent("builds", async () => { await build("a", { root: import.meta.dir }); });
+test.concurrent("fails while that builds", async () => {
+  await started;
+  try { expect("the real value").toBe("the wanted value"); } finally { setImmediate(go); }
+});
+`,
+  });
+  const run = Bun.spawnSync([process.execPath, "test", "./side.test.ts"], { cwd: root });
+  expect(run.stderr.toString()).toContain('Expected: "the wanted value"');
+  expect(run.stderr.toString()).toContain("(fail) fails while that builds");
+}, 60_000);
 
 test("the example of croft docs testing passes as written", async () => {
   const page = readFileSync(join(import.meta.dir, "../agent/docs/testing.md"), "utf8");

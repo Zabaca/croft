@@ -9,22 +9,20 @@
 import { existsSync, readdirSync, readFileSync, realpathSync } from "node:fs";
 import { isAbsolute, join, relative } from "node:path";
 import { bindProject as bindSql, type BoundProject } from "../cli/commands/validate.ts";
-import { captureImport, collectingSink, type OutputSink } from "../core/output.ts";
+import { captureImport, captureOutput, collectingSink, type OutputSink } from "../core/output.ts";
 import { discoverAssets } from "../project/discover.ts";
 import { parseDotenv, staticSecrets } from "../project/env.ts";
 import type { Project } from "../project/root.ts";
 import { resolveProject } from "../project/resolve.ts";
 import { type LoadedTsAsset, loadTsAsset, scanImportGraph } from "../project/ts-asset.ts";
 import { type PlannedStep, planRun, type RunPlan } from "../run/plan.ts";
-import { evaluate, hideFrom, newRequests, type Requests, withRequests } from "./sandbox.ts";
+import { hideFrom, importSwapped, newRequests, type Requests, runNow, withRequests } from "./sandbox.ts";
 
 export interface ProjectCode {
   plan: RunPlan;
   /** The secrets the project's code declares. */
   declared: string[];
-  /** The files the TS assets import, themselves included, as absolute real paths. */
-  modules: string[];
-  /** Those with a top-level await, which require() cannot run. */
+  /** The files of the TS assets' imports with a top-level await, which require() cannot run. */
   awaiting: Set<string>;
   /** The bind check of every SQL asset over the declared columns (`croft validate` with nothing built). */
   bound(): Promise<BoundProject>;
@@ -87,9 +85,18 @@ async function requirable(file: string): Promise<boolean> {
   return built.success;
 }
 
-/** Run these files' top level as the code of `store` (and `time`), what they print going to `sink`. */
-async function evaluateAll(store: Requests, files: readonly string[], awaiting: ReadonlySet<string>, sink: OutputSink, time?: number): Promise<void> {
-  for (const file of files) await captureImport(sink, () => evaluate(store, file, !awaiting.has(file), time));
+/** Run the top level of those of these files that require() can run, as the code of `store` (and `time`), what they
+ *  print going to `sink`. Without a pause: they have run when this returns. */
+function requireAll(store: Requests, files: readonly string[], awaiting: ReadonlySet<string>, sink: OutputSink, time?: number): void {
+  captureOutput(sink, () => {
+    for (const file of files) if (!awaiting.has(file)) runNow(store, file, time);
+  });
+}
+
+/** The same for those with a top-level await. Their imports have started when this returns. */
+function importRest(store: Requests, files: readonly string[], awaiting: ReadonlySet<string>, sink: OutputSink, time?: number): Promise<void> {
+  const rest = files.filter((file) => awaiting.has(file));
+  return rest.length ? captureImport(sink, () => importSwapped(store, rest, time)) : Promise.resolve();
 }
 
 /** Loading runs the top level of each asset. No build's stub or secret is there for it, so what it does is the same
@@ -107,7 +114,8 @@ async function load(project: Project): Promise<{ code: ProjectCode; beyond: stri
     const store = newRequests({ placeholder: LOADING });
     hideFrom(store, [...dotenvNames(project), ...named]);
     return withRequests(store, async () => {
-      await evaluateAll(store, modules, awaiting, collectingSink());
+      requireAll(store, modules, awaiting, collectingSink());
+      await importRest(store, modules, awaiting, collectingSink());
       return work();
     });
   });
@@ -123,7 +131,6 @@ async function load(project: Project): Promise<{ code: ProjectCode; beyond: stri
     code: {
       plan,
       declared: [...new Set([...named, ...plan.steps.flatMap((s) => s.spec?.secrets ?? [])])],
-      modules,
       awaiting,
       bound: () => bound ??= unanswered(async () => {
         const resolved = await resolveProject({ ...at, builtHashes: () => null, isolated: true, keepOutput: true });
@@ -163,19 +170,22 @@ export interface Imported {
 /** Run the TypeScript of these steps again, as the code of `store`'s build at `time`. */
 export function importAnew(project: Project, code: ProjectCode, steps: readonly PlannedStep[], store: Requests, time: number | undefined): Promise<Map<string, Imported>> {
   return serially(async () => {
-    const dirs = [project.paths.assetsDir, project.paths.libDir].map(real);
-    const modules = new Set(code.modules);
-    for (const file of Object.keys(require.cache)) {
-      if (!file.includes("/node_modules/") && (modules.has(file) || dirs.some((dir) => under(dir, file)))) delete require.cache[file];
-    }
-    const out = new Map<string, Imported>();
-    for (const step of steps) {
+    const wanted = steps.map((step) => {
       const files = scanImportGraph(step.path, project.root).files.map(real);
-      const bad = ownClient(files);
-      // A refused asset is not run at all.
-      const sink = collectingSink();
-      if (!bad) await evaluateAll(store, files, code.awaiting, sink, time);
-      const loaded = await captureImport(sink, () => loadTsAsset({ name: step.asset, file: step.file, path: step.path }, { root: project.root, timezone: project.timezone }));
+      return { step, files, bad: ownClient(files), sink: collectingSink() };
+    });
+    // A refused asset is not run at all.
+    const run = wanted.filter((w) => !w.bad);
+    const files = [...new Set(run.flatMap((w) => w.files))];
+    // Without a pause from here to the last import's start: while a file is out of the cache, an await import() in
+    // the code of a build that is running would run it in no build's context, with the real keys. For the same
+    // reason only the files that run again here are taken out.
+    for (const file of files) delete require.cache[file];
+    for (const w of run) requireAll(store, w.files, code.awaiting, w.sink, time);
+    await importRest(store, files, code.awaiting, run[0]?.sink ?? collectingSink(), time);
+    const out = new Map<string, Imported>();
+    for (const { step, bad, sink } of wanted) {
+      const loaded = await captureOutput(sink, () => loadTsAsset({ name: step.asset, file: step.file, path: step.path }, { root: project.root, timezone: project.timezone }));
       out.set(step.asset, {
         loaded, output: sink.lines,
         ...(bad ? { unstubbable: { package: bad.package, file: relative(real(project.root), bad.file) } } : {}),

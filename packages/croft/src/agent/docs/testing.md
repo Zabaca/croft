@@ -40,7 +40,8 @@ import { build } from "@zabaca/croft/test";
 
 const order = (id: number, amount: number, placed_at: string) => ({ id, amount, placed_at });
 
-test("revenue is by day in the project's time zone (America/Los_Angeles)", async () => {
+// Builds are apart from each other, so test.concurrent runs them side by side: the way to keep a file of them fast.
+test.concurrent("revenue is by day in the project's time zone (America/Los_Angeles)", async () => {
   const built = await build("daily_revenue", {
     given: { orders: [order(1, 20, "2026-01-02T03:00:00Z"), order(2, 5, "2026-01-02T20:00:00Z")] },
   });
@@ -51,12 +52,12 @@ test("revenue is by day in the project's time zone (America/Los_Angeles)", async
   expect(built.checks("daily_revenue").filter((c) => !c.ok)).toEqual([]);
 });
 
-test("a negative day fails its check", async () => {
+test.concurrent("a negative day fails its check", async () => {
   const built = await build("daily_revenue", { given: { orders: [order(1, -3, "2026-01-02T12:00:00Z")] } });
   expect(built.checks("daily_revenue")).toContainEqual(expect.objectContaining({ check: "revenue >= 0", ok: false, failing: 1 }));
 });
 
-test("the ingest sends its token and loads what the API answers", async () => {
+test.concurrent("the ingest sends its token and loads what the API answers", async () => {
   const sent: string[] = [];
   const built = await build("orders", {
     secrets: { SHOP_TOKEN: "test-token" },
@@ -129,7 +130,9 @@ These routes stay open:
   `node:dns`;
 - a package that uses node-fetch, undici or HTTP/2 inside itself, or kept a reference to `fetch` before the kit
   was imported;
-- a subprocess, which also gets the .env values bun loaded, and a Worker thread, with its own fetch;
+- a subprocess, which also gets the .env values bun loaded (and prints to your terminal, not to `log()`), and a
+  Worker thread, with its own fetch;
+- a timer that a file with a top-level await sets at its top level: it is not stopped when the build ends;
 - a key your shell exports that no asset declares and no .env file names, code that reads .env from disk, a
   package that read a key when it was first imported, and a file imported by a path made at run time.
 
@@ -140,13 +143,17 @@ These routes stay open:
   and `now`. A package's own state lasts as long as the `bun test` process. To replace something in lib/, use
   `mock.module` or answer its requests: a spy on the copy your test imported does not reach the build's.
 - A file an asset imports, with `await import()` too, is run when the build imports the asset. While builds run
-  side by side, such a lazy import may be answered with another build's copy.
+  side by side, such a lazy import may be answered with another build's copy, its `secrets` and `now`.
+- A file with a top-level await is imported with the stub, the hidden keys and `now` in place for everything
+  running at that moment, another test's own code included.
 - `now` freezes the clock: code that waits for `Date.now()` to move never ends. SQL's `now()` and
   `current_date` are DuckDB's and are not moved. `Bun.sleep` and timers take real time (`spyOn` them).
 - The first build of a `bun test` process loads the project, about a second on 30 assets, and keeps what it read
-  while the files are unchanged. After that a build costs what its assets do, roughly 0.1 s each, so name
-  several assets in one build() rather than building each. Builds are apart from each other, so
-  `test.concurrent` runs many side by side.
+  while the files are unchanged. After that a build costs what its assets do, roughly 0.1 s each: write tests
+  that build with `test.concurrent`, as above, and name several assets in one build() rather than building
+  each. Side by side each test takes longer than alone; raise `bun test --timeout` if one runs out of time.
+- Tests run on one DuckDB thread (unless croft.json sets `run.threads`), so a query whose result depends on
+  row order without ORDER BY, or on `first()` or `any_value()`, can pass here and vary in a real run.
 - Each build starts empty: no saved cursor, no earlier rows. So a merge over existing rows, `newRows()` after
   a first run and `allowShrink` are not tested by it.
 - A file ingest that `assets` names reads the project's files/; given rows may carry `_file`.

@@ -19,6 +19,7 @@ import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { checksHook, runWarnings } from "../checks/run.ts";
 import { type Code, CroftError, problem } from "../core/errors.ts";
+import { leavingFds } from "../core/output.ts";
 import { now as clockNow } from "../core/time.ts";
 import type { Check, Problem, StepResult } from "../core/types.ts";
 import { closeWarehousesUnder, type DuckWarehouse, openWarehouse } from "../db/warehouse.ts";
@@ -84,11 +85,12 @@ export async function build(assets: string | readonly string[], options: BuildOp
   const dir = realpathSync(mkdtempSync(join(tmpdir(), "croft-test-")));
   const requests = newRequests({ stub: options.http, values: new Map(Object.entries(options.secrets ?? {})) });
   try {
-    // The code of an asset runs when it is loaded too: fetch is guarded from before that.
-    const results = await withRequests(requests, () => {
+    // The code of an asset runs when it is loaded too: fetch is guarded from before that. The test runner writes to
+    // the process meanwhile, so fds 1 and 2 are left to it.
+    const results = await leavingFds(() => withRequests(requests, () => {
       const work = () => buildIn(dir, scratchProject(root, dir), targets, options, time, requests);
       return time === undefined ? work() : withClock(work);
-    });
+    }));
     return reader(results);
   } catch (e) {
     if (e instanceof BuildError) throw e;

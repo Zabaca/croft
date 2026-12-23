@@ -40,7 +40,8 @@ const clock = new AsyncLocalStorage<number>();
 let evaluating: { store: Requests; time: number | undefined } | undefined;
 
 const current = (): Requests | undefined => requests.getStore() ?? evaluating?.store;
-const currentTime = (): number | undefined => clock.getStore() ?? evaluating?.time;
+// Another build's code has its own time, or none: never that of the module being imported.
+const currentTime = (): number | undefined => clock.getStore() ?? (requests.getStore() ? undefined : evaluating?.time);
 
 let clockUsers = 0;
 let restoreDate = () => {};
@@ -211,23 +212,26 @@ export async function withClock<T>(work: () => Promise<T>): Promise<T> {
 /**
  * Run a module's top level now, as the code of `store`'s build at `time`, so that import() finds it run. Bun gives a
  * module it evaluates for import() no async context, which would leave it the real keys, the real network and the
- * real time. require() runs it on this stack. A module with top-level await cannot be require()d (`sync` false; Bun
- * crashes), so it is imported with the context set for everything that runs meanwhile.
+ * real time. require() runs it on this stack. It has run, or failed, when this returns: the load that follows finds
+ * it the same, and says how it failed.
  */
-export async function evaluate(store: Requests, file: string, sync: boolean, time?: number): Promise<void> {
+export function runNow(store: Requests, file: string, time?: number): void {
   try {
-    if (sync) {
-      requests.run(store, () => atTime(time, () => void require(file)));
-      return;
-    }
-    evaluating = { store, time };
-    try {
-      await import(file);
-    } finally {
-      evaluating = undefined;
-    }
+    requests.run(store, () => atTime(time, () => void require(file)));
   } catch {
-    // The module failed: the load that follows finds it failed the same way, and says how.
+    // Said by the load that follows.
+  }
+}
+
+/** The same for modules with a top-level await, which require() cannot run (Bun crashes): they are imported with the
+ *  swaps on for everything that runs meanwhile. The imports have started when this returns. */
+export async function importSwapped(store: Requests, files: readonly string[], time?: number): Promise<void> {
+  if (!files.length) return;
+  evaluating = { store, time };
+  try {
+    await Promise.allSettled(files.map((file) => import(file)));
+  } finally {
+    evaluating = undefined;
   }
 }
 
