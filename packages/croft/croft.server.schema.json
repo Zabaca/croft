@@ -415,7 +415,7 @@
       }
     },
     "notify": {
-      "description": "what happens when a scheduled run fails, or an ingest with allowFailure does",
+      "description": "what happens when a scheduled or unattended run fails, or an ingest with allowFailure does",
       "type": [
         "object",
         "null"
@@ -431,12 +431,43 @@
           "default": true
         },
         "webhook": {
-          "description": "http(s) URL that receives the failure envelope of a scheduled run, and of a run not at a terminal in which an ingest with allowFailure failed or whose only failure is NO_GOOD_LOAD",
+          "description": "http(s) URL that receives the failure envelope of a scheduled run, of a failed croft run --unattended, and of a run not at a terminal in which an ingest with allowFailure failed or whose only failure is NO_GOOD_LOAD",
           "type": [
             "string",
             "null"
           ],
           "pattern": "^https?://\\S+$",
+          "default": null
+        },
+        "webhookSecret": {
+          "description": "instead of webhook: the NAME of the secret (.env, the shell or secretsFrom) that holds that address",
+          "type": [
+            "string",
+            "null"
+          ],
+          "pattern": "^[A-Za-z_][A-Za-z0-9_.-]*$",
+          "default": null
+        },
+        "webhookFormat": {
+          "description": "what the webhook receives: the failure envelope as JSON, or one line of plain text",
+          "type": [
+            "string",
+            "null"
+          ],
+          "enum": [
+            "json",
+            "text",
+            null
+          ],
+          "default": "json"
+        },
+        "pingSecret": {
+          "description": "the NAME of the secret that holds an address requested after each good croft run --unattended",
+          "type": [
+            "string",
+            "null"
+          ],
+          "pattern": "^[A-Za-z_][A-Za-z0-9_.-]*$",
           "default": null
         }
       }
@@ -655,6 +686,119 @@
           "items": {
             "type": "string",
             "minLength": 1
+          }
+        }
+      }
+    },
+    "after": {
+      "description": "a command run after each good croft run --unattended, or false for none (croft docs unattended)",
+      "type": [
+        "object",
+        "boolean",
+        "null"
+      ],
+      "not": {
+        "enum": [
+          true
+        ]
+      },
+      "additionalProperties": false,
+      "properties": {
+        "command": {
+          "description": "the program and its arguments, run from the project folder without a shell",
+          "type": [
+            "array",
+            "null"
+          ],
+          "minItems": 1,
+          "items": {
+            "type": "string",
+            "minLength": 1
+          }
+        },
+        "timeout": {
+          "description": "how long it may take before it is stopped, e.g. \"10m\" (1 second to 24 hours)",
+          "type": [
+            "string",
+            "null"
+          ],
+          "default": "30m"
+        },
+        "secrets": {
+          "description": "the NAMES of the secrets (or other variables) it is handed, besides PATH, HOME and the like",
+          "type": [
+            "array",
+            "null"
+          ],
+          "items": {
+            "type": "string",
+            "pattern": "^[A-Za-z_][A-Za-z0-9_.-]*$"
+          }
+        }
+      }
+    },
+    "jobs": {
+      "description": "named jobs for croft run --unattended --job <name>",
+      "type": [
+        "object",
+        "null"
+      ],
+      "propertyNames": {
+        "type": "string",
+        "pattern": "^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$"
+      },
+      "additionalProperties": {
+        "type": [
+          "object",
+          "null"
+        ],
+        "additionalProperties": false,
+        "properties": {
+          "after": {
+            "description": "this job's own command in place of the top-level \"after\", or false to run nothing",
+            "type": [
+              "object",
+              "boolean"
+            ],
+            "not": {
+              "enum": [
+                true
+              ]
+            },
+            "additionalProperties": false,
+            "properties": {
+              "command": {
+                "description": "the program and its arguments, run from the project folder without a shell",
+                "type": [
+                  "array",
+                  "null"
+                ],
+                "minItems": 1,
+                "items": {
+                  "type": "string",
+                  "minLength": 1
+                }
+              },
+              "timeout": {
+                "description": "how long it may take before it is stopped, e.g. \"10m\" (1 second to 24 hours)",
+                "type": [
+                  "string",
+                  "null"
+                ],
+                "default": "30m"
+              },
+              "secrets": {
+                "description": "the NAMES of the secrets (or other variables) it is handed, besides PATH, HOME and the like",
+                "type": [
+                  "array",
+                  "null"
+                ],
+                "items": {
+                  "type": "string",
+                  "pattern": "^[A-Za-z_][A-Za-z0-9_.-]*$"
+                }
+              }
+            }
           }
         }
       }

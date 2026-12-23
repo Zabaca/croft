@@ -68,6 +68,7 @@ Declare `columns` on an ingest: tests then type as production does, and validate
 - Adding `allowFailure: true` (reports then go on with old data while that source is down, and the run still exits 0).
 - Raising `confirmAbove` of a transform that makes requests (more paid calls would run without asking).
 - Renaming or deleting files in assets/ (use `croft rename`); `croft schedule on|off|pause`.
+- Adding or changing croft.json's `after` command, `jobs`, or the alert and ping addresses: they run a command and send messages with nobody watching.
 - `croft serve` (it runs scheduled work unattended, and a `--host` other than 127.0.0.1 exposes data beyond this machine).
 - `croft serve key add <name>` and naming tables in `serve.sharedTables`: they give a person access to data. Show which tables the key will read. `croft serve key remove` and `key list` need no asking.
 - Turning `"serverMode"` on or off in croft.json (apps then read the read copy, as of the last run, or in a lake project the lake's last snapshot with no copy, and DuckDB 2.0 clients with a key can attach over Quack; turning it on makes croft fetch DuckDB's quack and httpfs extension files from DuckDB's servers once (a download of about 21 MB, about 66 MB on disk), or `croft fetch-extensions` does it ahead of time; croft docs extensions), `serverMode.acceptFullCopyCost` (disk and write time at every run), and `serverMode.quackPlaintextOnNetwork` (it lets Quack listen beyond this machine, in plaintext, behind a proxy of the user's own).
@@ -83,6 +84,8 @@ Declare `columns` on an ingest: tests then type as production does, and validate
 - Held asset: it was edited and not run by hand; run it by hand once (croft run <asset>) after checking the preview.
 - Schedule: add `schedule: "every hour"` to the ingest (`croft docs scheduling`); `croft validate` shows the next fires;
   run it by hand once (new code is held until then), then ask the user before `croft schedule on`.
+- A run for cron or a container: `croft run --unattended`, with `notify.webhookSecret`, `notify.pingSecret` and `after` in croft.json
+  (`croft docs unattended`). AFTER_FAILED: the data is committed; read its `details.log`, fix the command, run again.
 - Backfill: croft run <asset> --dry-run --from -90d, then the same without --dry-run. Merge ingests only.
   Then run the transforms it skipped (its next[] names them), or they stay stale.
   A date works too (--from 2026-06-24); a text cursor takes a value in its own format. The saved cursor never moves back.

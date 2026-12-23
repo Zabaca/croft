@@ -9,9 +9,10 @@ import type { FileIngest, RowsIngest, TransformConfig } from "../types.ts";
 import { discoverAssets } from "./discover.ts";
 import {
   bundleTs, cursorTypeOfPin, detectNewRows, detectRequests, loadTsAsset, loadTsAssets, locateKey, normalizeBundle, opensDatabase,
-  packageName, parseDuration, scanImportGraph, stripLiterals, trimStack, tsFingerprint, validateDefinition,
+  packageName, scanImportGraph, stripLiterals, trimStack, tsFingerprint, validateDefinition,
   type ValidateOptions,
 } from "./ts-asset.ts";
+import { parseDuration } from "../core/time.ts";
 
 // ---------------------------------------------------------------------------------------------------
 // Fixture projects: a temp folder with node_modules/@zabaca/croft linked to this package, so asset

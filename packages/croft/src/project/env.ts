@@ -114,7 +114,7 @@ export const SECRETS_COMMAND_TIMEOUT_MS = 60_000;
 const SECRETS_COMMAND_MAX_BYTES = 16 * 1024 * 1024;
 /** croft's own credentials, never handed to the command: the confirmation grant (safety/confirm.ts
  *  CONFIRM_GRANT_ENV) and the serve token (serve/auth.ts TOKEN_ENV). */
-const NOT_PASSED = new Set(["CROFT_CONFIRM_GRANT", "CROFT_SERVE_TOKEN"]);
+const NOT_PASSED: ReadonlySet<string> = new Set(["CROFT_CONFIRM_GRANT", "CROFT_SERVE_TOKEN"]);
 /** How much of the command's stderr a failure quotes: its end, where tools say what went wrong. */
 const STDERR_LINES = 20;
 const STDERR_CHARS = 2000;
@@ -185,9 +185,10 @@ export class ProjectEnv {
 
   /** Read <root>/.env (a missing file is fine), note .env.local and .env.* files croft ignores, and take
    *  croft.json's secretsFrom (none when croft.json does not load: every command that runs assets refuses then).
-   *  `settings`: whose CROFT_ENV selects the settings; not `shell`, which a caller may empty to keep shell values out. */
+   *  `settings`: whose CROFT_ENV selects the settings; not `shell`, which a caller may empty to keep shell values out.
+   *  `secretsFrom`: the caller's own reading of it, for a croft.json that does not load (schedule/notify.ts). */
   static load(root: string | null, shell: Record<string, string | undefined> = process.env,
-    o: { commandTimeoutMs?: number; settings?: Record<string, string | undefined> } = {}): ProjectEnv {
+    o: { commandTimeoutMs?: number; secretsFrom?: SecretsFrom | null; settings?: Record<string, string | undefined> } = {}): ProjectEnv {
     if (!root) return new ProjectEnv({ root: null, shell });
     let text = "";
     try {
@@ -200,7 +201,8 @@ export class ProjectEnv {
     try {
       ignoredFiles = readdirSync(root).filter((f) => f.startsWith(".env.") && !TEMPLATES.has(f)).sort();
     } catch { /* unreadable root: nothing to report */ }
-    return new ProjectEnv({ root, fileValues: values, shell, ignoredFiles, issues, secretsFrom: secretsFromOf(root, o.settings), commandTimeoutMs: o.commandTimeoutMs });
+    return new ProjectEnv({ root, fileValues: values, shell, ignoredFiles, issues,
+      secretsFrom: o.secretsFrom === undefined ? secretsFromOf(root, o.settings) : o.secretsFrom, commandTimeoutMs: o.commandTimeoutMs });
   }
 
   /** A value and where it came from, without running anything. A non-empty shell variable wins over .env; an empty

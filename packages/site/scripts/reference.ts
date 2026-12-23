@@ -28,6 +28,7 @@ export const GUIDES: [topic: string, label: string][] = [
   ["checks", "Checks"],
   ["testing", "Testing on made-up rows"],
   ["scheduling", "Scheduling"],
+  ["unattended", "Unattended runs"],
   ["secrets", "Secrets"],
   ["serve", "Apps and croft serve"],
   ["server-mode", "Server mode"],

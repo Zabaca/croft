@@ -60,6 +60,10 @@
 //                   (not at a terminal) that allowed a failure, to the webhook only: its exit code no longer says so.
 //                   Each is awaited and never fails the run
 //
+// An unattended run (`croft run --unattended`, D213) asks nobody anything either (human false: no code is approved and
+// no confirmation is asked for or minted, so a step that needs one fails), waits 30 min for asset leases and the database
+// lock, and sends nothing from here: run/unattended.ts decides what one finished run is told, once.
+//
 // A scheduled run (trigger "schedule", `croft run --due`, §8) differs: nobody is asked anything and no code is
 // approved (human false); the plan's holds (SCHEDULE_HELD, LARGE_REPROCESS, paused, leased) skip their steps, and
 // what reads them, even when their code does not load; an asset another run holds is skipped, not waited for
@@ -93,7 +97,6 @@ import { RunsDb, type RunStatus, type RunTrigger } from "../history/runs-db.ts";
 import { requestBudget } from "../http/budget.ts";
 import type { HttpOptions } from "../http/http.ts";
 import { holderText, staticSecrets } from "../cli/commands/describe.ts";
-import { redactProblem } from "../cli/render.ts";
 import { currentDatabase, isReservedColumn, quoteIdent, tableRef } from "../load/evolve.ts";
 import type { CheckHookResult, WriteBatchInput } from "../load/write.ts";
 import { outsideCapture, setOutputRedactor } from "../core/output.ts";
@@ -101,12 +104,12 @@ import { formatInstant, now as clockNow } from "../core/time.ts";
 import { assessCopyPolicy, type CloneProbe, copyCostlyProblem, type ProbeOptions, type ThresholdOption } from "../db/copy-policy.ts";
 import { refreshReadCopy } from "../db/readcopy.ts";
 import { planWaits, scheduleHeld, secretsCommandHeld, secretsCommandUnapproved } from "../schedule/due.ts";
-import { notifyScheduledFailure, type ScheduledFailure } from "../schedule/notify.ts";
+import { failuresOf, notifyScheduledFailure, type ScheduledFailure } from "../schedule/notify.ts";
 import { discoverAssets } from "../project/discover.ts";
 import { tsFingerprint } from "../project/ts-asset.ts";
 import { generateInputTypes } from "../project/types-gen.ts";
 import { ProjectEnv, secretsCommandHash } from "../project/env.ts";
-import { loadProject, type Project, runResources, stateDirProblem } from "../project/root.ts";
+import { afterSecretNames, alertSecretNames, loadProject, type Project, runResources, stateDirProblem } from "../project/root.ts";
 import {
   croftError, type FreshStart, fromSince, isRetryable, type ProgressSnapshot, runIngest, savedCursors, SHRINK_ACTION, shrinkCommand, StepProgress,
 } from "./ingest.ts";
@@ -114,6 +117,7 @@ import { unknownInputs } from "./inputs.ts";
 import { isSourceFailure, lastGoodAt, latestLoad, type LoadState, loadState, noGoodLoad, sourceFailed, usingLastGoodOf } from "./last-good.ts";
 import { backfillUnsupported, buildFirst, isGlob, loadErrors, planRun, type PlannedStep, rebuildSelectors, type RunPlan, skipProblem } from "./plan.ts";
 import { rebuildQuestion, Rebuilds, rebuildTrashes } from "./rebuild.ts";
+import { redactValue } from "./redact.ts";
 import { runSqlStep } from "./sql.ts";
 import { staleReasons } from "./staleness.ts";
 import type { ConfirmDecider, ConfirmRequest, StepInput, StepOutcome } from "./step.ts";
@@ -205,6 +209,8 @@ export interface RunnerOptions {
   /** Asks a yes/no question on the terminal (interactive runs only). */
   prompt?: (question: string) => Promise<boolean>;
   noWait?: boolean;
+  /** `croft run --unattended`: see the top of this file. The caller passes human and interactive false with it. */
+  unattended?: boolean;
   /** Called with every event (the line is what goes to events.ndjson). */
   onEvent?: (line: string, event: RunEvent) => void;
   /** Aborted by SIGINT/SIGTERM (the command wires them); its reason should be an INTERRUPTED CroftError. */
@@ -278,33 +284,6 @@ export function checkRunFlags(plan: RunPlan, o: Pick<RunnerOptions, "selectors" 
   if (step && (step.kind === "sql" || step.kind === "transform")) {
     throw usage(`${step.asset} is a transform; only replace ingests have a shrink guard`, `run it without --allow-shrink: croft run ${step.asset}`);
   }
-}
-
-function isProblem(v: unknown): v is Problem {
-  const p = v as Partial<Problem> | null;
-  return !!p && typeof p === "object" && typeof p.code === "string" && typeof p.message === "string" && typeof p.severity === "string";
-}
-
-/**
- * Redact what a run keeps on disk (runs.sqlite, events.ndjson), the way the CLI redacts its envelope: problems
- * as free text (every .env value), everything else under the data policy (declared secrets and credential-like
- * values), so a .env value like MODE=replace cannot rewrite a step's `behavior`. Codes and statuses stay intact.
- */
-export function redactValue<T>(value: T, env: ProjectEnv): T {
-  const data = (t: string) => env.redactData(t);
-  const text = (t: string) => env.redact(t);
-  const walk = (v: unknown): unknown => {
-    if (isProblem(v)) return redactProblem(v, text);
-    if (typeof v === "string") return data(v);
-    if (Array.isArray(v)) return v.map(walk);
-    if (v && typeof v === "object" && Object.getPrototypeOf(v) === Object.prototype) {
-      const o: Record<string, unknown> = {};
-      for (const [k, x] of Object.entries(v)) Object.defineProperty(o, k, { value: walk(x), enumerable: true, writable: true, configurable: true });
-      return o;
-    }
-    return v;
-  };
-  return walk(value) as T;
 }
 
 /** Events for one run: appended to events.ndjson and handed to the caller. */
@@ -628,18 +607,15 @@ async function afterRun(o: RunnerOptions, out: RunOutcome): Promise<void> {
     });
   };
   const scheduled = o.trigger === "schedule";
-  const failed = out.data.steps.filter((s) => s.status === "failed")
-    .map((s) => ({ asset: s.asset, error: s.error ?? null, ...(s.usingLastGood ? { usingLastGood: s.usingLastGood } : {}) }));
-  // NO_GOOD_LOAD fails a run with no failed step of its own: the reader was skipped.
-  const unbuilt = out.problems.filter((p) => p.code === "NO_GOOD_LOAD" && !failed.some((f) => f.asset === p.asset))
-    .map((p) => ({ asset: p.asset!, error: p }));
+  const told = failuresOf(out);
   // A failure that was allowed leaves the exit code 0, so whatever waits on the run (cron, CI) learns it from the
   // webhook alone. A person at a terminal reads it in the result.
   // So is a run whose only failure is a report not rebuilt: nothing was tried that anyone saw fail.
-  const unwatched = !scheduled && o.interactive !== true && Boolean(o.project.config.notify.webhook)
-    && (failed.some((f) => f.usingLastGood) || (failed.length === 0 && unbuilt.length > 0));
-  const told = [...failed, ...unbuilt];
-  if ((scheduled && told.length > 0) || unwatched) {
+  const { webhook, webhookSecret } = o.project.config.notify;
+  const unwatched = !scheduled && o.interactive !== true && Boolean(webhook ?? webhookSecret)
+    && (told.some((f) => f.usingLastGood) || (told.length > 0 && !out.data.steps.some((s) => s.status === "failed")));
+  // An unattended run is told by its caller, once, after its after command: nothing from here (D213).
+  if (o.unattended !== true && ((scheduled && told.length > 0) || unwatched)) {
     const failure: ScheduledFailure = { project: root, runId: out.data.runId, failed: told, ...(scheduled ? {} : { scheduled: false }) };
     // The run's own ProjectEnv: its declared secrets and what secret() handed out are redacted too.
     await quietly(() => o.hooks?.notifyScheduledFailure
@@ -698,9 +674,9 @@ async function runSteps(o: RunnerOptions): Promise<RunOutcome> {
       warehouse = openWarehouse({
         path: paths.database, mode: "read_write", timezone: project.timezone, root: project.root, stateDir: paths.stateDir,
         ...lakeOption(project, env), ...runResources(project.config), isTTY: interactive, ...(o.runId ? { runId: o.runId } : {}),
-        // --no-wait: a held database file is exit 4 at once, like a held asset. A scheduled run waits 30 min.
+        // --no-wait: a held database file is exit 4 at once, like a held asset. A scheduled or unattended run waits 30 min.
         ...(o.noWait ? { waits: { offTtyMs: 0, ttyReadMs: 0, ttyWriteMs: 0 } }
-          : scheduled ? { waits: { offTtyMs: SCHEDULED_LOCK_WAIT_MS, ttyReadMs: SCHEDULED_LOCK_WAIT_MS, ttyWriteMs: SCHEDULED_LOCK_WAIT_MS } }
+          : scheduled || o.unattended ? { waits: { offTtyMs: SCHEDULED_LOCK_WAIT_MS, ttyReadMs: SCHEDULED_LOCK_WAIT_MS, ttyWriteMs: SCHEDULED_LOCK_WAIT_MS } }
           : o.lockWaitMs !== undefined ? { waits: { offTtyMs: o.lockWaitMs, ttyReadMs: o.lockWaitMs, ttyWriteMs: o.lockWaitMs } } : {}),
         lookupHolder: (pid) => {
           const h = runs.getLockHolder();
@@ -831,7 +807,7 @@ async function runSteps(o: RunnerOptions): Promise<RunOutcome> {
       } else if (runnable.length > 0) {
         try {
           await acquire(runs, runnable.map((s) => s.asset), runId, {
-            waitMs: interactive ? LEASE_WAIT_MS.tty : LEASE_WAIT_MS.offTty, noWait: o.noWait === true, signal: runSignal,
+            waitMs: o.unattended ? SCHEDULED_LOCK_WAIT_MS : interactive ? LEASE_WAIT_MS.tty : LEASE_WAIT_MS.offTty, noWait: o.noWait === true, signal: runSignal,
             onWait: (busy) => events.emit({ type: "waiting", runId, assets: busy.map((b) => b.asset), heldBy: busy.map((b) => b.runId) }),
           });
         } catch (e) {
@@ -1200,16 +1176,23 @@ async function runSteps(o: RunnerOptions): Promise<RunOutcome> {
             : step.hold ? (step.reason.startsWith("held: ") ? step.reason : HOLD_WORDS[step.hold] ?? `held: ${step.hold}`)
             : `held: run ${leasedBy.get(asset)} holds it; it stays due`;
           skipped(step, held);
-          if (hp) problems.push({ ...hp, asset: hp.asset ?? asset, runId });
-          // A wait that follows an allowed failure: the run still says how old the data in use is.
-          if (step.hold === "retry_after" && step.spec?.allowFailure) {
-            // Only the warning is at stake: each reader checks the table in its own attempt, so a busy file here is
+          // A wait that follows an allowed failure: the run still says how old the data in use is. An unattended run
+          // says it of every source it holds, on the HTTP_WAIT itself (run/unattended.ts oldSources).
+          const waiting = step.hold === "retry_after";
+          const listed = waiting && o.unattended === true && (step.kind === "rows" || step.kind === "file");
+          let state: LoadState | undefined;
+          if (listed || (waiting && step.spec?.allowFailure)) {
+            // Only what is said is at stake: each reader checks the table in its own attempt, so a busy file here is
             // not the step's failure.
             try {
-              const state = await loadState(warehouse!, runs, asset, runSignal);
-              if (state.kind === "good") sayOldData(asset, step.file, state.loadedAt);
+              state = await loadState(warehouse!, runs, asset, runSignal);
             } catch {}
           }
+          if (hp) {
+            const at = listed ? state?.kind === "good" ? lastGoodAt(state.loadedAt, project.timezone, clock()) : { loadedAt: null, ageSeconds: null } : null;
+            problems.push({ ...hp, asset: hp.asset ?? asset, runId, ...(at ? { details: { ...hp.details, ...at } } : {}) });
+          }
+          if (step.spec?.allowFailure && state?.kind === "good") sayOldData(asset, step.file, state.loadedAt);
           // A known wait (D105) keeps the asset's table as it is, which is what its readers read anyway; every other
           // hold stops them, since the held code may change what they would read.
           return step.hold === "retry_after" ? null : `input ${asset} is ${held}`;
@@ -1320,6 +1303,8 @@ async function runSteps(o: RunnerOptions): Promise<RunOutcome> {
 export async function withProjectChecks(plan: RunPlan, project: Project, env?: ProjectEnv): Promise<RunPlan> {
   const assets = (await discoverAssets(project.root, { assetsDir: project.paths.assetsDir })).assets;
   if (env) {
+    // The addresses alerts go to and what the after command is handed: hidden from whatever a run records (D213).
+    env.declare([...alertSecretNames(project.config), ...afterSecretNames(project.config)]);
     for (const s of plan.steps) if (s.spec) env.declare(s.spec.secrets);
     for (const a of assets) if (a.kind === "ts") env.declare(staticSecrets(readText(a.path)));
   }

@@ -55,6 +55,14 @@ import { query } from "@zabaca/croft/read";
 const rows = await query<"revenue_by_month">("from revenue_by_month order by month");
 ```
 
+**Run it unattended.** From your own cron or a container: `croft run --unattended` alerts a webhook when a run fails, pings an address when it works, and runs one command of yours after a good run (publish a report, copy a file). `croft docs unattended` says how.
+
+```jsonc
+// croft.json
+"notify": { "webhookSecret": "ALERT_URL", "pingSecret": "PING_URL" },
+"after": { "command": ["bun", "scripts/publish.ts"], "secrets": ["DEPLOY_TOKEN"] }
+```
+
 ## Typed across SQL and TypeScript
 
 After every run, croft writes a TypeScript type for each table from its real columns. Rename a column in SQL, and `croft validate --types` flags the TypeScript that still reads the old name, before anything runs:
