@@ -381,8 +381,18 @@ function stopCapture(f: CapturedFds): void {
   f.timer = null;
 }
 
+const fdsLeft = new AsyncLocalStorage<true>();
+
+/** Run `work` with fds 1 and 2 left where they are, whatever asset code it runs: for a process that others write to
+ *  meanwhile (a test runner running tests side by side), whose report a capture would swallow. Console output is
+ *  still routed by scope. */
+export function leavingFds<T>(work: () => T): T {
+  return fdsLeft.run(true, work);
+}
+
 /** Hold fds 1 and 2 captured for asset code writing to `sink`; the returned function lets go (once). */
 function holdFds(sink: OutputSink): () => void {
+  if (fdsLeft.getStore()) return () => {};
   if (fds === undefined) fds = setupFds();
   const f = fds;
   if (!f) return () => {};

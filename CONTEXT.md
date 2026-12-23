@@ -81,6 +81,13 @@ The stop (`LARGE_REPROCESS`) on an incremental TypeScript transform that makes r
 **Shrink guard**:
 The stop (`SHRINK_GUARD`) on an ingest whose new load would remove most of the table's rows.
 
+**Allowed failure**:
+The source's failure on an ingest with `allowFailure: true` whose table is its last good load: readers use that data, the run goes on, and the failure is the warning `SOURCE_FAILED`. A failed check or a mistake in the project is never one.
+_Avoid_: Soft failure, optional source
+
+**Last good load**:
+The latest load of an ingest that ran to its end, since its table was last removed, rebuilt or restored. Its age is how old the data is that readers use while the source is down. A table with anything written after it (a later load saved only in part) is not its last good load, and its readers wait for one that finishes.
+
 ### Running and safety
 
 **Run**:
@@ -100,6 +107,13 @@ An asset whose code or an input has changed since it was last built, so a run ha
 
 **Preview**:
 `croft preview`: run the code against snapshots of the live inputs in `.croft/preview.duckdb` and diff the result against the live table, changing nothing real. A successful preview counts as a human run.
+
+**Test build**:
+`build()` of `@zabaca/croft/test`: named assets built from made-up rows the test gives, in a warehouse of their own that is deleted afterwards, touching nothing of the project's.
+_Avoid_: Fixture run, dry run (`run --dry-run` is a plan)
+
+**Open table**:
+What `croft validate` knows of an ingest or transform never built from its `columns` alone, and of SQL that passes those on with a star or an unnest: the built table may have more columns, so a column missing from it is no error.
 
 **Trash**:
 Where anything croft replaces or deletes goes first: a standalone DuckDB file per **Version**, kept 30 days and each asset's 5 newest. `croft restore` brings one back ([ADR 0002](docs/adr/0002-nothing-croft-does-on-its-own-destroys-ingested-data.md)).

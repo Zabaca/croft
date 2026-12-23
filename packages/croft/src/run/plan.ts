@@ -78,7 +78,7 @@ import {
 } from "../project/resolve.ts";
 import { loadProject } from "../project/root.ts";
 import type { LoadedSqlAsset } from "../project/sql-asset.ts";
-import type { LoadedTsAsset, TsAssetSpec } from "../project/ts-asset.ts";
+import type { LoadedTsAsset, TsAssetSpec, Unimportable } from "../project/ts-asset.ts";
 import type { FileIngest } from "../types.ts";
 import { engineWords } from "./engine-change.ts";
 import { editedProblem, engineChangeOf, type StaleView, staleReasons } from "./staleness.ts";
@@ -196,6 +196,8 @@ export interface RunPlan {
   /** Directories of declared file ingests. The run's warehouse sandbox no longer needs them (files are read from
    *  snapshots in the state folder); kept for tools that want to know where an ingest reads. */
   fileDirs: string[];
+  /** allowFailure of every ingest whose definition the plan loaded, whether the run takes it or only reads it. */
+  allowFailure?: Record<string, boolean>;
 }
 
 export interface PlanInput {
@@ -229,6 +231,11 @@ export interface PlanInput {
   /** A run by hand (not --due): the step of an asset whose next request must wait (schedule/due.ts knownWaits and
    *  waitHeld, D105) is held with that reason and an HTTP_WAIT warning, and runs nothing. */
   waits?: (asset: string, file: string) => { reason: string; problem: Problem } | null;
+  /** Plan from the asset files alone, reading nothing of the project's run state (with `catalog: []`): no rename
+   *  detection and no engine change. */
+  isolated?: boolean;
+  /** TS assets that may not be imported, and why (project/ts-asset.ts). */
+  unimportable?: Unimportable;
 }
 
 /** TS assets get 2 retries after a retryable error (§8 "Retries"). */
@@ -276,7 +283,7 @@ export function rebuildSelectors(selectors: readonly string[]): void {
 
 /** Bind errors no column an input gains can fix: they count even when an input the run refreshes first could
  *  still change its columns. */
-const INPUT_INDEPENDENT = new Set(["QUOTE_IDENTIFIER", "SQL_SYNTAX", "DUPLICATE_OUTPUT_COLUMN", "UNKNOWN_TABLE", "QUERY_PATH_DENIED"]);
+export const INPUT_INDEPENDENT: ReadonlySet<string> = new Set(["QUOTE_IDENTIFIER", "SQL_SYNTAX", "DUPLICATE_OUTPUT_COLUMN", "UNKNOWN_TABLE", "QUERY_PATH_DENIED"]);
 
 // ---------------------------------------------------------------------------------------------------------
 // Selection and behavior live in project/resolve.ts (resolving an asset decides them); re-exported here.
@@ -472,7 +479,8 @@ export async function planRun(i: PlanInput): Promise<RunPlan> {
     root: i.root, timezone: i.timezone, selectors: i.selectors, keepOutput: true, cursorTypes: i.cursorTypes ?? cursorTypesOf(catalog),
     builtHashes: (name) => entry(name)?.codeHash ?? null,
     ...(i.importTimeoutMs !== undefined ? { importTimeoutMs: i.importTimeoutMs } : {}), ...(i.retry ? { retry: i.retry } : {}),
-    ...(i.due?.imports ? { importApproved: i.due.imports } : {}),
+    ...(i.due?.imports ? { importApproved: i.due.imports } : {}), ...(i.isolated ? { isolated: true } : {}),
+    ...(i.unimportable ? { unimportable: i.unimportable } : {}),
   });
   const byName = new Map(project.assets.map((a) => [a.name, a]));
   const flags = { bare: i.selectors.length === 0, only: i.only === true, upstream: i.upstream === true, from: i.from !== undefined, due: i.due !== undefined };
@@ -534,7 +542,7 @@ export async function planRun(i: PlanInput): Promise<RunPlan> {
    *  it: running those builds the rest. */
   const notBuilding = new Map<string, string[]>();
   /** ASSET_RENAMED: the renamed assets by name, then also what is skipped because it needs one (the cause). */
-  const renamedCause = await renamedIn(i.root, catalog, byName);
+  const renamedCause = i.isolated ? new Map<string, RenamedAsset>() : await renamedIn(i.root, catalog, byName);
   /** Steps skipped for a rename (their own, or an input's). */
   const renamedSkip = new Set<string>();
   // This run builds it: taken, with nothing that fails it before it runs, and not skipped for a missing input.
@@ -631,6 +639,8 @@ export async function planRun(i: PlanInput): Promise<RunPlan> {
     order,
     problems: project.problems.filter((p) => p.code !== "CYCLE"),
     fileDirs: [...fileDirs].filter((d) => d !== join(i.root, "files")),
+    allowFailure: Object.fromEntries(project.assets.flatMap((a) =>
+      a.kind === "ingest" && a.ts?.spec ? [[a.name, a.ts.spec.allowFailure === true] as const] : [])),
   };
 }
 

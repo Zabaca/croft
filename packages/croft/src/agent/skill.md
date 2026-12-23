@@ -20,6 +20,12 @@ croft status                # failed, stale, held, never run, edited since its l
 3. `croft preview <name>`: read columns, checks, diff and samples.
 4. `croft run <name>`; then verify with `croft query "..."` (one SELECT, 50-row cap).
 
+## Test on made-up rows
+`import { build } from "@zabaca/croft/test"` in a `bun test` file: `build("x", { given: { orders: [...] } })` builds
+assets as a run does, and `rows`, `checks` and `columns` read them; `http`, `secrets`, `since` and `now` stand in for
+ctx. No warehouse, secret or network (croft docs testing). Never rebuild this by hand with your own DuckDB.
+Declare `columns` on an ingest: tests then type as production does, and validate checks its readers before any run.
+
 ## Conventions
 - One file in assets/ = one table with that name; SQL says `FROM github_issues`. Shared code goes in lib/.
 - SQL assets: `-- name: value` header lines (description, key, check, warn), then ONE SELECT (a trailing `;` is fine).
@@ -52,11 +58,14 @@ croft status                # failed, stale, held, never run, edited since its l
   `.catch(() => null)`, which also hides 429s and outages. Bytes (PDFs, images): `http.getBytes(url)`.
 - An API with a stated quota (so many requests an hour or a day): ask the user to put it in croft.json
   `"http": {"budgets": {"<host>": {"perHour": 50}}}`. HTTP_WAIT or HTTP_BUDGET_SPENT: wait until the time it gives.
+- A source that may be down without stopping the rest: `allowFailure: true` on its ingest. Readers then use its last
+  good load and the run exits 0 with SOURCE_FAILED: tell the user which source and how old, even though it succeeded.
 
 ## Ask the user first (show the printed impact; wait for an explicit yes in this conversation)
 - `croft confirm <token>` (every destructive action ends here: rebuild of an ingest or incremental TS transform,
   --allow-shrink, delete, restore, lossy pin changes, key conversion, large paid reprocessing).
 - Adding `allowShrink: true`; changing key/write/incremental of an ingest that has data.
+- Adding `allowFailure: true` (reports then go on with old data while that source is down, and the run still exits 0).
 - Raising `confirmAbove` of a transform that makes requests (more paid calls would run without asking).
 - Renaming or deleting files in assets/ (use `croft rename`); `croft schedule on|off|pause`.
 - `croft serve` (it runs scheduled work unattended, and a `--host` other than 127.0.0.1 exposes data beyond this machine).

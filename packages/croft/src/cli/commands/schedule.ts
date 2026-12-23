@@ -23,7 +23,7 @@ import { existsSync, realpathSync } from "node:fs";
 import { userInfo } from "node:os";
 import { join, relative, resolve, sep } from "node:path";
 import { CroftError, problem } from "../../core/errors.ts";
-import { formatInstant, zonedParts } from "../../core/time.ts";
+import { formatInstant, zonedParts, spanText } from "../../core/time.ts";
 import type { Fix, Problem } from "../../core/types.ts";
 import { RUNS_DB_FILE, RunsDb } from "../../history/runs-db.ts";
 import { ENV_VAR, loadProject, type Project } from "../../project/root.ts";
@@ -235,16 +235,6 @@ function staleCause(r: SchedulingRecord, o: StaleOptions): Cause {
   }
   const d = diagnose(o.home, { platform, ...(o.runner ? { runner: o.runner } : {}) });
   return { cause: d.cause, message: d.message, hint: d.hint, ...(d.fix ? { fix: d.fix } : {}), logFile: d.logFile, logTail: d.logTail };
-}
-
-/** "3 min", "2 h", "3 days": how long, in rough words. */
-export function spanText(ms: number): string {
-  const s = Math.max(0, Math.round(ms / 1000));
-  if (s < 90) return `${s} s`;
-  if (s < 90 * 60) return `${Math.round(s / 60)} min`;
-  if (s < 36 * 3600) return `${Math.round(s / 3600)} h`;
-  const days = Math.round(s / 86_400);
-  return `${days} day${days === 1 ? "" : "s"}`;
 }
 
 /** "12 s ago", "14 min ago"; "—" without an instant. */

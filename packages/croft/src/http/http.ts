@@ -38,6 +38,8 @@ export interface HttpOptions {
   /** The longest Retry-After croft sleeps through inside a run (default 5 min, half the default
    *  no-progress timeout). Longer waits fail at once with retryAfterMs so the run can be retried later. */
   maxRetryAfterMs?: number;
+  /** Waits before a retry, or for the budget. Default: a real wait. A test build passes one that returns at once. */
+  sleep?: (ms: number, signal: AbortSignal) => Promise<unknown>;
   /** The project's per-host request budgets (croft.json http.budgets), over the live runs.sqlite. */
   budget?: RequestBudget;
 }
@@ -72,6 +74,7 @@ type Failure =
 export function createHttp(opts: HttpOptions): HttpClient {
   const redact = opts.redact ?? ((s: string) => s);
   const log = opts.log ?? (() => {});
+  const wait = opts.sleep ?? sleep;
   let requests = 0;
   let attempts = 0;
 
@@ -103,7 +106,7 @@ export function createHttp(opts: HttpOptions): HttpClient {
       for (let spent = opts.budget?.take(target) ?? null; spent; spent = opts.budget!.take(target)) {
         if (spent.waitMs > maxRetryAfterMs) throw budgetError(spent, { method, shown, attempts: attempt - 1, requestIndex, redact, maxRetryAfterMs });
         log(redact(`${method} ${shown}: ${budgetWords(spent)}; waiting ${seconds(spent.waitMs)} for it`));
-        await sleep(Math.max(spent.waitMs, 1), signal);
+        await wait(Math.max(spent.waitMs, 1), signal);
       }
       attempts++;
       const timeout = AbortSignal.timeout(timeoutMs);
@@ -136,7 +139,7 @@ export function createHttp(opts: HttpOptions): HttpClient {
         const waitMs = retryAfterMs ?? backoffMs(retryBaseMs, attempt);
         // The whole line is redacted: a network error's own message can quote the request.
         log(redact(`${method} ${shown}: ${describe(failure)}; retrying in ${seconds(waitMs)} (attempt ${attempt + 1} of ${retries + 1})`));
-        await sleep(waitMs, signal);
+        await wait(waitMs, signal);
         continue;
       }
       throw failureError(failure, { method, shown, attempts: attempt, requestIndex, retryable, tooLong, maxRetryAfterMs, redact });

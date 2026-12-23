@@ -65,6 +65,22 @@ error UNKNOWN_INPUT_COLUMN  assets/region_labels.ts:9:65
       fix: revenue_by_region has these columns: region, orders, total, _loaded_at
 ```
 
+## Tested on made-up rows
+
+`bun test` builds your assets from rows you make up, with croft's own SQL, types and checks, and needs no warehouse, key or network, so it runs in CI. Requests go to a stub.
+
+```ts
+import { build } from "@zabaca/croft/test";
+
+test("revenue is by month", async () => {
+  const built = await build("revenue_by_month", {
+    given: { stripe_charges: [{ id: "ch_1", month: "2026-01", amount: 20.5 }] },
+  });
+  expect(built.rows("revenue_by_month")).toEqual([{ month: "2026-01", revenue: 20.5 }]);
+  expect(built.checks("revenue_by_month").every((c) => c.ok)).toBe(true);
+});
+```
+
 ## What it replaces
 
 | Job | The usual stack | croft |

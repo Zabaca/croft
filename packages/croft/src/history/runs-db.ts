@@ -437,6 +437,12 @@ export class RunsDb {
     return res.changes === 1;
   }
 
+  /** A failed step's error again, with what was learned after the step ended (run/runner.ts: usingLastGood). */
+  setStepError(runId: string, asset: string, attempt: number, error: Problem): void {
+    this.sqlite.query("UPDATE steps SET error = ? WHERE run_id = ? AND asset = ? AND attempt = ? AND status = 'failed'")
+      .run(JSON.stringify(error), runId, asset, attempt);
+  }
+
   stepsFor(runId: string): StepRecord[] {
     return (this.sqlite.query("SELECT * FROM steps WHERE run_id = ? ORDER BY started_at, asset, attempt")
       .all(runId) as StepRow[]).map(toStep);

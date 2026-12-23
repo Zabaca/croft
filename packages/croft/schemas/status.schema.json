@@ -997,6 +997,9 @@
             }
           ]
         },
+        "usingLastGood": {
+          "$ref": "#/$defs/UsingLastGood"
+        },
         "next": {
           "$ref": "#/$defs/AssetNext"
         },
@@ -1144,6 +1147,22 @@
         "staleReasons",
         "held",
         "edited"
+      ],
+      "additionalProperties": false
+    },
+    "UsingLastGood": {
+      "type": "object",
+      "properties": {
+        "loadedAt": {
+          "type": "string"
+        },
+        "ageSeconds": {
+          "type": "number"
+        }
+      },
+      "required": [
+        "loadedAt",
+        "ageSeconds"
       ],
       "additionalProperties": false
     }

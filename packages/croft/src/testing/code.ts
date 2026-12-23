@@ -1,0 +1,255 @@
+// The project's code as a build reads it: every asset loaded and planned. Loading a project is most of what a small
+// build costs, so a process keeps it while the files are the same. Only what the files say is kept: the plan is made
+// with no catalog, run state, real secret, stub or set time, so nothing of one test is in it for the next. A build's
+// rows, warehouse and env are its own.
+//
+// The TypeScript a build runs is not the kept one: importAnew() evaluates it again for each build, as each
+// `croft run` is a process of its own. A token an asset or a lib/ file keeps in a variable starts over, and what it
+// reads at its top level (a secret, the time) is that build's.
+import { existsSync, readdirSync, readFileSync, realpathSync } from "node:fs";
+import { isAbsolute, join, relative, sep } from "node:path";
+import { bindProject as bindSql, type BoundProject } from "../cli/commands/validate.ts";
+import { captureOutput, collectingSink, type OutputSink } from "../core/output.ts";
+import { discoverAssets } from "../project/discover.ts";
+import { parseDotenv, staticSecrets } from "../project/env.ts";
+import type { Project } from "../project/root.ts";
+import { resolveProject } from "../project/resolve.ts";
+import { type LoadedTsAsset, loadTsAsset, scanImportGraph } from "../project/ts-asset.ts";
+import { type PlannedStep, planRun, type RunPlan } from "../run/plan.ts";
+import { hideFrom, newRequests, type Requests, runNow, withRequests } from "./sandbox.ts";
+
+export interface ProjectCode {
+  plan: RunPlan;
+  /** The secrets the project's code declares. */
+  declared: string[];
+  /** The files of the project that are never run here, for a top-level await in them or in what they import: each
+   *  with the file that has it, root-relative. */
+  awaits: ReadonlyMap<string, string>;
+  /** The bind check of every SQL asset over the declared columns (`croft validate` with nothing built). */
+  bound(): Promise<BoundProject>;
+}
+
+interface Kept {
+  /** The files of assets/ and lib/, croft.json and package.json, as they were when this was loaded. */
+  files: string;
+  code: Promise<{ code: ProjectCode; beyond: string[]; beyondSeen: string }>;
+}
+
+const kept = new Map<string, Kept>();
+
+/** A file's place and content, for comparing. */
+const seen = (path: string): string => {
+  try {
+    return `${path}\0${Bun.hash(readFileSync(path))}`;
+  } catch {
+    return `${path}\0missing`;
+  }
+};
+
+function filesUnder(dir: string): string[] {
+  if (!existsSync(dir)) return [];
+  return readdirSync(dir, { withFileTypes: true }).flatMap((e) =>
+    e.name === "node_modules" ? [] : e.isDirectory() ? filesUnder(join(dir, e.name)) : [join(dir, e.name)]);
+}
+
+/** Every name set in a .env file of the project, or of the folder bun was started in: bun test puts their values in
+ *  process.env. */
+export function dotenvNames(project: Project): string[] {
+  return [...new Set([project.root, process.cwd()].flatMap((dir) => {
+    if (!existsSync(dir)) return [];
+    return readdirSync(dir).filter((f) => f === ".env" || f.startsWith(".env.")).flatMap((f) => {
+      try {
+        return [...parseDotenv(readFileSync(join(dir, f), "utf8")).values.keys()];
+      } catch {
+        return [];
+      }
+    });
+  }))];
+}
+
+/** What a hidden name reads as while the project is loaded, when there is no test yet to give a value: set, and a
+ *  URL, so that code which checks for either at its top level still loads. */
+const LOADING = "https://hidden.invalid";
+
+/** One import of project code at a time: a build's assets share one copy of the files they both import, as in a run. */
+let importing: Promise<unknown> = Promise.resolve();
+
+function serially<T>(work: () => Promise<T>): Promise<T> {
+  const done = importing.then(work);
+  importing = done.catch(() => {});
+  return done;
+}
+
+/** The files with a top-level await among these and what they import, packages included. */
+async function awaitsIn(files: readonly string[]): Promise<string[]> {
+  const errors = async (format: "cjs" | "esm") => {
+    const built = await Bun.build({ entrypoints: [...files], format, target: "bun", external: ["@zabaca/croft"], throw: false });
+    return built.logs.filter((l) => /\bawait\b/.test(l.message)).map((l) => l.position?.file ?? files[0]!);
+  };
+  // CommonJS has no top-level await. An await that may stand nowhere is an error in a module too.
+  const found = await errors("cjs");
+  if (!found.length) return [];
+  const broken = new Set(await errors("esm"));
+  return [...new Set(found.filter((file) => !broken.has(file)))];
+}
+
+/** Which of these files of the project reach a top-level await in one of its own, and the files of packages that have
+ *  one. require() runs neither (Bun 1.3.14 crashes on the import that follows the try). */
+async function topLevelAwaits(files: readonly string[]): Promise<{ own: Map<string, string>; packages: string[] }> {
+  const own = new Map<string, string>();
+  const packages = new Set<string>();
+  // One build of all says whether any is worth a build of each.
+  if (!files.length || !(await awaitsIn(files)).length) return { own, packages: [] };
+  for (const file of files) {
+    for (const at of await awaitsIn([file])) {
+      if (at.split(sep).includes("node_modules")) packages.add(at);
+      else if (at === file || !own.has(file)) own.set(file, at);
+    }
+  }
+  return { own, packages: [...packages] };
+}
+
+/** Why a build that needs `file`, which reaches the top-level await in `at`, fails. */
+export const awaitRefusal = (file: string, at: string): { message: string; hint: string } => ({
+  message: `${file} cannot be built in a test: ${at} has a top-level await, which runs as the file is imported, where a test cannot stand in for the network, the keys or the time`,
+  hint: "await inside rows() (or the function that needs it) instead: keep what was fetched in a variable at the top, `let cached;`, and `cached ??= await load()` in rows()",
+});
+
+/** Run the top level of these files, but for those that await, as the code of `store` (and `time`), what they print
+ *  going to `sink`. Without a pause: they have run when this returns. */
+function requireAll(store: Requests, files: readonly string[], awaits: ReadonlyMap<string, string>, sink: OutputSink, time?: number): void {
+  captureOutput(sink, () => {
+    for (const file of files) if (!awaits.has(file)) runNow(store, file, time);
+  });
+}
+
+/** Loading runs the top level of each asset. No build's stub or secret is there for it, so what it does is the same
+ *  for all. */
+async function load(project: Project): Promise<{ code: ProjectCode; beyond: string[]; beyondSeen: string }> {
+  const at = { root: project.root, timezone: project.timezone };
+  const sources = [...filesUnder(project.paths.assetsDir), ...filesUnder(project.paths.libDir)]
+    .filter((f) => f.endsWith(".ts") || f.endsWith(".js"));
+  const named = sources.flatMap((f) => staticSecrets(readFileSync(f, "utf8")));
+  const assets = (await discoverAssets(project.root, { assetsDir: project.paths.assetsDir })).assets.filter((a) => a.kind === "ts");
+  const modules = [...new Set(assets.flatMap((a) => scanImportGraph(a.path, project.root).files))].map(real);
+  const found = await topLevelAwaits(modules);
+  // A package's await is waited out before anything require()s a file that imports it.
+  await Promise.allSettled(found.packages.map((file) => import(file)));
+  const awaits = new Map([...found.own].map(([file, at]) => [file, relative(real(project.root), at)]));
+  const unimportable = (path: string) => {
+    const at = awaits.get(real(path));
+    return at === undefined ? undefined : awaitRefusal(relative(real(project.root), real(path)), at);
+  };
+  const unanswered = <T>(work: () => Promise<T>): Promise<T> => serially(() => {
+    const store = newRequests({ placeholder: LOADING });
+    hideFrom(store, [...dotenvNames(project), ...named]);
+    return withRequests(store, async () => {
+      requireAll(store, modules, awaits, collectingSink());
+      return work();
+    });
+  });
+  const planned = await unanswered(() => planRun({ ...at, selectors: [], catalog: [], isolated: true, unimportable }));
+  // What an asset printed as it loaded here belongs to no build: each prints its own as it imports.
+  const plan: RunPlan = { ...planned, steps: planned.steps.map(({ output: _, ...step }) => step) };
+  let bound: Promise<BoundProject> | undefined;
+  const inside = [project.paths.assetsDir, project.paths.libDir];
+  // Code the assets import from elsewhere in the project or a linked package.
+  const beyond = modules.filter((f) => !inside.some((dir) => under(dir, f)));
+  return {
+    beyond, beyondSeen: beyond.map(seen).join("\n"),
+    code: {
+      plan,
+      declared: [...new Set([...named, ...plan.steps.flatMap((s) => s.spec?.secrets ?? [])])],
+      awaits,
+      bound: () => bound ??= unanswered(async () => {
+        const resolved = await resolveProject({ ...at, builtHashes: () => null, isolated: true, keepOutput: true, unimportable });
+        const { order } = resolved.graph;
+        const all = resolved.assets.map((a) => a.name);
+        return bindSql(resolved.assets, [...order, ...all.filter((n) => !order.includes(n))], new Set(all), [], project.timezone);
+      }),
+    },
+  };
+}
+
+const under = (dir: string, file: string): boolean => {
+  const path = relative(dir, file);
+  return !path.startsWith("..") && !isAbsolute(path);
+};
+
+const real = (path: string): string => {
+  try {
+    return realpathSync(path);
+  } catch {
+    return path;
+  }
+};
+
+/** Packages whose requests do not go through fetch, node:http or a socket the kit can see: Bun answers each with its
+ *  own client. */
+const OWN_CLIENT = /^(node-fetch|undici|cross-fetch|isomorphic-fetch|isomorphic-unfetch|ws|node:http2|http2)(\/|$)/;
+
+export interface Imported {
+  loaded: LoadedTsAsset;
+  /** What it printed as it was imported. */
+  output: string[];
+  /** A package among its imports that no test can answer, and the file that imports it. */
+  unstubbable?: { package: string; file: string };
+}
+
+/** Run the TypeScript of these steps again, as the code of `store`'s build at `time`. */
+export function importAnew(project: Project, code: ProjectCode, steps: readonly PlannedStep[], store: Requests, time: number | undefined): Promise<Map<string, Imported>> {
+  return serially(async () => {
+    const wanted = steps.map((step) => {
+      const files = scanImportGraph(step.path, project.root).files.map(real);
+      return { step, files, bad: ownClient(files), sink: collectingSink() };
+    });
+    // A refused asset is not run at all.
+    const run = wanted.filter((w) => !w.bad);
+    const files = [...new Set(run.flatMap((w) => w.files))].filter((file) => !code.awaits.has(file));
+    // Without a pause from here to the last file run: while a file is out of the cache, an await import() in
+    // the code of a build that is running would run it in no build's context, with the real keys. For the same
+    // reason only the files that run again here are taken out.
+    for (const file of files) delete require.cache[file];
+    for (const w of run) requireAll(store, w.files, code.awaits, w.sink, time);
+    const out = new Map<string, Imported>();
+    for (const { step, bad, sink } of wanted) {
+      const loaded = await captureOutput(sink, () => loadTsAsset({ name: step.asset, file: step.file, path: step.path }, { root: project.root, timezone: project.timezone }));
+      out.set(step.asset, {
+        loaded, output: sink.lines,
+        ...(bad ? { unstubbable: { package: bad.package, file: relative(real(project.root), bad.file) } } : {}),
+      });
+    }
+    return out;
+  });
+}
+
+/** The first of OWN_CLIENT these files import. Bun names most of them as built in, so they are read from the text. */
+function ownClient(files: readonly string[]): { package: string; file: string } | undefined {
+  for (const file of files) {
+    if (!/\.[cm]?[jt]sx?$/.test(file)) continue;
+    const found = new Bun.Transpiler({ loader: "tsx" }).scanImports(readFileSync(file, "utf8")).find((i) => OWN_CLIENT.test(i.path));
+    if (found) return { package: found.path, file };
+  }
+  return undefined;
+}
+
+export async function projectCode(project: Project): Promise<ProjectCode> {
+  const files = [project.paths.config, join(project.root, "package.json"),
+    ...[...filesUnder(project.paths.assetsDir), ...filesUnder(project.paths.libDir)].sort()].map(seen).join("\n");
+  const have = kept.get(project.root);
+  if (have && have.files === files) {
+    const { code, beyond, beyondSeen } = await have.code;
+    if (beyond.map(seen).join("\n") === beyondSeen) return code;
+    if (kept.get(project.root) === have) kept.delete(project.root);
+    return projectCode(project);
+  }
+  // Kept before it is loaded, so builds that start together load it once.
+  const mine: Kept = { files, code: load(project) };
+  kept.set(project.root, mine);
+  try {
+    return (await mine.code).code;
+  } catch (e) {
+    if (kept.get(project.root) === mine) kept.delete(project.root);
+    throw e;
+  }
+}

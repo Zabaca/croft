@@ -1,6 +1,7 @@
 // The npm package as published (DESIGN.md §2, §10). dist/ is git-ignored, so a clean checkout has no
 // dist/read.js although package.json exports "./read" from it: `npm pack` (and publish) must build it through
-// prepack. The tarball ships the CLI, its schema and the built read helper, and no tests, test kits or fixtures.
+// prepack. The tarball ships the CLI, its schema, the built read helper and @zabaca/croft/test, and none of croft's own tests,
+// test kits or fixtures.
 //
 // Runs `npm pack --dry-run --json` on a copy of the package without dist/ and node_modules, as a clean checkout
 // has it. Skipped, with a note, where npm is not installed.
@@ -41,6 +42,11 @@ test("package.json builds @zabaca/croft/read on pack and for the workspace build
   expect(pkg.exports["./read"]).toEqual({ types: "./dist/read.d.ts", default: "./dist/read.js" });
 });
 
+test("package.json exports @zabaca/croft/test, its types a declaration file of their own", () => {
+  const pkg = JSON.parse(readFileSync(join(PKG, "package.json"), "utf8"));
+  expect(pkg.exports["./test"]).toEqual({ types: "./src/testing/api.d.ts", default: "./src/testing/index.ts" });
+});
+
 test.skipIf(!NPM)("npm pack from a clean checkout ships bin, the schema and the built read helper, and no tests or fixtures", () => {
   const dir = cleanCheckout();
   expect(existsSync(join(dir, "dist"))).toBe(false);
@@ -73,7 +79,7 @@ test.skipIf(!NPM)("npm pack from a clean checkout ships bin, the schema and the 
   expect(report[0]!.unpackedSize).toBeLessThan(6_000_000);
 
   for (const f of ["package.json", "bin/croft.mjs", "croft.schema.json", "croft.server.schema.json", "dist/read.js", "dist/read.d.ts", "src/index.ts", "src/cli/main.ts",
-    "src/cli/schemas.ts", "schemas/envelope.schema.json", "schemas/run.schema.json", "schemas/status.schema.json"]) {
+    "src/cli/schemas.ts", "src/testing/index.ts", "src/testing/sandbox.ts", "src/testing/api.d.ts", "src/project/declared.ts", "schemas/envelope.schema.json", "schemas/run.schema.json", "schemas/status.schema.json"]) {
     expect(files, f).toContain(f);
   }
   // Direct mode is a chunk read.js imports on first use; it ships too.
