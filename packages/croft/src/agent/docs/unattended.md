@@ -3,7 +3,8 @@
 For a machine nobody watches, which may start empty each time: your own cron line, a container job, CI. croft schedule
 (croft docs scheduling) is for your own machine; this is one run, started by something else.
 
-  croft run --unattended                    also: croft run --unattended --job nightly tag:nightly
+  croft run --unattended
+  croft run --unattended --job nightly tag:nightly
 
 It runs in this process (a run off a terminal otherwise detaches), asks nobody anything, waits up to 30 minutes for a
 busy asset or database (90 s otherwise), and exits 0 only when the run was good. Nothing that needs a person happens:
