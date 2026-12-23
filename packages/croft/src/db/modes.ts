@@ -282,7 +282,8 @@ export async function startMode(conn: DuckDBConnection, mode: ModeSpec, files: M
     const making = access === "write" && !existsSync(catalog.path) && existsSync(dirname(catalog.path));
     if (making && localFolderUsed(dataPath)) throw folderInUse(dataPath, catalog.path);
     await attempt(conn, `ATTACH ${q(`ducklake:sqlite:${catalog.path}`)} AS ${LAKE_ALIAS} (DATA_PATH ${q(dataPath)}, DUCKLAKE_VERSION ${q(DUCKLAKE_FORMAT)}${access === "read" ? ", READ_ONLY" : ""})`, (e) => lakeFailure(e, secrets, access));
-    if (making) {
+    // The attach worked, so the catalog names this folder as its own: a lake made before the marker, or left without it, gets it.
+    if (access === "write" && !existsSync(join(dataPath, LAKE_MARKER))) {
       mkdirSync(dataPath, { recursive: true });
       writeFileSync(join(dataPath, LAKE_MARKER), MARKER_TEXT);
     }
@@ -298,6 +299,10 @@ export async function startMode(conn: DuckDBConnection, mode: ModeSpec, files: M
 /** The file croft puts in the folder of a lake it makes. */
 export const LAKE_MARKER = "croft-lake.txt";
 const MARKER_TEXT = "croft made a lake in this folder and makes no second one here: each lake's cleanup would delete the other's files (croft docs lake)\n";
+
+/** Write the marker into a bucket folder, over one that is there. No Parquet file: DuckLake's cleanup of orphaned files looks at those
+ *  alone [V: 2.0.0]. */
+export const markerStatement = (folder: string): string => `COPY (SELECT ${q(MARKER_TEXT.trim())}) TO ${q(`${folder}${LAKE_MARKER}`)} (FORMAT csv, HEADER false)`;
 
 /** Whether a local lake's data folder holds anything but what a file browser leaves. */
 export function localFolderUsed(dir: string): boolean {
@@ -365,7 +370,10 @@ async function attachLake(conn: DuckDBConnection, lake: LakeSpec, secrets: strin
   try {
     used = (await conn.runAndReadAll(`SELECT file FROM glob(${q(`${data.path}**`)}) WHERE file NOT LIKE '%/' LIMIT 1`)).getRowsJS().length > 0;
   } catch (e) {
-    throw storeTlsError(scrubThrown(e, secrets), data.caFile ? { caFile: data.caFile } : {}) ?? fail(e);
+    const tls = storeTlsError(scrubThrown(e, secrets), data.caFile ? { caFile: data.caFile } : {});
+    if (tls) throw tls;
+    const failed = fail(e);
+    throw failed.problem.details?.refused === true ? listRefused(data.path, failed) : failed;
   }
   if (used) {
     // Another process may have made this lake since the first try, and written its marker.
@@ -377,9 +385,20 @@ async function attachLake(conn: DuckDBConnection, lake: LakeSpec, secrets: strin
     }
   }
   await attempt(conn, attach(""), fail);
-  // So that the folder of a lake with nothing in a file yet (DuckLake keeps small inserts in the catalog) is not empty. No
-  // Parquet file: DuckLake's cleanup of orphaned files looks at those alone [V: 2.0.0].
-  await attempt(conn, `COPY (SELECT ${q(MARKER_TEXT.trim())}) TO ${q(`${data.path}${LAKE_MARKER}`)} (FORMAT csv, HEADER false)`, fail);
+  // So that the folder of a lake with nothing in a file yet (DuckLake keeps small inserts in the catalog) is not empty. A creation
+  // that stops before this leaves a lake without it, which its next maintenance pass writes (db/lake-pass.ts).
+  await attempt(conn, markerStatement(data.path), fail);
+}
+
+/** The store refused the look into the folder that comes before a lake is made: the one thing croft lists a folder for in a run, so a
+ *  key that may read and write but not list gets this far. */
+function listRefused(folder: string, failed: CroftError): CroftError {
+  return new CroftError("LAKE_ATTACH_FAILED", {
+    message: `croft could not list the lake's folder ${folder}, which it does before it makes a lake there: ${String(failed.problem.details?.duckdb ?? "")}`,
+    hint: "ask the user to check the bucket's writer key, and that it may list the folder as well as read, write and delete in it (on AWS, s3:ListBucket on the bucket); croft docs lake",
+    retryable: false,
+    details: failed.problem.details ?? {},
+  });
 }
 
 function firstLine(e: unknown): string {

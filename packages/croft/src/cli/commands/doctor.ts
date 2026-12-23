@@ -56,7 +56,7 @@ import { RUNS_DB_FILE, RunsDb } from "../../history/runs-db.ts";
 import { commandText, ProjectEnv } from "../../project/env.ts";
 import { appRootOf, relocationPlan } from "../../project/init.ts";
 import { bucketPath, type CatalogSslMode, isLoopbackHost } from "../../project/lake-config.ts";
-import { configProblems, findRoot, loadProject, settingsWords, syncedLocation, type ConfigIssue, type Project, type SecretsFrom } from "../../project/root.ts";
+import { configProblems, findRoot, loadProject, settingsWords, stateDirProblem, syncedLocation, type ConfigIssue, type Project, type SecretsFrom } from "../../project/root.ts";
 import { croftHome, type CroftHome } from "../../schedule/home.ts";
 import { bunRootsPath, caSource, type CaSource } from "../../db/ca-bundle.ts";
 import { installedSettings, jobPath, jobSettings, settingsDifferences } from "../../schedule/register.ts";
@@ -230,6 +230,8 @@ export async function runDoctor(cwd: string, d: DoctorDeps): Promise<{ data: Doc
     problems.forEach((p, i) => r.add("project", i === 0 ? "config" : `config.${i}`, "error", `${p.file ? `${p.file}: ` : ""}${p.message}`, p));
   } else if (project) {
     r.add("project", "config", "ok", `${settingsWords(project)} · timezone ${project.timezone}`, undefined, project.overlay ? { settings: project.overlay } : undefined);
+    const reserved = stateDirProblem(project);
+    if (reserved) r.add("project", "config.stateDir", "warn", reserved.message, reserved);
   }
   if (project) {
     await checkAssets(r, d, project, probe.ok);
