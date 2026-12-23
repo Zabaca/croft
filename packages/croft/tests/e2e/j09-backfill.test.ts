@@ -20,7 +20,7 @@ function daysAgo(days: number): number {
   return Date.now() - days * 86_400_000;
 }
 
-test("journey 9: --from -90d on a merge ingest (either outcome recorded), --from=-90d and --from <date>", async () => {
+test("journey 9: --from -90d on a merge ingest (either outcome recorded), --from=-<n>d and --from <date>", async () => {
   const state = { issues: [1, 2, 3, 4, 5].map((id) => issue(id, id)), limited: 0 };
   githubRoute(api, state);
   const { project: p } = await initProject();
@@ -46,13 +46,15 @@ test("journey 9: --from -90d on a merge ingest (either outcome recorded), --from
     console.info(`[journey 9] --from -90d (space-separated): refused, exit 2 USAGE_ERROR: ${u!.message} (hint: ${u!.hint})`);
   }
 
-  // 2. --from=-90d always works: since = now − 90 days, in the saved cursor's own form; everything is upserted.
+  // 2. --from=-<n>d always works: since = now − n days, in the saved cursor's own form; everything is upserted. n reaches
+  // back past the oldest issue, whose date is fixed: a fixed n would stop reaching it as that date ages.
+  const back = Math.ceil((Date.now() - Date.parse(at(1))) / 86_400_000) + 1;
   const n1 = api.requests(path).length;
-  const eq = await p.json(["run", "github_issues", "--from=-90d"]);
+  const eq = await p.json(["run", "github_issues", `--from=-${back}d`]);
   expect(eq.code, show(eq)).toBe(0);
   const since1 = api.requests(path)[n1]!.query.since!;
   expect(since1).toMatch(/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z$/);
-  expect(Math.abs(Date.parse(since1) - daysAgo(90))).toBeLessThan(120_000);
+  expect(Math.abs(Date.parse(since1) - daysAgo(back))).toBeLessThan(120_000);
   const step = eq.json.data.steps[0];
   expect(step.reason).toMatch(/since: \d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z \(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}[+-]\d{2}:\d{2}\)/);
   expect(step.rows).toMatchObject({ added: 0, unchanged: 5, total: 5 });
