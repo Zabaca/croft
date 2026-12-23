@@ -5,7 +5,8 @@ import { join } from "node:path";
 import { CroftError } from "../core/errors.ts";
 import { scanJson } from "./json-locate.ts";
 import {
-  configProblems, findRoot, loadProject, parseConfig, physicalPath, readConfig, relocationDir, syncedLocation, type ConfigIssue, validateConfig,
+  afterSecretNames, alertSecretNames, configProblems, findRoot, loadProject, looseAlertSettings, parseConfig, physicalPath, readConfig, relocationDir,
+  syncedLocation, type ConfigIssue, validateConfig,
 } from "./root.ts";
 
 const base = realpathSync(mkdtempSync(join(tmpdir(), "croft-root-")));
@@ -70,7 +71,7 @@ describe("loadProject", () => {
     expect(p.timezone).toBe("Asia/Tokyo");
     expect(p.config).toEqual({
       database: "warehouse.duckdb", timezone: "Asia/Tokyo", readCopy: false, serverMode: { enabled: false, acceptFullCopyCost: false, quackHost: "127.0.0.1", quackPort: 9494, quackPlaintextOnNetwork: false, quackMaxConcurrent: 4 }, lake: null, idleLake: null,
-      notify: { desktop: true, webhook: null }, concurrency: 4, run: { memoryLimit: null, threads: null }, http: { budgets: {} },
+      notify: { desktop: true, webhook: null, webhookSecret: null, webhookFormat: "json", pingSecret: null }, after: null, jobs: {}, concurrency: 4, run: { memoryLimit: null, threads: null }, http: { budgets: {} },
       serve: { port: 7447, host: "127.0.0.1", queryTimeoutMs: 30000, maxConcurrent: 4, maxBytes: 67108864, maxRows: 100000, allowOrigins: [], sharedTables: [] },
       stateDir: null, secretsFrom: null,
     });
@@ -264,7 +265,7 @@ describe("croft.json validation messages", () => {
     const [j] = issues('{"timezone": "UTC", "serve": {"prot": 1}}');
     expect(j!.message).toBe('unknown key "serve.prot"; did you mean "serve.port"?');
     const [k] = issues('{"timezone": "UTC", "colour": 1}');
-    expect(k!.message).toBe('unknown key "colour"; croft.json takes "database", "timezone", "readCopy", "serverMode", "lake", "notify", "concurrency", "run", "http", "serve", "stateDir", "secretsFrom"');
+    expect(k!.message).toBe('unknown key "colour"; croft.json takes "database", "timezone", "readCopy", "serverMode", "lake", "notify", "concurrency", "run", "http", "serve", "stateDir", "secretsFrom", "after", "jobs"');
   });
 
   test("time zones: misspelled case, a city, and a fixed offset", () => {
@@ -319,6 +320,37 @@ describe("croft.json validation messages", () => {
       '"serve.allowOrigins[1]" must be an origin like "http://localhost:3000"; found "*"',
     ]);
     expect(origins[0]!.fix).toMatchObject({ replace: { to: '"http://localhost:3000"' } });
+  });
+
+  test("the alert keys and after: addresses named by secret, a time limit as a length of time, a job's own after (D213)", () => {
+    const read = validateConfig({ ...MIN, notify: { webhookSecret: "ALERT_URL", webhookFormat: "text", pingSecret: "PING_URL" },
+      after: { command: ["bun", "publish.ts"] }, jobs: { nightly: {}, hourly: { after: null }, own: { after: { command: ["x"], timeout: "10m", secrets: ["A", "A", "B"] } } } });
+    expect(read.ok && read.config.notify).toEqual({ desktop: true, webhook: null, webhookSecret: "ALERT_URL", webhookFormat: "text", pingSecret: "PING_URL" });
+    expect(read.ok && read.config.after).toEqual({ command: ["bun", "publish.ts"], timeoutMs: 30 * 60_000, secrets: [] });
+    expect(read.ok && read.config.jobs).toEqual({ nightly: {}, hourly: { after: null }, own: { after: { command: ["x"], timeoutMs: 600_000, secrets: ["A", "A", "B"] } } });
+    expect(read.ok && alertSecretNames(read.config)).toEqual(["ALERT_URL", "PING_URL"]);
+    expect(read.ok && afterSecretNames(read.config)).toEqual(["A", "B"]);
+
+    // An address written where a secret's name goes is not said back.
+    const [n] = issues(JSON.stringify({ ...MIN, notify: { webhookSecret: "https://hooks.example.com/T0/secret-path" } }));
+    expect(n!.message).toStartWith('"notify.webhookSecret" must be the NAME of a secret');
+    expect(JSON.stringify(n)).not.toContain("secret-path");
+    expect(issues(JSON.stringify({ ...MIN, notify: { webhook: "https://a.example.com", webhookSecret: "B" } }))[0]!.message)
+      .toContain("an alert goes to one address");
+    expect(issues(JSON.stringify({ ...MIN, after: {} })).length).toBe(1);
+    expect(issues(JSON.stringify({ ...MIN, after: { command: "bun publish.ts" } }))[0]!.message).toContain('"after.command" must be a non-empty list of strings');
+    expect(issues(JSON.stringify({ ...MIN, after: { command: ["x"], timeout: "soon" } }))[0]!.message).toContain('"after.timeout"');
+    expect(issues(JSON.stringify({ ...MIN, after: { command: ["x"], timeout: "25h" } }))[0]!.message).toContain('"after.timeout"');
+    expect(issues(JSON.stringify({ ...MIN, jobs: { "a b": {} } }))[0]!.message).toContain("a b");
+    expect(issues(JSON.stringify({ ...MIN, jobs: { n: { afterr: null } } }))[0]!.message).toBe('unknown key "jobs.n.afterr"; did you mean "jobs.n.after"?');
+  });
+
+  test("a croft.json that does not validate still says where alerts go (D213)", () => {
+    const read = (text: string) => looseAlertSettings(project(text));
+    expect(read('{"notify": {"webhookSecret": "ALERT_URL", "pingSecret": "PING_URL"}, "concurency": 2, "secretsFrom": {"command": ["store"]}}'))
+      .toMatchObject({ notify: { webhookSecret: "ALERT_URL", pingSecret: "PING_URL", webhookFormat: "json" }, secretsFrom: { command: ["store"] } });
+    expect(read('{"notify": {"webhook": "not a url", "webhookFormat": "xml"}}')!.notify).toMatchObject({ webhook: null, webhookFormat: "json" });
+    expect(read('{"notify": {')).toBeNull();
   });
 
   test("serve.sharedTables: asset names, each once; none by default (D122)", () => {

@@ -155,6 +155,24 @@ The code hash of an asset the last time a person (or their agent) ran or preview
 A reason the tick skips an asset and keeps it due: paused, `SCHEDULE_HELD` (code not yet run by a person), `LARGE_REPROCESS`, leased, or backoff. `SCHEDULE_HELD` is a warning, never a failure.
 _Avoid_: Block, lock
 
+**Unattended run**:
+A **Run** started by something else and watched by nobody (`croft run --unattended`, for cron and containers). It asks nothing, approves no code, and tells its end through an **Alert**, a **Ping** and the **After command**. It is not a scheduled run: no **Tick** is involved.
+
+**Alert**:
+The one post to the webhook that says an **Unattended run** was not good, including one that never got as far as a run id.
+_Avoid_: Notification (that is the desktop's, for a scheduled run)
+
+**Ping**:
+The empty request after each good **Unattended run**, to a service that alerts when none arrives.
+
+**After command**:
+The one command of croft.json that runs after a good **Unattended run**, with no lock held. One that fails makes the run not good; the data stays.
+_Avoid_: Hook, post-run step
+
+**Job**:
+A named entry of croft.json's `jobs`, picked with `--job`: which **After command** an **Unattended run** has, and what its **Alert** calls it.
+_Avoid_: Scheduler job (the machine-wide entry `croft schedule` installs)
+
 ### Serving
 
 **croft serve**:

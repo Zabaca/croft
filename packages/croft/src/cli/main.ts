@@ -154,6 +154,9 @@ export async function main(argv: readonly string[], io: MainIO = {}): Promise<nu
     // the DuckDB binding) is never a finding about the edit, so it exits 1, a notice for the user that does not
     // block Claude; exit 2 would feed it to Claude after every edit.
     if (isHookArgv(argv)) failure = { ...failure, exit: EXIT.FAILED };
+    // An unattended run that stopped with no result: nobody reads this output, so it is alerted (D213). A run that
+    // returns a result is told by the run itself (run/unattended.ts).
+    if (name === "run" && wantsUnattended(argv)) await alertStopped(ctx, argv, failure);
   }
 
   try {
@@ -161,6 +164,23 @@ export async function main(argv: readonly string[], io: MainIO = {}): Promise<nu
   } catch (e) {
     // Data that cannot be serialized (a cycle, say) is croft's bug; report it rather than crash.
     return emit(ctx, render, name, cmd, undefined, toFailure(e));
+  }
+}
+
+/** `--unattended` on a command line, also one croft then refuses. */
+function wantsUnattended(argv: readonly string[]): boolean {
+  const end = argv.indexOf("--");
+  return argv.slice(0, end === -1 ? argv.length : end).some((a) => a === "--unattended" || a.startsWith("--unattended="));
+}
+
+async function alertStopped(ctx: CliContext, argv: readonly string[], failure: { problem: Problem; exit: number }): Promise<void> {
+  try {
+    const { alertUnattendedStop } = await import("../run/unattended.ts");
+    // A line refused before it was parsed has set none of the context's arguments.
+    if (ctx.argv.length === 0) ctx.argv = argv;
+    await alertUnattendedStop(ctx, failure.problem, failure.exit);
+  } catch (e) {
+    ctx.render.progress(ctx.redactor()(`croft: the alert could not be sent: ${(e as Error).message}`));
   }
 }
 

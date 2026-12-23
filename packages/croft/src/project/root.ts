@@ -6,7 +6,7 @@ import { lstatSync, readFileSync, readlinkSync, statSync, statfsSync } from "nod
 import { homedir } from "node:os";
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { CroftError, problem } from "../core/errors.ts";
-import { checkTimeZone, systemTimeZone } from "../core/time.ts";
+import { checkTimeZone, parseDuration, systemTimeZone } from "../core/time.ts";
 import type { Fix, Problem } from "../core/types.ts";
 import { joinPath, scanJson, type JsonPosition } from "./json-locate.ts";
 import { type LakeConfig, lakeLabel, lakeLocationIssues, validateLake } from "./lake-config.ts";
@@ -16,7 +16,15 @@ export { type LakeConfig } from "./lake-config.ts";
 
 export const CONFIG_FILE = "croft.json";
 
-export interface NotifyConfig { desktop: boolean; webhook: string | null }
+/** Where a failure is told. `webhook` is a literal address; `webhookSecret` and `pingSecret` are the NAMES of secrets that
+ *  hold one (D213), never both of the first two. */
+export interface NotifyConfig { desktop: boolean; webhook: string | null; webhookSecret: string | null; webhookFormat: WebhookFormat; pingSecret: string | null }
+export type WebhookFormat = "json" | "text";
+/** The command `croft run --unattended` runs after a good run (D213): an argv, no shell; its time limit; and the secrets
+ *  it is handed, which it gets none of otherwise. */
+export interface AfterConfig { command: string[]; timeoutMs: number; secrets: string[] }
+/** One named job (`croft run --unattended --job <name>`). `after`: absent means croft.json's own, null means none. */
+export interface JobConfig { after?: AfterConfig | null }
 export interface ServeConfig {
   port: number; host: string; queryTimeoutMs: number; maxConcurrent: number; maxBytes: number; maxRows: number; allowOrigins: string[];
   /** The tables a key may read (D122), by name; none by default, and with none every key query is refused. */
@@ -71,13 +79,16 @@ export interface CroftConfig {
   serve: ServeConfig;
   stateDir: string | null;           // set when .croft/ was relocated off a synced folder
   secretsFrom: SecretsFrom | null;   // run only when a secret is needed and not set in the shell or .env
+  after: AfterConfig | null;         // `croft run --unattended` only
+  jobs: Record<string, JobConfig>;
 }
 
 export const DEFAULTS = {
   database: "warehouse.duckdb",
   readCopy: false,
   serverMode: { enabled: false, acceptFullCopyCost: false, quackHost: "127.0.0.1", quackPort: 9494, quackPlaintextOnNetwork: false, quackMaxConcurrent: 4 },
-  notify: { desktop: true, webhook: null },
+  notify: { desktop: true, webhook: null, webhookSecret: null, webhookFormat: "json", pingSecret: null },
+  after: { timeout: "30m" },
   concurrency: 4,
   http: { budgets: {} },
   serve: { port: 7447, host: "127.0.0.1", queryTimeoutMs: 30_000, maxConcurrent: 4, maxBytes: 64 * 1024 * 1024, maxRows: 100_000, allowOrigins: [], sharedTables: [] },
@@ -123,7 +134,10 @@ export const CONFIG_KEYS: { key: string; type: string; default: string; descript
   { key: "lake.maintenance.enabled", type: "boolean", default: "true", description: "lake mode: croft runs the lake's maintenance by itself (flush, expire, merge, rewrite, clean up) after a run and from the scheduler; false leaves it to croft maintain by hand" },
   { key: "lake.maintenance.everyHours", type: "integer", default: "24", description: "lake mode: how many hours after the last pass the next one is due (1 to 720); what a pass keeps is the trash's promise, 30 days or 5 versions per asset, and is not a setting" },
   { key: "notify.desktop", type: "boolean", default: "true", description: "desktop notification when a scheduled run fails, or one of its ingests with allowFailure does" },
-  { key: "notify.webhook", type: "string | null", default: "null", description: "http(s) URL that receives the failure envelope of a scheduled run, and of a run not at a terminal in which an ingest with allowFailure failed or whose only failure is NO_GOOD_LOAD" },
+  { key: "notify.webhook", type: "string | null", default: "null", description: "http(s) URL that receives the failure envelope of a scheduled run, of a failed `croft run --unattended`, and of a run not at a terminal in which an ingest with allowFailure failed or whose only failure is NO_GOOD_LOAD" },
+  { key: "notify.webhookSecret", type: "string | null", default: "null", description: "instead of notify.webhook: the NAME of the secret (.env, the shell or secretsFrom) that holds that address, for one that carries a token" },
+  { key: "notify.webhookFormat", type: "\"json\" | \"text\"", default: "\"json\"", description: "what the webhook receives: the failure envelope as JSON, or one line of plain text (for services such as ntfy)" },
+  { key: "notify.pingSecret", type: "string | null", default: "null", description: "the NAME of the secret that holds an address croft requests after each good `croft run --unattended`, for a service that alerts when the requests stop (croft docs unattended)" },
   { key: "concurrency", type: "integer", default: String(DEFAULTS.concurrency), description: "extractions that run at the same time in one run (1-64)" },
   { key: "run.memoryLimit", type: "string", default: "(DuckDB's own: 80% of the machine's memory)", description: "DuckDB's memory_limit for croft run, croft preview, read-copy refreshes and a lake's maintenance, e.g. \"2GB\" or \"512MiB\"; set it when runs are killed for memory, as in a container. It bounds each DuckDB instance, not the whole process: besides the warehouse's, a step that reads through ctx.query or newRows(), or reads CSV or Parquet files, has a private one of its own, and Bun and asset code need memory too" },
   { key: "run.threads", type: "integer", default: "(DuckDB's own: one per core)", description: "DuckDB's threads for the same commands (1-1024); fewer threads need less memory" },
@@ -138,9 +152,13 @@ export const CONFIG_KEYS: { key: string; type: string; default: string; descript
   { key: "serve.sharedTables", type: "string[]", default: "[]", description: "the tables a key may read, by asset name, e.g. [\"orders\", \"customers\"]; none by default, and with none every key's query is refused (croft docs keys)" },
   { key: "stateDir", type: "string", default: "\".croft\"", description: "state folder; croft sets it when it moves state off a synced folder" },
   { key: "secretsFrom.command", type: "string[]", default: "null", description: "a command, run from the project folder without a shell, that prints the secrets the shell and .env lack as KEY=value lines, e.g. [\"sops\", \"-d\", \"--output-type\", \"dotenv\", \"secrets.enc.yaml\"] (croft docs secrets)" },
+  { key: "after.command", type: "string[]", default: "null", description: "a command, run from the project folder without a shell, after each good `croft run --unattended`, e.g. [\"bun\", \"scripts/publish.ts\"] (croft docs unattended)" },
+  { key: "after.timeout", type: "string", default: `"${DEFAULTS.after.timeout}"`, description: "how long the after command may take before it is stopped, e.g. \"10m\" (1 second to 24 hours)" },
+  { key: "after.secrets", type: "string[]", default: "[]", description: "the NAMES of the secrets the after command is handed; it gets no other secret croft knows of" },
+  { key: "jobs", type: "object", default: "{}", description: "named jobs for `croft run --unattended --job <name>`, each with its own \"after\" (or null for none): {\"nightly\": {\"after\": null}}" },
 ];
 
-const TOP_KEYS = ["$schema", "database", "timezone", "readCopy", "serverMode", "lake", "notify", "concurrency", "run", "http", "serve", "stateDir", "secretsFrom"];
+const TOP_KEYS = ["$schema", "database", "timezone", "readCopy", "serverMode", "lake", "notify", "concurrency", "run", "http", "serve", "stateDir", "secretsFrom", "after", "jobs"];
 const RUN_KEYS = ["memoryLimit", "threads"];
 /** A size as DuckDB reads one, above zero: a number and KB, MB, GB, TB (1000^i) or KiB, MiB, GiB, TiB (1024^i). No
  *  percentage: DuckDB 2.0 takes "80%" for 100 bytes. */
@@ -148,7 +166,14 @@ const MEMORY_SIZE = /^(?=[0-9.]*[1-9])[0-9]+(\.[0-9]+)? ?[KkMmGgTt][Ii]?[Bb]$/;
 const SERVER_MODE_KEYS = ["enabled", "acceptFullCopyCost", "quackHost", "quackPort", "quackPlaintextOnNetwork", "quackMaxConcurrent"];
 /** A shared table is an asset's table: the asset naming rule (project/discover.ts NAME_PATTERN). */
 const SHARED_TABLE = /^[a-z][a-z0-9_]*$/;
-const NOTIFY_KEYS = ["desktop", "webhook"];
+const NOTIFY_KEYS = ["desktop", "webhook", "webhookSecret", "webhookFormat", "pingSecret"];
+const AFTER_KEYS = ["command", "timeout", "secrets"];
+const JOB_KEYS = ["after"];
+/** A job's name as it may sit in a message, a log line and CROFT_JOB. */
+const JOB_NAME = /^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/;
+/** A secret's name, as .env takes it (project/env.ts). */
+const SECRET_KEY = /^[A-Za-z_][\w.-]*$/;
+const MAX_AFTER_TIMEOUT_MS = 24 * 3_600_000;
 const HTTP_KEYS = ["budgets"];
 const BUDGET_KEYS = ["perMinute", "perHour", "perDay"];
 const SERVE_KEYS = ["port", "host", "queryTimeoutMs", "maxConcurrent", "maxBytes", "maxRows", "allowOrigins", "sharedTables"];
@@ -344,6 +369,24 @@ export function validateConfig(raw: unknown, locate: Locate = () => undefined, p
     if (typeof n.webhook === "string" && isHttpUrl(n.webhook)) webhook = n.webhook;
     else add("notify.webhook", `"notify.webhook" must be an http(s) URL or null; found ${show(n.webhook)}`, `set it to a URL like "https://hooks.slack.com/services/…", or remove it`);
   }
+  // A NAME, never the value: what was found is not quoted, since it is likely the address itself, token and all.
+  const secretName = (path: string, v: unknown): string | null => {
+    if (v === undefined || v === null) return null;
+    if (typeof v === "string" && SECRET_KEY.test(v)) return v;
+    add(path, `"${path}" must be the NAME of a secret (letters, digits and underscores), never the address itself`,
+      `put the address in .env under a name such as WEBHOOK_URL, and set "${path}" to that name`);
+    return null;
+  };
+  const webhookSecret = secretName("notify.webhookSecret", n.webhookSecret);
+  const pingSecret = secretName("notify.pingSecret", n.pingSecret);
+  if (webhook !== null && webhookSecret !== null) {
+    add("notify.webhookSecret", `"notify" sets both "webhook" and "webhookSecret"; an alert goes to one address`, 'remove one of them ("webhook": null removes it)');
+  }
+  let webhookFormat: WebhookFormat = DEFAULTS.notify.webhookFormat;
+  if (n.webhookFormat !== undefined) {
+    if (n.webhookFormat === "json" || n.webhookFormat === "text") webhookFormat = n.webhookFormat;
+    else add("notify.webhookFormat", `"notify.webhookFormat" must be "json" or "text"; found ${show(n.webhookFormat)}`, 'set it to "json" (the default) or "text"');
+  }
 
   // http.budgets (D104): host → {perMinute?, perHour?, perDay?}. A key is a host as a URL has it, never a URL.
   const h = obj("http", "http");
@@ -428,28 +471,74 @@ export function validateConfig(raw: unknown, locate: Locate = () => undefined, p
   let stateDir: string | null = null;
   if (raw.stateDir !== undefined && raw.stateDir !== null) stateDir = str(raw, "stateDir", "stateDir", "") || null;
 
-  // secretsFrom (D108): an argv, never a shell line, so nothing in it is expanded or split.
+  // An argv, never a shell line, so nothing in it is expanded or split (secretsFrom, D108; after, D213).
+  const argv = (path: string, c: unknown, example: string): string[] | null => {
+    if (!Array.isArray(c) || c.length === 0) {
+      const fix = typeof c === "string" && c.trim() !== "" ? `write it as a list, one argument per string: ${JSON.stringify(c.trim().split(/\s+/))}` : `write it as a list like ${example}`;
+      add(path, `"${path}" must be a non-empty list of strings (the program, then its arguments; no shell runs it); found ${show(c)}`, fix);
+      return null;
+    }
+    const bad = c.findIndex((x: unknown) => typeof x !== "string" || (x as string) === "");
+    if (bad !== -1) add(joinPath(path, bad), `"${joinPath(path, bad)}" must be a non-empty string; found ${show(c[bad])}`, "give every argument as a string in double quotes");
+    // A whole command line in one string would run as a program of that name.
+    else if (c.length === 1 && /\s/.test(c[0] as string)) {
+      const split = JSON.stringify((c[0] as string).trim().split(/\s+/));
+      add(path, `"${path}" is one string with spaces, which would run as a program of that name: no shell splits it`,
+        `write each argument as its own string: ${split}`);
+    } else return [...c as string[]];
+    return null;
+  };
+
+  // secretsFrom (D108)
   let secretsFrom: SecretsFrom | null = null;
   if (raw.secretsFrom !== undefined && raw.secretsFrom !== null) {
     const f = obj("secretsFrom", "secretsFrom");
     unknownKeys(f, SECRETS_FROM_KEYS, "secretsFrom");
     const example = '["sops", "-d", "--output-type", "dotenv", "secrets.enc.yaml"]';
-    const c = f.command;
-    if (isPlainObject(raw.secretsFrom) && c === undefined) {
+    if (isPlainObject(raw.secretsFrom) && f.command === undefined) {
       add("secretsFrom", `"secretsFrom" needs "command": the program and its arguments as a list`, `set "secretsFrom" to {"command": ${example}}, or remove it`);
-    } else if (c !== undefined) {
-      if (!Array.isArray(c) || c.length === 0) {
-        const fix = typeof c === "string" && c.trim() !== "" ? `write it as a list, one argument per string: ${JSON.stringify(c.trim().split(/\s+/))}` : `write it as a list like ${example}`;
-        add("secretsFrom.command", `"secretsFrom.command" must be a non-empty list of strings (the program, then its arguments; no shell runs it); found ${show(c)}`, fix);
-      } else {
-        const bad = c.findIndex((x: unknown) => typeof x !== "string" || (x as string) === "");
-        if (bad !== -1) add(joinPath("secretsFrom.command", bad), `"${joinPath("secretsFrom.command", bad)}" must be a non-empty string; found ${show(c[bad])}`, "give every argument as a string in double quotes");
-        // A whole command line in one string would run as a program of that name.
-        else if (c.length === 1 && /\s/.test(c[0] as string)) {
-          const split = JSON.stringify((c[0] as string).trim().split(/\s+/));
-          add("secretsFrom.command", `"secretsFrom.command" is one string with spaces, which would run as a program of that name: no shell splits it`,
-            `write each argument as its own string: ${split}`);
-        } else secretsFrom = { command: [...c as string[]] };
+    } else if (f.command !== undefined) {
+      const command = argv("secretsFrom.command", f.command, example);
+      if (command) secretsFrom = { command };
+    }
+  }
+
+  // after and jobs (D213)
+  const afterOf = (path: string, v: unknown): AfterConfig | null => {
+    if (v === null) return null;
+    const example = '{"command": ["bun", "scripts/publish.ts"]}';
+    if (!isPlainObject(v)) {
+      add(path, `"${path}" must be an object like ${example}, or null; found ${show(v)}`, `write it as ${example}`);
+      return null;
+    }
+    unknownKeys(v, AFTER_KEYS, path);
+    let command: string[] | null = null;
+    if (v.command === undefined) add(path, `"${path}" needs "command": the program and its arguments as a list`, `set "${path}" to ${example}, or remove it`);
+    else command = argv(joinPath(path, "command"), v.command, '["bun", "scripts/publish.ts"]');
+    let timeoutMs = parseDuration(DEFAULTS.after.timeout)!;
+    if (v.timeout !== undefined) {
+      const ms = typeof v.timeout === "string" ? parseDuration(v.timeout) : null;
+      if (ms !== null && ms >= 1000 && ms <= MAX_AFTER_TIMEOUT_MS) timeoutMs = ms;
+      else add(joinPath(path, "timeout"), `"${joinPath(path, "timeout")}" must be a duration from 1 second to 24 hours, such as "10m"; found ${show(v.timeout)}`,
+        `write it like "10m", "90s" or "2h", or remove it (the default is "${DEFAULTS.after.timeout}")`);
+    }
+    let secrets: string[] = [];
+    if (v.secrets !== undefined) {
+      if (Array.isArray(v.secrets) && v.secrets.every((s) => typeof s === "string" && SECRET_KEY.test(s))) secrets = [...v.secrets as string[]];
+      else add(joinPath(path, "secrets"), `"${joinPath(path, "secrets")}" must be a list of secret NAMES, never their values`, 'write it like ["DEPLOY_TOKEN"]');
+    }
+    return command ? { command, timeoutMs, secrets } : null;
+  };
+  const after = raw.after === undefined ? null : afterOf("after", raw.after);
+  const jobs: Record<string, JobConfig> = {};
+  if (raw.jobs !== undefined) {
+    for (const [name, v] of Object.entries(obj("jobs", "jobs"))) {
+      const path = joinPath("jobs", name);
+      if (!JOB_NAME.test(name)) add(path, `"${path}" is not a job name: use up to 64 letters, digits, "-" and "_", starting with a letter or digit`, "rename the job");
+      else if (!isPlainObject(v)) add(path, `"${path}" must be an object like {"after": null}; found ${show(v)}`, `write it as {} or {"after": …}`);
+      else {
+        unknownKeys(v, JOB_KEYS, path);
+        jobs[name] = v.after === undefined ? {} : { after: afterOf(joinPath(path, "after"), v.after) };
       }
     }
   }
@@ -459,7 +548,7 @@ export function validateConfig(raw: unknown, locate: Locate = () => undefined, p
   }
 
   if (issues.length) return { ok: false, issues };
-  return { ok: true, config: { database, timezone, readCopy: readCopy || (serverMode.enabled && !lake), serverMode, lake, idleLake, notify: { desktop, webhook }, concurrency, run, http: { budgets }, serve, stateDir, secretsFrom } };
+  return { ok: true, config: { database, timezone, readCopy: readCopy || (serverMode.enabled && !lake), serverMode, lake, idleLake, notify: { desktop, webhook, webhookSecret, webhookFormat, pingSecret }, concurrency, run, http: { budgets }, serve, stateDir, secretsFrom, after, jobs } };
 }
 
 /**
@@ -532,6 +621,44 @@ export function readConfig(root: string, home?: string): CroftConfig {
   const result = parseConfig(text, { root, home });
   if (result.ok) return result.config;
   throw configError(result.issues);
+}
+
+/** What an alert needs from croft.json: where to send it, and the command that may hold the address. */
+export interface AlertSettings { notify: NotifyConfig; secretsFrom: SecretsFrom | null }
+
+/**
+ * The alert settings of a croft.json that does not validate (D213): a run that fails for its config can still say so, as
+ * far as the keys that name the address are readable. Null when the file cannot be read or is not JSON: then there is no
+ * address to know. Each key is taken only when it is usable as it is; nothing is reported here.
+ */
+export function looseAlertSettings(root: string): AlertSettings | null {
+  let raw: unknown;
+  try {
+    raw = JSON.parse(withoutBom(readFileSync(join(root, CONFIG_FILE), "utf8")));
+  } catch {
+    return null;
+  }
+  const n = isPlainObject(raw) && isPlainObject(raw.notify) ? raw.notify : {};
+  const name = (v: unknown) => (typeof v === "string" && SECRET_KEY.test(v) ? v : null);
+  const webhook = typeof n.webhook === "string" && isHttpUrl(n.webhook) ? n.webhook : null;
+  const command = isPlainObject(raw) && isPlainObject(raw.secretsFrom) ? raw.secretsFrom.command : undefined;
+  return {
+    notify: {
+      desktop: n.desktop !== false, webhook, webhookSecret: webhook === null ? name(n.webhookSecret) : null,
+      webhookFormat: n.webhookFormat === "text" ? "text" : "json", pingSecret: name(n.pingSecret),
+    },
+    secretsFrom: Array.isArray(command) && command.length > 0 && command.every((c) => typeof c === "string" && c !== "")
+      ? { command: command as string[] } : null,
+  };
+}
+
+/** The names of the secrets croft.json's notify and after settings name: what a run redacts, and what `croft secrets` and
+ *  doctor list besides the assets' and the lake's. */
+export function alertSecretNames(config: Pick<CroftConfig, "notify">): string[] {
+  return [config.notify.webhookSecret, config.notify.pingSecret].filter((n): n is string => n !== null);
+}
+export function afterSecretNames(config: Pick<CroftConfig, "after" | "jobs">): string[] {
+  return [...new Set([config.after, ...Object.values(config.jobs).map((j) => j.after)].flatMap((a) => a?.secrets ?? []))];
 }
 
 function configError(issues: ConfigIssue[]): CroftError {

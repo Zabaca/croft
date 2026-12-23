@@ -40,7 +40,7 @@ const doctor = lazyCommand({
 const run = lazyCommand({
   name: "run",
   summary: "update assets and the stale transforms downstream (off a terminal the run detaches; croft wait follows it)",
-  usage: "croft run [selector…] [--dry-run] [--only] [--upstream] [--rebuild] [--from <date|ISO|-90d>] [--allow-shrink] [--foreground] [--follow 100s] [--no-wait] [--events]",
+  usage: "croft run [selector…] [--dry-run] [--only] [--upstream] [--rebuild] [--from <date|ISO|-90d>] [--allow-shrink] [--foreground] [--follow 100s] [--no-wait] [--events] [--unattended [--job <name>] [--no-after]]",
   options: {
     "dry-run": { type: "boolean", description: "show what would run and why (windows, confirmations) without running; reads only runs.sqlite and never waits" },
     rebuild: { type: "boolean", description: "build the named assets from scratch (an ingest refetches; its table goes to the trash first, after confirmation)" },
@@ -52,6 +52,9 @@ const run = lazyCommand({
     follow: { type: "string", value: "<dur>", description: "off a terminal: how long to follow the detached run before returning exit 6 (default 100s)" },
     "no-wait": { type: "boolean", description: "exit 4 at once when an asset or the database is busy, instead of waiting" },
     events: { type: "boolean", description: "NDJSON progress events on stderr" },
+    unattended: { type: "boolean", description: "for cron and containers: run in this process, ask nobody, wait up to 30 min for a busy lock, alert on any failure, then run croft.json's after command (croft docs unattended)" },
+    job: { type: "string", value: "<name>", description: "with --unattended: the job of croft.json's jobs this is (its own after command; named in alerts)" },
+    "no-after": { type: "boolean", description: "with --unattended: do not run the after command" },
     due: { type: "boolean", hidden: true, description: "only scheduled work that is due, skipping held assets (set by croft tick)" },
     "run-id": { type: "string", value: "<id>", hidden: true, description: "the run id a detached run was given (set by croft)" },
     detached: { type: "boolean", hidden: true, description: "marks the detached child of a run (set by croft)" },

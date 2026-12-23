@@ -307,6 +307,11 @@ export class RunsDb {
     return res.changes === 1;
   }
 
+  /** An ended run's status and result again: what followed it belongs to it (an unattended run's after command, D213). */
+  amendRun(id: string, status: Exclude<RunStatus, "running">, summary: unknown): void {
+    this.sqlite.query("UPDATE runs SET status = ?, summary = ? WHERE id = ? AND status <> 'running'").run(status, JSON.stringify(summary), id);
+  }
+
   /** A running run's latest progress as its summary ({progress}), for status and context; finishRun replaces
    *  it with the result. Does nothing once the run has ended. */
   setRunProgress(id: string, progress: unknown): void {

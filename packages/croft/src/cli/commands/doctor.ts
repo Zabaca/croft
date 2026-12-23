@@ -1459,9 +1459,9 @@ async function checkSecrets(r: Report, d: DoctorDeps, project: Project, bindingO
   let declared: Record<string, string[]>;
   try {
     const { discoverAssets } = await import("../../project/discover.ts");
-    const { loadConfigs, secretsByAsset, withLakeSecrets } = await import("./describe.ts");
+    const { loadConfigs, secretsByAsset, withConfigSecrets } = await import("./describe.ts");
     const { assets } = await discoverAssets(project.root, { assetsDir: project.paths.assetsDir });
-    declared = withLakeSecrets(secretsByAsset(await loadConfigs(project, assets.filter((a) => a.kind === "ts"), { importTimeoutMs: 5000 })), project);
+    declared = withConfigSecrets(secretsByAsset(await loadConfigs(project, assets.filter((a) => a.kind === "ts"), { importTimeoutMs: 5000 })), project);
   } catch (e) {
     r.add("project", "secrets", "info", `declared secrets not checked: ${String((e as Error)?.message ?? e).split("\n")[0]!.slice(0, 200)}`);
     return;

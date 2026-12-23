@@ -539,7 +539,7 @@ describe("never throws", () => {
   for (const [name, setup, extra] of cases) {
     test(name, async () => {
       setup();
-      await expect(notifyScheduledFailure(root, failure(), { processEnv: DRY, platform: "darwin", ...extra })).resolves.toBeUndefined();
+      await expect(notifyScheduledFailure(root, failure(), { processEnv: DRY, platform: "darwin", ...extra })).resolves.toHaveProperty("status");
     });
   }
 

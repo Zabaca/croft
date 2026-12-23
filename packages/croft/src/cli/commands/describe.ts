@@ -42,7 +42,7 @@ import { discoverAssets, type DiscoveredAsset, NAME_PATTERN } from "../../projec
 import { staticSecrets } from "../../project/env.ts";
 import { lakeSecretNames } from "../../project/lake-config.ts";
 import { type ResolvedAsset, type ResolvedProject, sniffKind } from "../../project/resolve.ts";
-import type { Project } from "../../project/root.ts";
+import { afterSecretNames, alertSecretNames, type Project } from "../../project/root.ts";
 import { parseSqlHeader } from "../../project/sql-asset.ts";
 import { didYouMean } from "../../project/suggest.ts";
 import { loadTsAsset } from "../../project/ts-asset.ts";
@@ -184,18 +184,25 @@ export function secretsByAsset(configs: readonly AssetConfig[]): Record<string, 
   return out;
 }
 
-/** What the secrets listings call the lake when they say who uses a secret. */
+/** What the secrets listings call croft.json's own blocks when they say who uses a secret. */
 export const LAKE_USER = "the lake (croft.json)";
+export const ALERTS_USER = "alerts and the ping (croft.json)";
+export const AFTER_USER = "the after command (croft.json)";
 
 /**
- * The secrets of the lake block of croft.json (the six or seven names of its logins and keys) as a user of its own, added to the assets' for
- * `croft secrets` and `croft doctor`: a lake project's most important secrets are not any asset's, and the listing said "no asset declares a
- * secret" (D163).
+ * The secrets croft.json names itself, each block as a user of its own, added to the assets' for `croft secrets` and
+ * `croft doctor`: the lake's six or seven logins and keys, a lake project's most important secrets, are not any
+ * asset's, and the listing said "no asset declares a secret" (D163). The same for the alert and ping addresses and
+ * what the after command is handed (D213).
  */
-export function withLakeSecrets(declared: Record<string, string[]>, project: Project): Record<string, string[]> {
-  const lake = project.config.lake;
-  const names = lake ? lakeSecretNames(lake) : [];
-  return names.length ? { ...declared, [LAKE_USER]: names } : declared;
+export function withConfigSecrets(declared: Record<string, string[]>, project: Project): Record<string, string[]> {
+  const { config } = project;
+  const users: [string, string[]][] = [
+    [LAKE_USER, config.lake ? lakeSecretNames(config.lake) : []],
+    [ALERTS_USER, alertSecretNames(config)],
+    [AFTER_USER, afterSecretNames(config)],
+  ];
+  return { ...declared, ...Object.fromEntries(users.filter(([, names]) => names.length)) };
 }
 
 /** Declare every secret the project's assets name, so data redaction hides their values whatever they look

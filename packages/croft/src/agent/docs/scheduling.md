@@ -5,6 +5,8 @@ Only ingests have schedules. Add schedule: to an ingest (the templates in croft 
   schedule: "every hour"          also: every 15 minutes, daily at 06:00, weekdays at 9am,
                                   every monday at 08:30, monthly, or a 5-field cron such as 0 6 * * 1-5
 
+For a run that your own cron, a container or CI starts instead, with alerts and a command after it: croft docs unattended.
+
 Transforms have no schedule: when a scheduled ingest runs, the stale transforms that read it run in the same
 run. Times are in croft.json's timezone, and daylight saving time never drops or doubles a fire. croft validate
 shows each schedule's cron and its next three fire times; croft docs SCHEDULE_INVALID lists every form.
