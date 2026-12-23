@@ -620,6 +620,9 @@
         "error": {
           "$ref": "#/$defs/Problem"
         },
+        "usingLastGood": {
+          "$ref": "#/$defs/UsingLastGood"
+        },
         "created": {
           "type": "object",
           "properties": {
@@ -676,6 +679,22 @@
         "checks",
         "logsCommand",
         "durationMs"
+      ],
+      "additionalProperties": false
+    },
+    "UsingLastGood": {
+      "type": "object",
+      "properties": {
+        "loadedAt": {
+          "type": "string"
+        },
+        "ageSeconds": {
+          "type": "number"
+        }
+      },
+      "required": [
+        "loadedAt",
+        "ageSeconds"
       ],
       "additionalProperties": false
     }

@@ -30,7 +30,7 @@ import { appendFileSync, existsSync, mkdirSync, readFileSync } from "node:fs";
 import { basename, join } from "node:path";
 import { setTimeout as sleepMs } from "node:timers/promises";
 import { CroftError } from "../core/errors.ts";
-import { now as clockNow } from "../core/time.ts";
+import { now as clockNow, spanText } from "../core/time.ts";
 import type { Problem } from "../core/types.ts";
 import { staticSecrets } from "../cli/commands/describe.ts";
 import { CROFT_VERSION } from "../cli/version.ts";
@@ -46,8 +46,11 @@ export interface ScheduledFailure {
   /** The project's name: its folder's (a path is cut to its last segment). */
   project: string;
   runId: string;
-  /** Assets whose step failed, crashed or was interrupted. */
-  failed: { asset: string; error: Problem | null }[];
+  /** Assets whose step failed, crashed or was interrupted, and ingests nothing was built from (NO_GOOD_LOAD).
+   *  `usingLastGood`: the failure was allowed (allowFailure), and what reads the asset uses its last good load. */
+  failed: { asset: string; error: Problem | null; usingLastGood?: { loadedAt: string; ageSeconds: number } }[];
+  /** false: a run by hand that nobody watches (runner.ts), posted to the webhook only. Default true. */
+  scheduled?: boolean;
   /** The run's summary as the runner stored it. When absent it is read from runs.sqlite, else built from `failed`. */
   summary?: RunSummary;
 }
@@ -92,7 +95,8 @@ export function notifyLogPath(stateDir: string): string {
   return join(stateDir, "logs", NOTIFY_LOG_FILE);
 }
 
-/** Called by the runner when a run with trigger "schedule" ends with failed steps. Never throws. */
+/** Called by the runner when a run with trigger "schedule" ends with failed steps, or a run nobody watches allowed a
+ *  failure. Never throws. */
 export async function notifyScheduledFailure(root: string, failure: ScheduledFailure, o: NotifyOptions = {}): Promise<void> {
   let out: Outbox | undefined;
   try {
@@ -102,9 +106,10 @@ export async function notifyScheduledFailure(root: string, failure: ScheduledFai
     out = new Outbox(stateDir, safeLine(failure.runId), redact.text, processEnv);
     const dry = processEnv.CROFT_NOTIFY_DRY === "1";
     const project = basename(failure.project || root) || basename(root);
-    const message = desktopMessage(project, failure.failed, redact, failure.runId);
+    const scheduled = failure.scheduled !== false;
+    const message = desktopMessage(project, failure.failed, redact, failure.runId, { scheduled });
 
-    if (notify.desktop) {
+    if (notify.desktop && scheduled) {
       try {
         showDesktop(message, dry, o, processEnv, out);
       } catch (e) {
@@ -134,19 +139,33 @@ export interface Redaction {
 }
 
 /** The desktop notification's title and body, in plain words. */
-export function desktopMessage(project: string, failed: ScheduledFailure["failed"], redact: Redaction, runId: string): { title: string; body: string } {
+export function desktopMessage(project: string, failed: ScheduledFailure["failed"], redact: Redaction, runId: string,
+  o: { scheduled?: boolean } = {}): { title: string; body: string } {
   const title = `croft: ${oneLine(redact.data(project))}`;
   if (failed.length === 0) return { title, body: `A scheduled run failed. See it with: croft logs ${redact.data(runId)}` };
-  const names = failed.map((f) => oneLine(redact.data(f.asset)));
-  // "a", "a and b", "a, b and c", then "a, b and 3 more".
-  const shown = names.length <= LISTED_ASSETS + 1 ? names : [...names.slice(0, LISTED_ASSETS), `${names.length - LISTED_ASSETS} more`];
-  const listed = shown.length === 1 ? shown[0]! : `${shown.slice(0, -1).join(", ")} and ${shown[shown.length - 1]}`;
-  const first = failed.find((f) => f.error) ?? failed[0]!;
+  // The failures that stopped something come first; those a run went on from (usingLastGood) after them.
+  const stopped = failed.filter((f) => !f.usingLastGood);
+  const main = stopped.length ? stopped : failed;
+  const listOf = (list: ScheduledFailure["failed"]) => {
+    const names = list.map((f) => oneLine(redact.data(f.asset)));
+    // "a", "a and b", "a, b and c", then "a, b and 3 more".
+    const shown = names.length <= LISTED_ASSETS + 1 ? names : [...names.slice(0, LISTED_ASSETS), `${names.length - LISTED_ASSETS} more`];
+    return shown.length === 1 ? shown[0]! : `${shown.slice(0, -1).join(", ")} and ${shown[shown.length - 1]}`;
+  };
+  const listed = listOf(main);
+  const first = main.find((f) => f.error) ?? main[0]!;
   const asset = oneLine(redact.data(first.asset));
   // Redact, then collapse and cut: cutting first could leave a secret's prefix that no pattern matches.
   const text = first.error ? cut(oneLine(redact.text(first.error.message)), MESSAGE_CHARS) : "";
   const what = first.error ? `: ${first.error.code}: ${/[.!?…]$/.test(text) ? text : `${text}.`}` : ".";
-  return { title, body: `${listed} failed in a scheduled run${what} See it with: croft logs ${asset} --failed` };
+  const allowed = failed.filter((f) => f.usingLastGood);
+  const from = `from ${spanText(Math.max(0, ...allowed.map((f) => f.usingLastGood!.ageSeconds)) * 1000)} ago`;
+  const its = allowed.length === 1 ? `its data ${from}` : `their data, the oldest ${from}`;
+  const went = !allowed.length ? ""
+    : !stopped.length ? ` The run went on with ${its}.`
+    : ` ${listOf(allowed)} failed too; the run used ${its}.`;
+  const head = main.every((f) => f.error?.code === "NO_GOOD_LOAD") ? `What reads ${listed} was not rebuilt` : `${listed} failed`;
+  return { title, body: `${head} in ${o.scheduled === false ? "a run" : "a scheduled run"}${what}${went} See it with: croft logs ${asset} --failed` };
 }
 
 function oneLine(s: string): string {

@@ -325,7 +325,7 @@ describe("applyRename moves the file, table and state together", () => {
     expect(existsSync(join(p.stateDir, "trash", "github_issues"))).toBe(false);
     const [version] = listTrash(p.stateDir, "issues");
     expect(version).toMatchObject({ asset: "issues", reason: "run --allow-shrink (r_0922_1000_aaaa)", rows: 3 });
-    expect(await tables(version!.path)).toEqual(["_croft.assets", "_croft.columns", "_croft.files", "_croft.inputs", "_croft.trash", "_croft.writes", "main.issues"]);
+    expect(await tables(version!.path)).toEqual(["_croft.assets", "_croft.columns", "_croft.files", "_croft.inputs", "_croft.meta", "_croft.trash", "_croft.writes", "main.issues"]);
     expect(await q(version!.path, "SELECT (SELECT name FROM _croft.assets), (SELECT asset FROM _croft.trash), (SELECT count(*)::INTEGER FROM issues)")).toEqual([["issues", "issues", 3]]);
     expect(JSON.parse(readFileSync(version!.path.replace(/\.duckdb$/, ".json"), "utf8"))).toMatchObject({ asset: "issues", path: version!.path });
 

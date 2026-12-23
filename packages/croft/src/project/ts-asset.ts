@@ -52,6 +52,7 @@ export interface TsAssetSpec {
   warnings: string[];
   pins: Record<string, { type: string; format?: string }>;
   allowShrink: boolean;
+  allowFailure?: boolean;
   retries?: number;
   timeoutMs?: number;
   confirmAbove?: number;
@@ -797,7 +798,7 @@ export interface Validation {
 }
 
 const COMMON_KEYS = ["description", "key", "write", "checks", "warnings", "columns", "secrets", "retries", "timeout"];
-const INGEST_KEYS = [...COMMON_KEYS, "schedule", "allowShrink"];
+const INGEST_KEYS = [...COMMON_KEYS, "schedule", "allowShrink", "allowFailure"];
 const ROWS_INGEST_KEYS = [...INGEST_KEYS, "rows", "incremental"];
 const FILE_INGEST_KEYS = [...INGEST_KEYS, "file", "format", "csv", "incremental", "map"];
 const TRANSFORM_KEYS = [...COMMON_KEYS, "inputs", "incremental", "confirmAbove", "rows"];
@@ -893,6 +894,7 @@ export function validateDefinition(value: unknown, o: ValidateOptions): Validati
   let inputs: string[] = [];
   let schedule: string | undefined;
   let allowShrink = false;
+  let allowFailure = false;
   let confirmAbove: number | undefined;
 
   if (role === "ingest") {
@@ -920,6 +922,10 @@ export function validateDefinition(value: unknown, o: ValidateOptions): Validati
     if (cfg.allowShrink !== undefined) {
       if (typeof cfg.allowShrink !== "boolean") c.invalid("allowShrink", `allowShrink must be true or false, got ${describe(cfg.allowShrink)}`, "remove allowShrink, or set it to true");
       else allowShrink = cfg.allowShrink;
+    }
+    if (cfg.allowFailure !== undefined) {
+      if (typeof cfg.allowFailure !== "boolean") c.invalid("allowFailure", `allowFailure must be true or false, got ${describe(cfg.allowFailure)}`, "remove allowFailure, or set it to true");
+      else allowFailure = cfg.allowFailure;
     }
   }
 
@@ -995,7 +1001,7 @@ export function validateDefinition(value: unknown, o: ValidateOptions): Validati
 
   const spec: TsAssetSpec = {
     role, source, key: common.key, incremental, secrets: common.secrets, inputs,
-    checks: common.checks, warnings: common.warnings, pins: common.pins, allowShrink,
+    checks: common.checks, warnings: common.warnings, pins: common.pins, allowShrink, ...(allowFailure ? { allowFailure } : {}),
     ...(common.write ? { write: common.write } : {}),
     ...(schedule !== undefined ? { schedule } : {}),
     ...(common.retries !== undefined ? { retries: common.retries } : {}),
@@ -1062,6 +1068,7 @@ function misplaced(key: string, source: Source): string | undefined {
   switch (key) {
     case "schedule": return transform ? "transforms have no schedule: they run when their inputs change" : undefined;
     case "allowShrink": return transform ? "allowShrink is for ingests; a transform's size follows its inputs" : undefined;
+    case "allowFailure": return transform ? "allowFailure is for ingests; say it on the ingest whose source may be down" : undefined;
     case "inputs": return transform ? undefined : "inputs is for transforms; an ingest brings data in with rows() or file";
     case "confirmAbove": return transform ? undefined : "confirmAbove is the cost guard of incremental transforms, not ingests";
     case "file": return transform ? "file belongs to file ingests: use ingest({ file: ... })" : undefined;
