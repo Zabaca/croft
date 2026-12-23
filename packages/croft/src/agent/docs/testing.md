@@ -132,8 +132,9 @@ These routes stay open:
   was imported;
 - a subprocess, which also gets the .env values bun loaded (and prints to your terminal, not to `log()`), and a
   Worker thread, with its own fetch;
-- a package with a top-level await, which is loaded before the kit's stand-ins are in place: what it reads or
-  sends as it is first loaded is the real thing;
+- a package with a top-level await that any asset of the project imports: the first build loads it before the
+  kit's stand-ins are in place, even a build that does not use it. It reads your real keys and its requests are
+  really sent, then and from anything it leaves running;
 - a key your shell exports that no asset declares and no .env file names, code that reads .env from disk, a
   package that read a key when it was first imported, and a file imported by a path made at run time.
 
@@ -148,8 +149,9 @@ These routes stay open:
 - A file an asset imports, with `await import()` too, is run when the build imports the asset. While builds run
   side by side, such a lazy import may be answered with another build's copy, its `secrets` and `now`.
 - A file of your own (assets/, lib/, a linked package) with a top-level await is not run by build(): a build
-  that needs it fails and names it, and others go on. Await inside `rows()` instead, keeping the result in a variable
-  at the top of the file.
+  that needs it fails and names it, and others go on. Giving that asset's rows in `given` does not help: its key
+  and column types are read from the file. Await inside `rows()` instead, keeping the result in a variable at the
+  top of the file.
 - A file that the code reads (not imports) as it loads, outside assets/ and lib/, is not watched: checks built
   from data/limits.json stay as first read for the rest of the `bun test` process.
 - `now` freezes the clock: code that waits for `Date.now()` to move never ends. SQL's `now()` and
