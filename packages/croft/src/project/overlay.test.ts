@@ -74,7 +74,7 @@ describe("croft.server.json over croft.json", () => {
 
   test("a removed key takes its default again, and a whole block can go", () => {
     expect(load(BASE, { concurrency: null }).concurrency).toBe(4);
-    expect(load(BASE, { lake: null }).lake).toBeNull();
+    expect(load(BASE, { lake: null, stateDir: ".croft/server" }).lake).toBeNull();
     const local = load({ ...BASE, lake: { ...LAKE, catalog: { ...LAKE.catalog, sslRootCert: "ca.pem" } } }, { lake: { catalog: { sslRootCert: null } } });
     expect((local.lake as { catalog: { sslRootCert?: string } }).catalog.sslRootCert).toBeUndefined();
   });
@@ -149,6 +149,24 @@ describe("what is refused", () => {
     expect(refused(project(base, { http: { budgets: { "api.exmaple.com": null } } })).error.problem.message).toContain("removes an entry croft.json does not have");
   });
 
+  test("a field removed from a request budget", () => {
+    const base = { ...BASE, http: { budgets: { "api.example.com": { perHour: 1, perDay: 2 } } } };
+    expect(load(base, { http: { budgets: { "api.example.com": { perDay: null } } } }).http.budgets).toEqual({ "api.example.com": { perHour: 1 } });
+    // Known and not there: as with any known key, removing it changes nothing.
+    expect(load(base, { http: { budgets: { "api.example.com": { perMinute: null } } } }).http.budgets["api.example.com"]).toEqual({ perHour: 1, perDay: 2 });
+    expect(refused(project(base, { http: { budgets: { "api.example.com": { perDy: null } } } })).error.problem.message).toContain('did you mean "http.budgets.api.example.com.perDay"?');
+    expect(refused(project(base, { http: { budgets: { "api.exmaple.com": { perDay: null } } } })).error.problem.message).toContain("removes an entry croft.json does not have");
+  });
+
+  test("a refusal about CROFT_ENV itself is not laid at croft.json's door", () => {
+    const root = project(BASE, {});
+    writeFileSync(join(root, ".env"), "A=1\nCROFT_ENV=server\n");
+    expect(refused(root).error.problem).toMatchObject({ file: ".env", line: 2 });
+    const named = refused(project(BASE, {}), { CROFT_ENV: "../x" }).error;
+    expect(named.problem.file).toBeUndefined();
+    expect(configProblems(named.problem.details!.issues as ConfigIssue[])[0]!.file).toBeUndefined();
+  });
+
   test("a bad value names the file and line it is in, whichever file that is", () => {
     const fromOver = refused(project(BASE, '{\n  "lake": {\n    "catalog": {\n      "port": "5432"\n    }\n  }\n}')).error.problem;
     expect(fromOver).toMatchObject({ file: "croft.server.json", line: 4 });
@@ -181,9 +199,45 @@ describe("what is refused", () => {
   });
 });
 
+describe("another warehouse takes another state folder", () => {
+  const shared = (base: unknown, over: unknown): string => {
+    const { error } = refused(project(base, over));
+    expect(error.problem.message).toContain("names another warehouse than croft.json, and it keeps the same state folder");
+    expect(error.problem.hint).toContain('"stateDir": ".croft/server"');
+    expect(error.problem.file).toBe("croft.server.json");
+    return error.problem.message;
+  };
+
+  test("a file warehouse: another database", () => {
+    expect(shared({ timezone: "UTC" }, { database: "server.duckdb" })).toContain('changes "database"');
+    expect(shared({ timezone: "UTC" }, { database: "server.duckdb", stateDir: "./.croft/" })).toContain('"database"');
+    expect(load({ timezone: "UTC" }, { database: "./warehouse.duckdb" }).database).toBe("./warehouse.duckdb");
+    expect(load({ timezone: "UTC" }, { database: "server.duckdb", stateDir: ".croft/server" }).stateDir).toBe(".croft/server");
+  });
+
+  test("lake on or off", () => {
+    expect(shared(BASE, { lake: { enabled: false } })).toContain('"lake.enabled"');
+    expect(shared(BASE, { lake: null })).toContain('"lake.enabled"');
+    expect(shared({ timezone: "UTC", lake: { ...LAKE, enabled: false } }, { lake: { enabled: true } })).toContain('"lake.enabled"');
+  });
+
+  test("the catalog's database, the bucket's name or its folder", () => {
+    expect(shared(BASE, { lake: { catalog: { database: "other" } } })).toContain('"lake.catalog.database"');
+    expect(shared(BASE, { lake: { bucket: { name: "other-bucket" } } })).toContain('"lake.bucket.name"');
+    expect(shared(BASE, { lake: { bucket: { folder: "croft/other/" } } })).toContain('"lake.bucket.folder"');
+  });
+
+  test("the host alone, or the endpoint alone, is the same lake by another name; both are another", () => {
+    const host = { catalog: { host: "postgres.internal", port: 6432, sslMode: "disable" } };
+    expect(load(BASE, { lake: host }).lake).toMatchObject({ catalog: { host: "postgres.internal" } });
+    expect(load(BASE, { lake: { bucket: { endpoint: "store.internal", folder: "croft/orders" } } }).lake).toBeTruthy();
+    expect(shared(BASE, { lake: { ...host, bucket: { endpoint: "store.internal" } } })).toContain('"lake.catalog.host" and "lake.bucket.endpoint"');
+  });
+});
+
 describe("every reader sees the merged settings", () => {
   test("hasLake", () => {
-    const root = project({ timezone: "UTC" }, { lake: LAKE });
+    const root = project({ timezone: "UTC" }, { lake: LAKE, stateDir: ".croft/server" });
     expect(hasLake(root, {})).toBe(false);
     expect(hasLake(root, SERVER)).toBe(true);
   });

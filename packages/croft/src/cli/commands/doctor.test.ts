@@ -1080,6 +1080,24 @@ describe("the Scheduling section", () => {
     expect(existsSync(join(root, ".croft", "runs.sqlite"))).toBe(false);
   });
 
+  test("on with the OS job, and CROFT_ENV here: a warning, whichever state folder the file names", async () => {
+    const root = await project();
+    const env = { CROFT_NOW: AT, CROFT_ENV: "server" };
+    const under = () => runDoctor(root, deps({ env, croftHome: fakeHome(), osRunner: recorder().runner }));
+    for (const over of [{}, { stateDir: ".croft/server" }]) {
+      writeFileSync(join(root, "croft.server.json"), JSON.stringify(over));
+      turnOn(root, { state: "on", via: "os-job" }, { heartbeat: TICKED });
+      const { data, problems } = await under();
+      expect(check(data.checks, "scheduling.settings")).toMatchObject({ status: "warn", text: expect.stringContaining("scheduled runs use croft.json without croft.server.json") });
+      expect(problems.map((p) => p.code)).toContain("SCHEDULE_OTHER_SETTINGS");
+    }
+    turnOn(root, { state: "on", via: "serve" }, { heartbeat: TICKED });
+    expect((await under()).problems.map((p) => p.code)).not.toContain("SCHEDULE_OTHER_SETTINGS");
+    turnOn(root, { state: "on", via: "os-job" }, { heartbeat: TICKED });
+    const without = await runDoctor(root, deps({ env: { CROFT_NOW: AT }, croftHome: fakeHome(), osRunner: recorder().runner }));
+    expect(without.problems.map((p) => p.code)).not.toContain("SCHEDULE_OTHER_SETTINGS");
+  });
+
   test("on, ticked by croft serve: the §2 line", async () => {
     const root = await project({ timezone: "America/Los_Angeles" });
     turnOn(root, { state: "on", via: "serve" }, { heartbeat: TICKED });

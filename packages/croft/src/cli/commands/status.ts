@@ -78,7 +78,7 @@ import { croftHome, type CroftHome } from "../../schedule/home.ts";
 import type { CommandImpl, CommandResult, Ctx, Next } from "../command.ts";
 import { formatCount, formatDuration, table } from "../render.ts";
 import {
-  clockText, defaultScheduleView, fireText, heldProblem, HUMAN_HOLDS, logTailLines, nextFireOf, resumeCommand, type Scheduling, SCHEDULING_OFF,
+  clockText, defaultScheduleView, fireText, heldProblem, HUMAN_HOLDS, logTailLines, nextFireOf, otherSettingsProblem, resumeCommand, type Scheduling, SCHEDULING_OFF,
   schedulingJson, schedulingOf, type SchedulingRecord, type ScheduleViewFn, staleProblem,
 } from "./schedule.ts";
 
@@ -764,6 +764,8 @@ export async function collectStatus(project: Project, now: Date, o: { resolved?:
     const problems = [...(missing ? [missing] : []), ...(resolved ? resolved.problems : discovery.problems), ...resolution.problems, ...renamed, ...configChanges, ...copyProblems, ...modeProblems];
     // The scheduler: stale (the diagnosis reads files only: no launchctl or crontab here), then the held assets.
     const schedulingProblems: Problem[] = [];
+    const otherSettings = otherSettingsProblem(project, now);
+    if (otherSettings) schedulingProblems.push(otherSettings);
     if (rec.stale) {
       schedulingProblems.push(staleProblem(rec, {
         root: project.root, stateDir: project.paths.stateDir, tz, now, home: o.home ?? croftHome(), serve: serve ? { pid: serve.pid } : null,

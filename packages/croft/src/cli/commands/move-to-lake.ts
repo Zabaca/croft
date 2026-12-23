@@ -21,6 +21,7 @@ import { CroftError } from "../../core/errors.ts";
 import type { LockHolder, Problem } from "../../core/types.ts";
 import { acquire, release } from "../../history/leases.ts";
 import { type MoveRecord, MOVE_SETTING, readMoveRecord, stashMirror } from "../../history/mirror-home.ts";
+import { lakeFolderUsed } from "../../db/lake-probe.ts";
 import {
   configWritable, copyIntoLake, fingerprints, inexactColumns, inspectLake, inventoryOf, type LakeInspection, lakeHandles, lakeProjectOf, type LakeHandles,
   type MoveInventory, type MoveMarker, type NotMoved, newMoveTag, refuseInexact, refuseMoveTypes, switchLakeOn, undoCopy, verifyLake,
@@ -218,6 +219,15 @@ async function preflight(ctx: Ctx, s: Session, handles: LakeHandles): Promise<Pr
   refuseInexact(await s.warehouse.read((sql) => inexactColumns(sql, inv), { purpose: "move into the lake: values a lake would change" }), files);
   const lake = await inspectLake(handles.reader);
   const label = lakeProjectOf(project).databaseLabel;
+  // The move makes the lake, and croft makes none in a folder that holds files (D214): said before the backup and the question.
+  if (lake.state === "absent" && await lakeFolderUsed(lakeProjectOf(project), ctx.env)) {
+    throw new CroftError("MOVE_LAKE_NOT_EMPTY", {
+      message: `${label} is not made yet, and its folder already holds files, so croft will not make a lake there`,
+      hint: "give the lake block an empty folder of its own (lake.bucket.folder); if the files are left over from a lake that is gone, ask the user to empty the folder",
+      fix: { kind: "manual", requiresHuman: true, description: "ask the user for an empty folder for the lake" },
+      effect: "nothing was changed", details: { state: "folder_in_use" },
+    });
+  }
   let mode: "copy" | "finish" = "copy";
   // An interrupted move left the copy in the lake: it is finished only if it is a copy of this file (the bytes the marker names).
   // Not one whose move finished: the project was switched back to the file since (the record of the move names the copy it made), and a lake

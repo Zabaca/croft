@@ -10,7 +10,7 @@ import { checkTimeZone, systemTimeZone } from "../core/time.ts";
 import type { Fix, Problem } from "../core/types.ts";
 import { joinPath, scanJson, type JsonPosition } from "./json-locate.ts";
 import { type LakeConfig, lakeLabel, lakeLocationIssues, validateLake } from "./lake-config.ts";
-import { ENV_VAR, mergeSettings, type Overlay, selectOverlay, unknownRemovals } from "./overlay.ts";
+import { ENV_VAR, mergeSettings, otherWarehouse, type Overlay, selectOverlay, unknownRemovals } from "./overlay.ts";
 import { didYouMean } from "./suggest.ts";
 
 export { type LakeConfig } from "./lake-config.ts";
@@ -164,7 +164,7 @@ export interface ConfigIssue {
   column?: number;
   fix?: Fix;
   /** The settings file it is in, when not croft.json. */
-  file?: string;
+  file?: string | null;               // the file it is in; croft.json when unset, null for one in no file (CROFT_ENV's value)
 }
 export type ConfigResult = { ok: true; config: CroftConfig } | { ok: false; issues: ConfigIssue[] };
 
@@ -221,7 +221,7 @@ export function parseConfig(text: string, place?: ConfigPlace, over?: { file: st
     delete layer.timezone;
   }
   const keys = CONFIG_KEYS.map((k) => k.key);
-  for (const i of unknownRemovals(base.raw, layer, keys, ["http.budgets"])) own.push({ ...i, ...at(i.path) });
+  for (const i of unknownRemovals(base.raw, layer, keys, { "http.budgets": BUDGET_KEYS })) own.push({ ...i, ...at(i.path) });
 
   const shared = new Set<string>();
   const merged = mergeSettings(base.raw, layer, shared);
@@ -229,8 +229,25 @@ export function parseConfig(text: string, place?: ConfigPlace, over?: { file: st
     const p = shared.has(path) ? undefined : top.paths.get(path);
     return p ? { ...p, file } : base.paths.get(path);
   }, place);
+  // Another warehouse needs a state folder of its own: the one there would describe this one's data as the other's.
+  if (result.ok) own.push(...sharedState(base.raw, merged, file, at("stateDir"), place));
   if (!own.length) return result;
   return { ok: false, issues: [...own, ...(result.ok ? [] : result.issues)] };
+}
+
+function sharedState(base: Record<string, unknown>, merged: Record<string, unknown>, file: string, where: { file: string }, place?: ConfigPlace): ConfigIssue[] {
+  const root = place?.root ?? "/project";
+  const path = (v: string) => resolve(root, expandHome(v, place?.home ?? homedir()));
+  const changed = otherWarehouse(base, merged, DEFAULTS.database, path);
+  const stateDir = (c: Record<string, unknown>) => path(typeof c.stateDir === "string" && c.stateDir ? c.stateDir : ".croft");
+  if (!changed.length || stateDir(base) !== stateDir(merged)) return [];
+  const names = changed.map((n) => `"${n}"`).join(" and ");
+  const own = `${typeof base.stateDir === "string" && base.stateDir ? base.stateDir.replace(/\/+$/, "") : ".croft"}/${file.split(".")[1]}`;
+  return [{
+    path: "stateDir", ...where,
+    message: `${file} changes ${names}, so it names another warehouse than ${CONFIG_FILE}, and it keeps the same state folder: the run history in it would describe one warehouse's data as the other's, and a run could skip what was never built`,
+    hint: `give it a state folder of its own: add "stateDir": "${own}" to ${file}`,
+  }];
 }
 
 /**
@@ -556,7 +573,7 @@ function locationIssues(database: string, stateDir: string | null, place: Config
 /** One CONFIG_INVALID problem per issue (for `doctor` and `validate`, which report all of them). */
 export function configProblems(issues: ConfigIssue[], file = CONFIG_FILE): Problem[] {
   return issues.map((i) => problem("CONFIG_INVALID", {
-    message: i.message, hint: i.hint, file: i.file ?? file,
+    message: i.message, hint: i.hint, ...(i.file === null ? {} : { file: i.file ?? file }),
     ...(i.line !== undefined ? { line: i.line, column: i.column } : {}),
     fix: i.fix ?? { kind: "manual", description: i.hint },
     details: { key: i.path || null },
@@ -605,13 +622,13 @@ export function readConfig(root: string, home?: string, env: Record<string, stri
 function configError(issues: ConfigIssue[], overlay: Overlay | null): CroftError {
   const first = issues[0]!;
   const what = overlay ? `${CONFIG_FILE} with ${overlay.file} over it` : CONFIG_FILE;
-  const where = (i: ConfigIssue) => (overlay && i.line ? `${i.file ?? CONFIG_FILE} line ${i.line}: ` : i.line ? `line ${i.line}: ` : "");
+  const where = (i: ConfigIssue) => (i.line === undefined ? "" : `${overlay || i.file ? `${i.file ?? CONFIG_FILE} ` : ""}line ${i.line}: `);
   const message = issues.length === 1 ? first.message
     : `${what} has ${issues.length} problems:\n${issues.map((i) => `${where(i)}${i.message}`).join("\n")}`;
   return new CroftError("CONFIG_INVALID", {
     message,
     hint: issues.length === 1 ? first.hint : `${first.hint} (and fix the other ${issues.length - 1}; croft docs config lists every key)`,
-    file: first.file ?? CONFIG_FILE,
+    ...(first.file === null ? {} : { file: first.file ?? CONFIG_FILE }),
     ...(first.line !== undefined ? { line: first.line, column: first.column } : {}),
     fix: first.fix ?? { kind: "manual", description: first.hint },
     details: { issues },
@@ -723,7 +740,7 @@ export function loadProject(opts: { cwd?: string; root?: string; home?: string; 
     root, config, paths, timezone: config.timezone,
     databaseLabel: config.lake ? lakeLabel(config.lake, root, opts.home) : inside(paths.database) ? relative(root, paths.database) : paths.database,
     relocated: !inside(paths.database) || !inside(paths.stateDir),
-    ...(overlay && "file" in overlay ? { overlay } : {}),
+    ...(overlay && "env" in overlay ? { overlay } : {}),
   };
 }
 

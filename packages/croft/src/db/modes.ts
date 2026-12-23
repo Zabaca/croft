@@ -14,7 +14,8 @@
 //   6. lock (connect.ts)
 import type { DuckDBConnection } from "@duckdb/node-api";
 import { createHash } from "node:crypto";
-import { chmodSync, mkdirSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, readdirSync, writeFileSync } from "node:fs";
+import { dirname, join } from "node:path";
 import { CroftError } from "../core/errors.ts";
 import type { Fix } from "../core/types.ts";
 import type { CatalogSslMode } from "../project/lake-config.ts";
@@ -22,6 +23,7 @@ import type { Profile } from "./connect.ts";
 import { type ExtensionName } from "./extension-names.ts";
 import { fetchMissingModeFiles } from "./extension-fetch.ts";
 import { resolveExtensionDir, verifyExtensions } from "./extension-files.ts";
+import { storeTlsError } from "./store-tls.ts";
 
 /** The Postgres catalog a lake keeps its metadata in, with one login. Credentials live only in a named secret. */
 export interface LakePostgres {
@@ -276,7 +278,14 @@ export async function startMode(conn: DuckDBConnection, mode: ModeSpec, files: M
     }));
   } else if (mode.kind === "lake-local" || mode.kind === "lake-local-readers") {
     const { catalog, dataPath, access } = mode.lake;
+    // A catalog file that is not there, in a folder that is, is a lake about to be made (D214).
+    const making = access === "write" && !existsSync(catalog.path) && existsSync(dirname(catalog.path));
+    if (making && localFolderUsed(dataPath)) throw folderInUse(dataPath, catalog.path);
     await attempt(conn, `ATTACH ${q(`ducklake:sqlite:${catalog.path}`)} AS ${LAKE_ALIAS} (DATA_PATH ${q(dataPath)}, DUCKLAKE_VERSION ${q(DUCKLAKE_FORMAT)}${access === "read" ? ", READ_ONLY" : ""})`, (e) => lakeFailure(e, secrets, access));
+    if (making) {
+      mkdirSync(dataPath, { recursive: true });
+      writeFileSync(join(dataPath, LAKE_MARKER), MARKER_TEXT);
+    }
   } else {
     await attachLake(conn, mode.lake, secrets);
   }
@@ -284,6 +293,30 @@ export async function startMode(conn: DuckDBConnection, mode: ModeSpec, files: M
   if (mode.prepare) {
     try { await mode.prepare(conn); } catch (e) { throw scrubThrown(e, secrets); }
   }
+}
+
+/** The file croft puts in the folder of a lake it makes. */
+export const LAKE_MARKER = "croft-lake.txt";
+const MARKER_TEXT = "croft made a lake in this folder and makes no second one here: each lake's cleanup would delete the other's files (croft docs lake)\n";
+
+/** Whether a local lake's data folder holds anything but what a file browser leaves. */
+export function localFolderUsed(dir: string): boolean {
+  try {
+    return readdirSync(dir, { recursive: true, withFileTypes: true }).some((e) => e.isFile() && !e.name.startsWith("."));
+  } catch {
+    return false;
+  }
+}
+
+/** The refusal to make a lake in a folder that holds files. */
+export function folderInUse(folder: string, catalog: string): CroftError {
+  return new CroftError("LAKE_CATALOG_MISMATCH", {
+    message: `the catalog ${catalog} holds no lake, and the lake's folder ${folder} already holds files: croft makes no lake there, because the files may be another lake's, and each lake's croft maintain --orphans deletes the files the other's catalog does not name`,
+    hint: "give this lake an empty folder of its own (lake.bucket.folder); if the files are this lake's, point lake.catalog back at the database that has it (or restore its dump there, croft docs backup); if they are left over from a lake that is gone, ask the user to empty the folder",
+    retryable: false,
+    fix: { kind: "manual", requiresHuman: true, description: "ask the user which folder and catalog database this lake has: an empty folder for a new lake" },
+    details: { kind: "folder_in_use", folder },
+  });
 }
 
 /** Create the lake's two named secrets and attach it; the password and keys are in the statements below and nowhere else. */
@@ -313,7 +346,40 @@ async function attachLake(conn: DuckDBConnection, lake: LakeSpec, secrets: strin
   // httpfs checks the store's certificate against this file, and may read it only because modePaths allows it (D160).
   if (data.caFile)await attempt(conn, `SET GLOBAL ca_cert_file = ${q(data.caFile)}`, fail);
   if (lake.storeOnly) return; // croft doctor's probe of the bucket (D165): the store's secret and CA, no catalog is reached
-  await attempt(conn, `ATTACH 'ducklake:postgres:' AS ${LAKE_ALIAS} (DATA_PATH ${q(data.path)}, META_SECRET ${LAKE_CATALOG_SECRET}, DUCKLAKE_VERSION ${q(DUCKLAKE_FORMAT)}${access === "read" ? ", READ_ONLY" : ""})`, fail);
+  const attach = (more: string) => `ATTACH 'ducklake:postgres:' AS ${LAKE_ALIAS} (DATA_PATH ${q(data.path)}, META_SECRET ${LAKE_CATALOG_SECRET}, DUCKLAKE_VERSION ${q(DUCKLAKE_FORMAT)}${more})`;
+  if (access === "read") {
+    await attempt(conn, attach(", READ_ONLY"), fail);
+    return;
+  }
+  // A writer makes the lake when the catalog holds none, and only in a folder no lake has used (D214): two catalogs over one
+  // folder, and each one's `croft maintain --orphans` deletes the other's files. A lake that exists costs no look at the folder.
+  const existing = attach(", CREATE_IF_NOT_EXISTS false");
+  try {
+    await conn.run(existing);
+    return;
+  } catch (e) {
+    if (!NOT_CREATED.test(e instanceof Error ? e.message : String(e))) throw fail(e);
+  }
+  // A key that ends in "/" is the placeholder some consoles make for an empty folder, not a file.
+  let used: boolean;
+  try {
+    used = (await conn.runAndReadAll(`SELECT file FROM glob(${q(`${data.path}**`)}) WHERE file NOT LIKE '%/' LIMIT 1`)).getRowsJS().length > 0;
+  } catch (e) {
+    throw storeTlsError(scrubThrown(e, secrets), data.caFile ? { caFile: data.caFile } : {}) ?? fail(e);
+  }
+  if (used) {
+    // Another process may have made this lake since the first try, and written its marker.
+    try {
+      await conn.run(existing);
+      return;
+    } catch {
+      throw folderInUse(data.path, `${catalog.host}:${catalog.port}/${catalog.database}`);
+    }
+  }
+  await attempt(conn, attach(""), fail);
+  // So that the folder of a lake with nothing in a file yet (DuckLake keeps small inserts in the catalog) is not empty. No
+  // Parquet file: DuckLake's cleanup of orphaned files looks at those alone [V: 2.0.0].
+  await attempt(conn, `COPY (SELECT ${q(MARKER_TEXT.trim())}) TO ${q(`${data.path}${LAKE_MARKER}`)} (FORMAT csv, HEADER false)`, fail);
 }
 
 function firstLine(e: unknown): string {

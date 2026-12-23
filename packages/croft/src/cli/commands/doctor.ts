@@ -66,7 +66,7 @@ import { LAUNCH_ENV, SELF_ROOT } from "../launcher.ts";
 import { formatCount, formatProblem } from "../render.ts";
 import { BUN_FLOOR, BUN_TESTED, CROFT_VERSION, versionAtLeast } from "../version.ts";
 import {
-  agoText, clockText, logTailLines, readScheduling, resumeCommand, schedulingJson, type SchedulingRecord, staleProblem, tickerText,
+  agoText, clockText, logTailLines, otherSettingsProblem, readScheduling, resumeCommand, schedulingJson, type SchedulingRecord, staleProblem, tickerText,
 } from "./schedule.ts";
 
 export type Section = "environment" | "project" | "scheduling";
@@ -227,7 +227,7 @@ export async function runDoctor(cwd: string, d: DoctorDeps): Promise<{ data: Doc
     r.add("project", "project", "info", "no croft project here (croft init creates one)");
   } else if (configIssues) {
     const problems = configProblems(configIssues);
-    problems.forEach((p, i) => r.add("project", i === 0 ? "config" : `config.${i}`, "error", `${p.file}: ${p.message}`, p));
+    problems.forEach((p, i) => r.add("project", i === 0 ? "config" : `config.${i}`, "error", `${p.file ? `${p.file}: ` : ""}${p.message}`, p));
   } else if (project) {
     r.add("project", "config", "ok", `${settingsWords(project)} · timezone ${project.timezone}`, undefined, project.overlay ? { settings: project.overlay } : undefined);
   }
@@ -249,6 +249,7 @@ export async function runDoctor(cwd: string, d: DoctorDeps): Promise<{ data: Doc
   }
   if (project) {
     checkScheduling(r, d, project);
+    checkScheduledSettings(r, d, project);
     checkJobExtensionSettings(r, d, project);
   }
 
@@ -780,7 +781,20 @@ async function checkLake(r: Report, d: DoctorDeps, project: Project, bindingOk: 
       });
       r.add("environment", "warehouse", "error", p.message, p, details);
     } else if (e.code === "DB_NOT_FOUND" && e.problem.details?.notCreated === true) {
-      r.add("environment", "warehouse", "ok", `${label} not created yet (the first croft run creates it)`, undefined, { ...details, exists: false });
+      // A lake croft will not make (D214) is said now, not by the first run. A store that cannot be listed has its own line.
+      let used = false;
+      try {
+        const { lakeFolderUsed } = await import("../../db/lake-probe.ts");
+        used = await lakeFolderUsed(project, envOf(r, d, project));
+      } catch { /* lake.store says it */ }
+      if (used) {
+        const p = problem("LAKE_CATALOG_MISMATCH", {
+          message: `${label} is not created yet, and its folder already holds files, so croft will not create it: the files may be another lake's`,
+          hint: "give this lake an empty folder of its own (lake.bucket.folder), or point lake.catalog back at the database that has this folder's lake (croft docs LAKE_CATALOG_MISMATCH)",
+          details: { kind: "folder_in_use" },
+        });
+        r.add("environment", "warehouse", "error", p.message, p, { ...details, exists: false });
+      } else r.add("environment", "warehouse", "ok", `${label} not created yet (the first croft run creates it)`, undefined, { ...details, exists: false });
       // A file warehouse next to a lake nobody has written: the first run would build the project again from its sources, in the lake.
       if (existsSync(project.paths.database)) {
         r.add("environment", "lake.file_left", "warn",
@@ -1628,6 +1642,14 @@ function checkScheduling(r: Report, d: DoctorDeps, project: Project): void {
     ...(rec.via === "os-job" && d.osRunner ? { runner: d.osRunner } : {}),
   });
   r.add("scheduling", "scheduling", "warn", [`${head} (stale)`, ...logTailLines(p, "")].join("\n"), p, details);
+}
+
+/** A job that runs the project without the file CROFT_ENV lays over croft.json (D214). */
+function checkScheduledSettings(r: Report, d: DoctorDeps, project: Project): void {
+  let at: Date;
+  try { at = now(d.env); } catch { at = new Date(); }
+  const p = otherSettingsProblem(project, at);
+  if (p) r.add("scheduling", "scheduling.settings", "warn", p.message, p);
 }
 
 /**

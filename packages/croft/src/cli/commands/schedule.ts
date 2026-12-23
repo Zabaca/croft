@@ -26,7 +26,7 @@ import { CroftError, problem } from "../../core/errors.ts";
 import { formatInstant, zonedParts } from "../../core/time.ts";
 import type { Fix, Problem } from "../../core/types.ts";
 import { RUNS_DB_FILE, RunsDb } from "../../history/runs-db.ts";
-import { ENV_VAR, type Project } from "../../project/root.ts";
+import { ENV_VAR, loadProject, type Project } from "../../project/root.ts";
 import { didYouMean } from "../../project/suggest.ts";
 import { liveServer } from "../../read/locate.ts";
 import type { AssetScheduleView, HoldCode, ScheduleViewInput } from "../../schedule/due.ts";
@@ -253,6 +253,30 @@ export function agoText(iso: string | null, now: Date): string {
   const t = Date.parse(iso);
   if (!Number.isFinite(t)) return "—";
   return t > now.getTime() ? "just now" : `${spanText(now.getTime() - t)} ago`;
+}
+
+/**
+ * SCHEDULE_OTHER_SETTINGS (a warning): the per-user OS job ticks this project and passes its ticks no CROFT_ENV, so they
+ * run on croft.json alone while this command runs with a file over it (D214). `schedule on` refuses to install that; this
+ * is a job that was there before the variable was. Read from croft.json's own state folder, which is the one the job's
+ * ticks look at. Null without CROFT_ENV, without such a job, or when that cannot be read.
+ */
+export function otherSettingsProblem(project: Project, now: Date): Problem | null {
+  const { overlay } = project;
+  if (!overlay) return null;
+  let rec: SchedulingRecord;
+  try {
+    rec = readScheduling(loadProject({ root: project.root, env: {} }).paths.stateDir, now);
+  } catch {
+    return null;
+  }
+  if (rec.state === "off" || rec.via !== "os-job") return null;
+  return problem("SCHEDULE_OTHER_SETTINGS", {
+    message: `scheduled runs use croft.json without ${overlay.file}: the scheduler's job does not pass ${ENV_VAR} on, and ${ENV_VAR} is "${overlay.env}" here`,
+    hint: `croft schedule off, then start croft run from this machine's own scheduler with ${ENV_VAR} set, or croft schedule on --no-os-job with croft serve`,
+    fix: { kind: "command", description: "turn off the job that runs without the variable", command: "croft schedule off", requiresHuman: true },
+    details: { env: overlay.env, file: overlay.file },
+  });
 }
 
 /** SCHEDULER_STALE (a warning): how long the scheduler has been quiet, and the likely cause, with the tail of the

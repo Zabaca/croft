@@ -75,6 +75,10 @@ only the last hop, and says plain text of a connection that was checked. When it
 A server that reaches the catalog by another name, or has its secrets in its environment, says so in croft.server.json
 with `CROFT_ENV=server` (croft docs config); do not rewrite croft.json before a run.
 
+croft makes a lake only in a folder that holds no file, and writes `croft-lake.txt` there: two catalog databases over one
+folder would each delete the other's files (LAKE_CATALOG_MISMATCH). A server file that names another catalog database
+needs its own `lake.bucket.folder`, and its own `stateDir`.
+
 The first `croft run` creates the lake, at DuckLake format 1.0 (so DuckDB 1.5 can read it too). croft never lets
 DuckLake migrate a catalog by itself. The writer's login and key are used only by commands that write; `croft serve`,
 `croft query`, `croft status`, `croft doctor` and the rest attach read-only with the read-only login and key. The

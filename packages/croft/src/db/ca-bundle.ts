@@ -60,16 +60,20 @@ function writeRoots(stateDir: string, roots: readonly string[]): string {
 
 /**
  * The CA file to verify a server with: this machine's bundle, else Bun's own root certificates written to the state folder
- * (a slim container image has no bundle). CONFIG_INVALID when there is neither, or the file cannot be written: a check that
- * cannot be made must not be skipped. `needs` completes the sentence "<needs>, and croft found no CA bundle on this machine"
+ * (a slim container image has no bundle). CONFIG_INVALID when there is neither, when the file cannot be written (a check that
+ * cannot be made must not be skipped), and when there is no bundle and $SSL_CERT_FILE names a file that is not there: whoever
+ * named a file meant that file, not the public authorities. `needs` completes the sentence "<needs>, and croft found no CA bundle on this machine"
  * (say what wants the bundle, e.g. `"x.sslMode" is "verify-full"`); `setting` is the key a person sets to name a file instead.
  */
 export function findCaBundle(o: { needs: string; setting: string; stateDir: string; env?: NodeJS.ProcessEnv; file?: (p: string) => boolean; roots?: readonly string[] }): string {
   const found = systemCaBundle(o.env, o.file);
   if (found) return found;
+  const named = (o.env ?? process.env).SSL_CERT_FILE;
   const roots = o.roots ?? rootCertificates;
   let why = "this Bun carries no root certificates of its own";
-  if (roots.length) {
+  if (named) {
+    why = `$SSL_CERT_FILE names ${named}, which is not a file, and croft does not use Bun's own root certificates in place of a file you named`;
+  } else if (roots.length) {
     try {
       return writeRoots(o.stateDir, roots);
     } catch (e) {

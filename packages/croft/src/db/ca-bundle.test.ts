@@ -64,6 +64,15 @@ describe("a machine with no CA bundle", () => {
     expect(readFileSync(path, "utf8")).toContain("-----BEGIN CERTIFICATE-----");
   });
 
+  test("a $SSL_CERT_FILE that is not there is refused, not replaced by the public roots", () => {
+    const stateDir = temp();
+    expect(() => ask(stateDir, { env: { SSL_CERT_FILE: "/x/gone.pem" } })).toThrow("$SSL_CERT_FILE names /x/gone.pem, which is not a file");
+    expect(() => statSync(bunRootsPath(stateDir))).toThrow();
+    // With a system bundle the machine's own is used, as before.
+    expect(ask(stateDir, { env: { SSL_CERT_FILE: "/x/gone.pem" }, file: has("/etc/ssl/cert.pem") })).toBe("/etc/ssl/cert.pem");
+    expect(ask(stateDir, { env: { SSL_CERT_FILE: "" } })).toBe(bunRootsPath(stateDir));
+  });
+
   test("$SSL_CERT_FILE and a system bundle still win, and nothing is written", () => {
     const stateDir = temp();
     expect(ask(stateDir, { env: { SSL_CERT_FILE: "/x/ca.pem" }, file: has("/x/ca.pem") })).toBe("/x/ca.pem");

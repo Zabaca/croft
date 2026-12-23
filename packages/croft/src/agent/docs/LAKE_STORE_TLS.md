@@ -5,7 +5,8 @@ reached over HTTPS. DuckDB checks the store's certificate against a file of cert
 and croft lets it read exactly one file for that: the one `lake.bucket.sslRootCert` names, else the one `$SSL_CERT_FILE`
 names (in `.env` or the shell), else this machine's own CA bundle (/etc/ssl/cert.pem on macOS,
 /etc/ssl/certs/ca-certificates.crt on Debian and Ubuntu, and the other usual places), else Bun's own root certificates,
-written to `ca-roots.pem` in the state folder (a slim container image has no bundle). This code means that check could
+written to `ca-roots.pem` in the state folder (a slim container image has no bundle; a `$SSL_CERT_FILE` that names a
+missing file is refused there, not replaced). This code means that check could
 not be made or did not pass. Every command that meets it reports this code, whatever it was doing: `croft run`,
 `query`, `status`, `doctor`, `backup`, `maintain`, `serve`. details.kind says which:
 

@@ -87,8 +87,8 @@ croft status                # failed, stale, held, never run, edited since its l
 - Warehouse file missing (DB_NOT_FOUND in status): ask the user where it went before running anything; a run
   builds a new, empty one and refetches from the sources.
 - Another machine needs other settings (a server's catalog address, no secretsFrom): put only what differs in
-  croft.server.json and set CROFT_ENV=server there; `croft status --json` shows data.settings when it applies. Never
-  rewrite croft.json before a run (croft docs config).
+  croft.server.json and set CROFT_ENV=server there; `croft status --json` shows data.settings when it applies. A file
+  that names another warehouse needs its own "stateDir". Never rewrite croft.json before a run (croft docs config).
 - A run killed for memory (a container): set `"run": {"memoryLimit": "2GB", "threads": 2}` in croft.json, leaving
   room under the machine's limit for Bun and asset code (croft docs config).
 - Lake (croft docs lake): LAKE_CONNECTION_LOST or LAKE_ATTACH_FAILED are about the catalog or the bucket, not the project: check

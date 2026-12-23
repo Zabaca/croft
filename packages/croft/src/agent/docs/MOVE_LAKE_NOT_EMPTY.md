@@ -5,6 +5,9 @@ tables or bookkeeping rows, or the copy of an earlier move that has been written
 or was made by a move that finished (the project was in the lake and then switched back to the file). croft never
 merges into a lake or writes over one, so nothing was changed.
 
+It is also this code when the catalog database holds no lake yet and the bucket folder already holds files: croft makes
+no lake there (croft docs LAKE_CATALOG_MISMATCH). Name an empty folder.
+
 When the lake holds the copy of an earlier move of this same file, nothing has written the lake since, and that move
 was stopped before it switched, croft does not refuse: it proves that copy again and switches to it, without copying
 twice.
