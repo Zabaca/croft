@@ -1,7 +1,7 @@
 // `croft run --unattended` (DESIGN.md §8 "Unattended runs", D213): one alert for each failed run, none for a good one;
 // the ping; the after command, its environment, its time limit and what stops it. The addresses are a mock server's.
 import { afterAll, afterEach, beforeEach, describe, expect, spyOn, test } from "bun:test";
-import { existsSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import type { Server } from "bun";
 import { closeAllWarehouses } from "../db/warehouse.ts";
@@ -13,7 +13,7 @@ import { cleanupProjects, cli, cliEnv, type CliResult, makeProject, runIn, start
 interface Post { path: string; type: string; body: string }
 
 const posts: Post[] = [];
-const world = { down: 0, gate: null as Promise<void> | null, webhookStatus: 200, pingStatus: 200, requests: 0 };
+const world = { down: 0, retryAfter: "", gate: null as Promise<void> | null, webhookStatus: 200, pingStatus: 200, requests: 0 };
 const server: Server<undefined> = Bun.serve({
   port: 0, hostname: "127.0.0.1",
   async fetch(req) {
@@ -21,7 +21,7 @@ const server: Server<undefined> = Bun.serve({
     if (path === "/items") {
       world.requests++;
       if (world.gate) await world.gate;
-      if (world.down) return new Response("upstream exploded", { status: world.down });
+      if (world.down) return new Response("upstream exploded", { status: world.down, ...(world.retryAfter ? { headers: { "retry-after": world.retryAfter } } : {}) });
       return Response.json([{ id: 1, name: "a" }, { id: 2, name: "b" }]);
     }
     posts.push({ path, type: req.headers.get("content-type") ?? "", body: await req.text() });
@@ -37,7 +37,7 @@ afterAll(async () => {
 });
 beforeEach(() => {
   posts.length = 0;
-  Object.assign(world, { down: 0, gate: null, webhookStatus: 200, pingStatus: 200, requests: 0 });
+  Object.assign(world, { down: 0, retryAfter: "", gate: null, webhookStatus: 200, pingStatus: 200, requests: 0 });
 });
 afterEach(async () => closeAllWarehouses());
 
@@ -56,15 +56,15 @@ export default ingest({
 });
 `;
 
-// Writes what it was given to published.ndjson; PUBLISH_* steer it.
-const PUBLISH = `import { appendFileSync, writeFileSync } from "node:fs";
+// Writes what it was given to published.ndjson; the files publish.fails and publish.hangs steer it.
+const PUBLISH = `import { appendFileSync, existsSync, writeFileSync } from "node:fs";
 const e = process.env;
 appendFileSync("published.ndjson", JSON.stringify({ run: e.CROFT_RUN_ID, job: e.CROFT_JOB ?? null, old: e.CROFT_OLD_SOURCES,
   deploy: e.DEPLOY_TOKEN ?? null, api: e.API_KEY ?? null, webhook: e.WEBHOOK_URL ?? null, ping: e.PING_URL ?? null, grant: e.CROFT_CONFIRM_GRANT ?? null,
   serve: e.CROFT_SERVE_TOKEN ?? null, other: e.UNRELATED ?? null, env: e.CROFT_ENV ?? null }) + "\\n");
 console.log("publishing with " + (e.DEPLOY_TOKEN ?? "nothing"));
-if (e.PUBLISH_FAILS) { console.error("refused for " + e.DEPLOY_TOKEN); process.exit(3); }
-if (e.PUBLISH_HANGS) {
+if (existsSync("publish.fails")) { console.error("refused for " + e.DEPLOY_TOKEN); process.exit(3); }
+if (existsSync("publish.hangs")) {
   // A child of the command: it must be stopped with it.
   const child = Bun.spawn(["sleep", "60"]);
   writeFileSync("sleeper.pid", String(child.pid));
@@ -106,10 +106,10 @@ function noSecrets(root: string, r: CliResult): void {
 describe("a good run", () => {
   test("runs the after command with the run's id and job, pings once, and alerts nobody", async () => {
     const root = project({ jobs: { nightly: {} } });
-    const r = await unattended(root, ["--job", "nightly"], { UNRELATED: "kept", CROFT_SERVE_TOKEN: "serve-token-123456" });
+    const r = await unattended(root, ["--job", "nightly"], { UNRELATED: "from-shell", CROFT_SERVE_TOKEN: "serve-token-123456" });
     expect(r.code, r.stderr + r.stdout).toBe(0);
     expect(published(root)).toEqual([{
-      run: r.json!.data.runId, job: "nightly", old: "[]", deploy: HIDDEN.DEPLOY_TOKEN, api: null, webhook: null, ping: null, grant: null, serve: null, other: "kept", env: null,
+      run: r.json!.data.runId, job: "nightly", old: "[]", deploy: HIDDEN.DEPLOY_TOKEN, api: null, webhook: null, ping: null, grant: null, serve: null, other: null, env: null,
     }]);
     expect(alerts()).toEqual([]);
     expect(pings()).toEqual([{ path: "/ping/ping-secret-path", type: "text/plain; charset=utf-8", body: "" }]);
@@ -119,8 +119,8 @@ describe("a good run", () => {
     noSecrets(root, r);
   });
 
-  test("the job's after command replaces croft.json's, null means none, and --no-after skips it", async () => {
-    const root = project({ jobs: { quiet: { after: null }, other: { after: { command: ["bun", "-e", "await Bun.write('other.txt', process.env.CROFT_JOB)"] } } } });
+  test("the job's after command replaces croft.json's, false means none, and --no-after skips it", async () => {
+    const root = project({ jobs: { quiet: { after: false }, other: { after: { command: ["bun", "-e", "await Bun.write('other.txt', process.env.CROFT_JOB)"] } } } });
     expect((await unattended(root, ["--job", "quiet"])).code).toBe(0);
     expect((await unattended(root, ["--job=other"])).code).toBe(0);
     expect((await unattended(root, ["--no-after"])).code).toBe(0);
@@ -172,6 +172,28 @@ describe("a good run", () => {
     expect((await unattended(root)).code).toBe(0);
     expect(alerts()).toEqual([]);
     expect(pings()).toHaveLength(1);
+  });
+
+  // A long Retry-After holds the source from the next run on, and that run is good: it must not pass for up to date.
+  test.each([true, false])("a source held for a wait is old data, one that may not fail included (loaded before: %p)", async (loaded) => {
+    const root = project();
+    if (loaded) expect((await unattended(root)).code).toBe(0);
+    Object.assign(world, { down: 429, retryAfter: "3600" });
+    expect((await unattended(root)).code).toBe(1);
+    posts.length = 0;
+    const before = published(root).length;
+    const r = await unattended(root);
+    expect(r.code, r.stderr + r.stdout).toBe(0);
+    expect(r.json!.problems.map((p: { code: string }) => p.code)).toEqual(["HTTP_WAIT"]);
+    const old = JSON.parse(published(root)[before]!.old) as { asset: string; loadedAt: string | null; ageSeconds: number | null }[];
+    expect(old).toEqual([loaded
+      ? { asset: "items", loadedAt: expect.stringMatching(/^\d{4}-/), ageSeconds: expect.any(Number) }
+      : { asset: "items", loadedAt: null, ageSeconds: null }]);
+    expect(alerts()).toHaveLength(1);
+    expect(alert()).toMatchObject({ ok: true, outcome: "old_data", oldSources: old });
+    expect(alert().text).toContain(loaded ? `with old data: items since ${old[0]!.loadedAt!.slice(0, 10)} ` : "with old data: items (no whole load on record). ");
+    expect(pings()).toHaveLength(1);
+
   });
 
   test("the notice in plain text opens with the words an alert does not have", async () => {
@@ -311,7 +333,8 @@ export default transform({
 describe("the after command", () => {
   test("one that fails makes the run not good: exit 1, one alert, no ping, no retry, the data stays", async () => {
     const root = project();
-    const r = await unattended(root, [], { PUBLISH_FAILS: "1" });
+    writeFileSync(join(root, "publish.fails"), "");
+    const r = await unattended(root);
     expect(r.code, r.stderr + r.stdout).toBe(1);
     expect(published(root)).toHaveLength(1);
     expect(pings()).toEqual([]);
@@ -335,7 +358,8 @@ describe("the after command", () => {
 
   test("one past its time limit is stopped with everything it started", async () => {
     const root = project({ after: { ...AFTER, timeout: "2s" } });
-    const r = await unattended(root, [], { PUBLISH_HANGS: "1" });
+    writeFileSync(join(root, "publish.hangs"), "");
+    const r = await unattended(root);
     expect(r.code, r.stderr + r.stdout).toBe(1);
     expect(r.json!.problems.find((x: { code: string }) => x.code === "AFTER_FAILED").message).toContain("did not finish within 2 s and was stopped");
     expect(alerts()).toHaveLength(1);
@@ -346,7 +370,8 @@ describe("the after command", () => {
 
   test("SIGTERM while it runs stops it and its children: exit 130, one alert, no ping", async () => {
     const root = project();
-    const { proc, done } = startCli(root, ["run", "--unattended", "--json"], env({ PUBLISH_HANGS: "1" }));
+    writeFileSync(join(root, "publish.hangs"), "");
+    const { proc, done } = startCli(root, ["run", "--unattended", "--json"], env());
     await until(() => existsSync(join(root, "sleeper.pid")) && readFileSync(join(root, "sleeper.pid"), "utf8") !== "");
     proc.kill("SIGTERM");
     const r = await done;
@@ -372,6 +397,57 @@ describe("the after command", () => {
     expect(published(root)).toEqual([]);
     expect(pings()).toEqual([]);
   });
+
+  test("croft logs shows why it failed and what it printed, and croft status says so until one finishes", async () => {
+    const root = project();
+    writeFileSync(join(root, "publish.fails"), "");
+    const r = await unattended(root);
+    const runId = r.json!.data.runId as string;
+    const read = (args: string[]) => cli(root, args, env());
+    for (const args of [["logs", runId], ["logs"], ["logs", "--failed"]]) {
+      const shown = await read(args);
+      expect(shown.stdout, args.join(" ")).toContain(`── after · ${runId} · failed (AFTER_FAILED)`);
+      expect(shown.stdout).toContain("refused for [redacted:DEPLOY_TOKEN]");
+      expect(shown.stdout).toContain("exited with status 3");
+    }
+    const json = await read(["logs", runId, "--json"]);
+    expect(json.json!.data.after).toMatchObject({ runId, error: { code: "AFTER_FAILED" }, log: `.croft/logs/${runId}/_after.log` });
+    // An asset's own log is the asset's.
+    expect((await read(["logs", "items"])).stdout).not.toContain("── after");
+
+    const status = await read(["status", "--json"]);
+    expect(status.json!.data).toMatchObject({ healthy: false, afterFailed: { runId, code: "AFTER_FAILED" } });
+    expect(status.json!.next).toContainEqual({ command: `croft logs ${runId}`, reason: "the after command failed" });
+    expect((await read(["status"])).stdout).toContain(`After command failed `);
+    noSecrets(root, status);
+
+    // A run that runs no after command says nothing of it; one that finishes it does.
+    expect((await unattended(root, ["--no-after"])).code).toBe(0);
+    expect((await read(["status", "--json"])).json!.data.afterFailed.runId).toBe(runId);
+    rmSync(join(root, "publish.fails"));
+    const good = await unattended(root);
+    expect(good.code).toBe(0);
+    const later = await read(["status", "--json"]);
+    expect(later.json!.data.healthy).toBe(true);
+    expect(later.json!.data.afterFailed).toBeUndefined();
+    const logs = await read(["logs", good.json!.data.runId]);
+    expect(logs.stdout).toContain(`── after · ${good.json!.data.runId}\n`);
+    expect(logs.stdout).toContain("croft: the after command finished");
+  });
+
+  test("a flood of output is cut to its start and its end, and the time limit still holds", async () => {
+    const flood = "for (let i = 0; ; i++) process.stdout.write('line ' + i + ' ' + 'x'.repeat(200) + '\\n')";
+    const root = project({ after: { command: ["bun", "--no-env-file", "-e", flood], timeout: "2s" } });
+    const r = await unattended(root);
+    expect(r.code).toBe(1);
+    expect(r.json!.problems.find((x: { code: string }) => x.code === "AFTER_FAILED").message).toContain("did not finish within 2 s");
+    const log = readFileSync(join(root, ".croft", "logs", r.json!.data.runId, "_after.log"), "utf8");
+    expect(log.length).toBeLessThan(1_200_000);
+    expect(r.stderr.length).toBeLessThan(1_300_000);
+    expect(log).toStartWith("line 0 x");
+    expect(log).toMatch(/\ncroft: \d+ lines of output left out here\nline \d+ x/);
+    expect(log).toContain("croft: the after command did not finish within 2 s");
+  }, 30_000);
 
   test("a secret it is to be handed that is not set, or a program that is not there, fails it", async () => {
     for (const [after, words] of [
@@ -487,14 +563,15 @@ test("an unattended run waits 30 minutes for a busy asset", async () => {
   }
 });
 
-test("the after command gets no name croft knows as a secret's, .env's included, and every other variable", async () => {
-  const root = project({ after: { command: ["bun", "--no-env-file", "scripts/publish.ts"] } });
-  writeFileSync(join(root, ".env"), "UNRELATED=from-dotenv\n");
-  const r = await unattended(root, [], { UNRELATED: "from-shell" });
-  expect(r.code).toBe(0);
-  // UNRELATED is .env's name, API_KEY the asset's, the addresses croft.json's: none of them. DEPLOY_TOKEN is a name
-  // croft knows nothing of here, so it passes like any other variable.
-  expect(published(root)[0]).toMatchObject({ other: null, api: null, webhook: null, ping: null, deploy: HIDDEN.DEPLOY_TOKEN });
+test("the after command gets what a program needs and after.secrets, and nothing else of croft's environment", async () => {
+  const command = ["bun", "--no-env-file", "-e", "await Bun.write('env.json', JSON.stringify(process.env))"];
+  const root = project({ after: { command, secrets: ["DEPLOY_TOKEN", "FROM_FILE"] } });
+  writeFileSync(join(root, ".env"), "FROM_FILE=listed-from-dotenv\nUNLISTED=not-listed\n");
+  const r = await unattended(root, [], { SOPS_AGE_KEY: "AGE-SECRET-KEY-1QQQQQQ", CI_JOB_TOKEN: "ci-token-123456", UNRELATED: "x", CROFT_ENV: "" });
+  expect(r.code, r.stderr + r.stdout).toBe(0);
+  const got = JSON.parse(readFileSync(join(root, "env.json"), "utf8")) as Record<string, string>;
+  expect(got).toMatchObject({ PATH: env().PATH!, HOME: env().HOME!, DEPLOY_TOKEN: HIDDEN.DEPLOY_TOKEN, FROM_FILE: "listed-from-dotenv", CROFT_RUN_ID: r.json!.data.runId });
+  for (const name of ["SOPS_AGE_KEY", "CI_JOB_TOKEN", "UNRELATED", "UNLISTED", "API_KEY", "WEBHOOK_URL", "PING_URL"]) expect(got, name).not.toHaveProperty(name);
 });
 
 function alive(pid: number): boolean {

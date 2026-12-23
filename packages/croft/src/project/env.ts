@@ -114,7 +114,7 @@ export const SECRETS_COMMAND_TIMEOUT_MS = 60_000;
 const SECRETS_COMMAND_MAX_BYTES = 16 * 1024 * 1024;
 /** croft's own credentials, never handed to the command: the confirmation grant (safety/confirm.ts
  *  CONFIRM_GRANT_ENV) and the serve token (serve/auth.ts TOKEN_ENV). */
-export const NOT_PASSED: ReadonlySet<string> = new Set(["CROFT_CONFIRM_GRANT", "CROFT_SERVE_TOKEN"]);
+const NOT_PASSED: ReadonlySet<string> = new Set(["CROFT_CONFIRM_GRANT", "CROFT_SERVE_TOKEN"]);
 /** How much of the command's stderr a failure quotes: its end, where tools say what went wrong. */
 const STDERR_LINES = 20;
 const STDERR_CHARS = 2000;

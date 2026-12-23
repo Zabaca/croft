@@ -65,6 +65,9 @@
             "followed": {
               "type": "boolean"
             },
+            "after": {
+              "$ref": "#/$defs/AfterLog"
+            },
             "redactedValues": {
               "const": true
             }
@@ -175,6 +178,47 @@
   ],
   "additionalProperties": false,
   "$defs": {
+    "AfterLog": {
+      "type": "object",
+      "properties": {
+        "runId": {
+          "type": "string"
+        },
+        "log": {
+          "type": [
+            "null",
+            "string"
+          ]
+        },
+        "lines": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "truncated": {
+          "type": "boolean"
+        },
+        "error": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Problem"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "required": [
+        "runId",
+        "log",
+        "lines",
+        "truncated",
+        "error"
+      ],
+      "additionalProperties": false
+    },
     "Confirmation": {
       "type": "object",
       "properties": {

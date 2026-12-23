@@ -466,8 +466,9 @@
       }
     },
     "after": {
-      "description": "a command run after each good croft run --unattended (croft docs unattended)",
-      "type": ["object", "null"],
+      "description": "a command run after each good croft run --unattended, or false for none (croft docs unattended)",
+      "type": ["object", "boolean", "null"],
+      "not": { "enum": [true] },
       "additionalProperties": false,
       "required": ["command"],
       "properties": {
@@ -483,7 +484,7 @@
           "default": "30m"
         },
         "secrets": {
-          "description": "the NAMES of the secrets it is handed; it gets no other secret croft knows of",
+          "description": "the NAMES of the secrets (or other variables) it is handed, besides PATH, HOME and the like",
           "type": "array",
           "items": { "type": "string", "pattern": "^[A-Za-z_][A-Za-z0-9_.-]*$" }
         }
@@ -498,8 +499,9 @@
         "additionalProperties": false,
         "properties": {
           "after": {
-              "description": "a command run after each good croft run --unattended (croft docs unattended)",
-              "type": ["object", "null"],
+              "description": "this job's own command in place of the top-level \"after\", or false to run nothing",
+              "type": ["object", "boolean"],
+              "not": { "enum": [true] },
               "additionalProperties": false,
               "required": ["command"],
               "properties": {
@@ -515,7 +517,7 @@
                   "default": "30m"
                 },
                 "secrets": {
-                  "description": "the NAMES of the secrets it is handed; it gets no other secret croft knows of",
+                  "description": "the NAMES of the secrets (or other variables) it is handed, besides PATH, HOME and the like",
                   "type": "array",
                   "items": { "type": "string", "pattern": "^[A-Za-z_][A-Za-z0-9_.-]*$" }
                 }

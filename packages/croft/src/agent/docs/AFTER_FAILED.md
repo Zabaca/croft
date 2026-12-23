@@ -8,9 +8,10 @@ the command again. The run's data is committed and stays. The message says how:
 - did not finish within its time limit (after.timeout, 30m by default), and was stopped with everything it started.
 
 details: command, reason, status (of an exit), log (the file with what it printed, under .croft/logs/<runId>/).
-What it printed is on the machine only, never in the alert.
+What it printed is on the machine only, never in the alert. croft logs <runId> shows it, and croft status says that the
+last after command failed until one finishes.
 
-What to do: read details.log, fix the command or what it needs, then run the job again (croft run --unattended, with
+What to do: read it, fix the command or what it needs, then run the job again (croft run --unattended, with
 --job if it has one), or run the command by hand from the project folder. A command that publishes should be safe to
-run twice. It gets no secret croft knows of except the names in after.secrets, so a missing credential there is the
-first thing to check.
+run twice. It gets only what a program needs to run and the names in after.secrets (croft docs unattended), so a
+missing variable or credential there is the first thing to check.

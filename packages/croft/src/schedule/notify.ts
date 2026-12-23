@@ -12,13 +12,14 @@
 //             accept the post). 10 s per attempt, 3 attempts with backoff on network errors, timeouts, 429 and 5xx
 //             (a Retry-After up to 30 s is honored), never on another 4xx. A loopback URL is posted over a plain
 //             socket (read/http.ts), so HTTP_PROXY never sees it; any other host goes through fetch and keeps the
-//             machine's egress proxy.
+//             machine's egress proxy. An unattended run sends no post twice (D213): only one that never arrived, or that
+//             was answered 429 or 5xx other than 504, is tried again, and once the run is stopping it gets one try of 5 s.
 //             notify.webhookSecret names the secret that holds the address instead, and "webhookFormat": "text" posts
 //             the one line as plain text. An unattended run (D213) posts to the webhook only, also for a failure before
 //             the run existed (`runId` null).
 //   ping      notify.pingSecret: one empty POST after a good unattended run, with the webhook's retries.
 //
-// Secrets: everything sent or written is redacted the way the runner redacts a run summary (runner.ts
+// Secrets: everything sent or written is redacted the way the runner redacts a run summary (run/redact.ts
 // redactValue: problems as free text, every .env value; the rest under the data policy), with the run's own
 // ProjectEnv when the runner passes it (its declared secrets and the shell values secret() handed out), else
 // <root>/.env plus every secret the asset files name. Messages are redacted before they are cut, so a cut can
@@ -73,8 +74,9 @@ export interface ScheduledFailure {
 /** What became of an alert or a ping: "none" when croft.json names no address. `why` never holds the address. */
 export interface Delivery { status: "sent" | "none" | "failed"; why?: string }
 
-/** A source a run went on without: when the data in its place was loaded, and how old that is. */
-export interface OldSource { asset: string; loadedAt: string; ageSeconds: number }
+/** A source a run went on without: when the data in its place was loaded, and how old that is. Both null with no whole
+ *  load on record: the table is missing, or holds none or only part of one. */
+export interface OldSource { asset: string; loadedAt: string | null; ageSeconds: number | null }
 
 /** The failures a run's notification lists: its failed steps, and each reader not built for NO_GOOD_LOAD, which fails a
  *  run with no failed step of its own. */
@@ -103,12 +105,19 @@ export interface NotifyOptions {
   retryDelaysMs?: readonly number[];
   /** Per webhook attempt (default 10 s). */
   timeoutMs?: number;
+  /** A post that may have arrived is not sent again: an unattended run's (D213). Without it, any failure that may
+   *  pass is retried. */
+  noResend?: boolean;
+  /** Aborted when a signal stops the run. From then on a post gets one short try, and no wait before it lasts. */
+  stop?: AbortSignal | undefined;
 }
 
 /** Webhook attempts in all: the first and two retries. */
 export const WEBHOOK_ATTEMPTS = 3;
 export const WEBHOOK_TIMEOUT_MS = 10_000;
 export const WEBHOOK_RETRY_DELAYS_MS: readonly number[] = [1_000, 4_000];
+/** A post's time once the run is stopping: whoever signalled it kills it soon, often within 30 s. */
+export const STOPPED_TIMEOUT_MS = 5_000;
 /** The longest Retry-After a webhook retry waits for. */
 const MAX_RETRY_AFTER_MS = 30_000;
 const DESKTOP_TIMEOUT_MS = 10_000;
@@ -298,7 +307,9 @@ function since(iso: string): string {
 /** The notice of a good unattended run on older data: that it succeeded, and which source is old, since when. */
 function oldDataBody(old: { sources: OldSource[]; ranAfter: boolean }, redact: Redaction): string {
   const names = old.sources.map((s) => oneLine(redact.data(s.asset)));
-  const each = old.sources.slice(0, LISTED_ASSETS).map((s, i) => `${names[i]} since ${since(s.loadedAt)} (${spanText(Math.max(0, s.ageSeconds) * 1000)} ago)`);
+  const each = old.sources.slice(0, LISTED_ASSETS).map((s, i) => (s.loadedAt === null || s.ageSeconds === null
+    ? `${names[i]} (no whole load on record)`
+    : `${names[i]} since ${since(s.loadedAt)} (${spanText(Math.max(0, s.ageSeconds) * 1000)} ago)`));
   const more = old.sources.length - each.length;
   const ran = old.ranAfter ? "The run succeeded and the after command ran" : "The run succeeded";
   return `${ran}, with old data: ${each.join(", ")}${more > 0 ? ` and ${more} more` : ""}. See it with: croft logs ${names[0]} --failed`;
@@ -447,29 +458,48 @@ export interface WebhookResult {
 }
 
 /** POST `body` to the webhook: up to 3 attempts. Never throws. */
-export async function sendWebhook(url: URL, body: string, o: Pick<NotifyOptions, "post" | "sleep" | "retryDelaysMs" | "timeoutMs"> & { contentType?: string } = {}): Promise<WebhookResult> {
+export async function sendWebhook(url: URL, body: string,
+  o: Pick<NotifyOptions, "post" | "sleep" | "retryDelaysMs" | "timeoutMs" | "noResend" | "stop"> & { contentType?: string } = {}): Promise<WebhookResult> {
   const send = o.post ?? httpPost;
-  const sleep = o.sleep ?? ((ms: number) => sleepMs(ms));
+  // A stop ends a wait, timer and all.
+  const sleep = o.sleep ?? ((ms: number) => sleepMs(ms, undefined, o.stop ? { signal: o.stop } : {}).catch(() => {}));
   const delays = o.retryDelaysMs ?? WEBHOOK_RETRY_DELAYS_MS;
   const timeout = o.timeoutMs ?? WEBHOOK_TIMEOUT_MS;
   const headers = { "Content-Type": o.contentType ?? "application/json", "User-Agent": `croft/${CROFT_VERSION}` };
   let last: WebhookResult = { ok: false, attempts: 0, httpStatus: null, retryable: false };
   for (let attempt = 1; attempt <= WEBHOOK_ATTEMPTS; attempt++) {
     let wait = delays[attempt - 1] ?? delays[delays.length - 1] ?? 0;
+    const stopped = o.stop?.aborted === true;
+    const ms = stopped ? Math.min(timeout, STOPPED_TIMEOUT_MS) : timeout;
     try {
-      const reply = await send(url, body, headers, { connectMs: timeout, responseMs: timeout });
+      const reply = await send(url, body, headers, { connectMs: ms, responseMs: ms });
       if (reply.status >= 200 && reply.status < 300) return { ok: true, attempts: attempt, httpStatus: reply.status, retryable: false };
-      const retryable = reply.status === 429 || reply.status >= 500;
+      // A 504 is a gateway that stopped waiting: what is behind it may have taken the post.
+      const retryable = reply.status === 429 || (reply.status >= 500 && !(o.noResend && reply.status === 504));
       last = { ok: false, attempts: attempt, httpStatus: reply.status, retryable, error: `HTTP ${reply.status}` };
       if (!retryable) return last;
       const after = retryAfterMs(reply.headers["retry-after"]);
       if (after !== null) wait = Math.max(wait, Math.min(after, MAX_RETRY_AFTER_MS));
     } catch (e) {
-      last = { ok: false, attempts: attempt, httpStatus: null, retryable: true, error: scrubUrl(errorText(e), url) };
+      last = { ok: false, attempts: attempt, httpStatus: null, retryable: !o.noResend || neverSent(e, url), error: scrubUrl(errorText(e), url) };
+      if (!last.retryable) return last;
     }
+    if (stopped) return last;
     if (attempt < WEBHOOK_ATTEMPTS) await sleep(wait);
   }
   return last;
+}
+
+/** What fetch and the sockets call a connection that was never made, so nothing was sent over it. */
+const NOT_CONNECTED = new Set(["ConnectionRefused", "ECONNREFUSED", "ENOTFOUND", "EAI_AGAIN", "ENETUNREACH", "EHOSTUNREACH", "FailedToOpenSocket"]);
+
+function neverSent(e: unknown, url: URL): boolean {
+  if (!(e instanceof TransportError) || e.phase !== "connect") return false;
+  // To this machine the transport is a socket that knows whether it connected. fetch does not (a connection that broke
+  // after the post went is "connect" too), so there only its code says it.
+  if (isLoopback(url)) return true;
+  const cause = e.cause as { code?: string; cause?: { code?: string } } | undefined;
+  return NOT_CONNECTED.has(cause?.cause?.code ?? cause?.code ?? "");
 }
 
 /** Retry-After in seconds or as an HTTP date, in ms; null when absent or unreadable. */
@@ -495,7 +525,7 @@ async function deliver(kind: "webhook" | "ping", target: Target, body: { body: s
   if (r.ok) return { status: "sent" };
   let error = r.error ?? "no answer";
   if (key !== null) for (const part of [url.origin, url.host, url.hostname]) error = error.split(part).join("…");
-  const why = r.retryable ? `gave up after ${r.attempts} attempts: ${error}` : `${error} (not retried)`;
+  const why = r.retryable ? `gave up after ${r.attempts} attempt${r.attempts === 1 ? "" : "s"}: ${error}` : `${error} (not retried)`;
   out.log(`${name}: ${why}`);
   return { status: "failed", why };
 }
@@ -551,7 +581,7 @@ function redactorFor(root: string, assetsDir: string, processEnv: Env, settings:
 }
 
 /** The secret names the project's TS asset files name (describe.ts staticSecrets), without importing them. */
-export function assetSecrets(assetsDir: string): string[] {
+function assetSecrets(assetsDir: string): string[] {
   const names = new Set<string>();
   try {
     if (!existsSync(assetsDir)) return [];

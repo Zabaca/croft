@@ -71,6 +71,7 @@ import type { ResolvedAsset, ResolvedProject } from "../../project/resolve.ts";
 import { type Project, settingsWords, stateDirProblem, warehouseExists } from "../../project/root.ts";
 import { readServeRecord } from "../../read/locate.ts";
 import { deletedByCroft } from "../../safety/trash.ts";
+import { AFTER_LOG_FILE, afterProblem } from "../../run/after.ts";
 import { type EngineChange, engineWords } from "../../run/engine-change.ts";
 import { lastGoodAt, sourceFailed, usingLastGoodOf } from "../../run/last-good.ts";
 import { editedProblem, engineChangeOf, staleReasons, type StaleView } from "../../run/staleness.ts";
@@ -151,6 +152,8 @@ export interface StatusData {
   running: RunningEntry[];
   assets: StatusAsset[];
   scheduling: Scheduling;
+  /** The last after command of an unattended run (D213), when it failed: every asset can be ok all the same. */
+  afterFailed?: { runId: string; at: string; code: string; message: string };
   serve?: { url: string; pid: number };
   /** With CROFT_ENV set: the file laid over croft.json (D214). Absent: the settings are croft.json's. */
   settings?: { env: string; file: string };
@@ -713,7 +716,8 @@ export async function collectStatus(project: Project, now: Date, o: { resolved?:
       return out;
     });
     const renamed = await renamedProblems(project, discovery.assets, catalog, resolved ? definitions : null);
-    const healthy = !missing && !rec.stale && !assets.some((a) => FAILED.has(a.status) || a.held || a.stale);
+    const after = db ? lastAfterFailure(db, project.paths.stateDir) : null;
+    const healthy = !missing && !rec.stale && !after && !assets.some((a) => FAILED.has(a.status) || a.held || a.stale);
     const recentSteps = db
       ? db.listRuns({ since: new Date(now.getTime() - 7 * DAY_MS), limit: 200 }).flatMap((r) => db.stepsFor(r.id))
       : [];
@@ -723,6 +727,7 @@ export async function collectStatus(project: Project, now: Date, o: { resolved?:
       assets,
       scheduling: schedulingJson(rec, tz),
     };
+    if (after) data.afterFailed = { ...after, at: zoned(after.at, tz)! };
     if (project.overlay) data.settings = project.overlay;
     const serve = serveOf(project.paths.stateDir);
     if (serve) data.serve = serve;
@@ -924,7 +929,16 @@ export async function runStatus(ctx: Ctx, deps: StatusDeps = {}): Promise<Comman
   const check = ctx.values.check === true;
   const unhealthy = !state.data.healthy;
   const next = statusNext(state.data.assets);
+  const after = state.data.afterFailed;
+  if (after) next.push({ command: `croft logs ${after.runId}`, reason: "the after command failed" });
   return { data: state.data, problems: [...state.problems, ...state.edited, ...state.scheduling], next, ok: true, exit: check && unhealthy ? 1 : 0 };
+}
+
+/** The latest run that ran an after command, when that command failed; null when it did not, or none has. */
+function lastAfterFailure(db: RunsDb, stateDir: string): { runId: string; at: string; code: string; message: string } | null {
+  const last = db.listRuns({ limit: 500 }).find((r) => existsSync(join(logDir(stateDir, r.id), AFTER_LOG_FILE)));
+  const p = last && afterProblem(last.summary);
+  return p ? { runId: last.id, at: last.finishedAt ?? last.startedAt, code: p.code, message: p.message } : null;
 }
 
 /** next[] of the status envelope: the failed assets' logs, a dry run for the stale ones, a run for the held ones.
@@ -1029,7 +1043,9 @@ export function nextText(n: AssetNext, tz: string, now: Date): string {
 export function formatStatus(d: StatusData, now: Date, o: { tz?: string; problems?: readonly Problem[]; root?: string; database?: string } = {}): string {
   const tz = o.tz ?? "UTC";
   const stale = o.problems?.find((p) => p.code === "SCHEDULER_STALE");
-  const tail = [...(stale ? logTailLines(stale) : []), ...readCopyLines(d, now, tz, o), ...lakeMoveLines(d, now, tz),
+  const failed = d.afterFailed;
+  const tail = [...(failed ? [`After command failed ${ago(failed.at, now)}: ${failed.message} (croft logs ${failed.runId})`] : []),
+    ...(stale ? logTailLines(stale) : []), ...readCopyLines(d, now, tz, o), ...lakeMoveLines(d, now, tz),
     ...(d.settings ? [`Settings: ${settingsWords({ overlay: d.settings })}`] : [])];
   if (d.assets.length === 0) {
     return ["No assets yet: add one to assets/ (croft new --list has templates), then croft run <asset>.", schedulingLine(d, now, tz), ...tail].join("\n");

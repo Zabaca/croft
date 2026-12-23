@@ -94,6 +94,8 @@ export interface Ctx {
   readonly isTTY: { readonly stdin: boolean; readonly stdout: boolean };
   readonly commands: readonly Command[];
   readonly startedAt: number;        // performance.now() at start
+  /** `croft run --unattended` only: aborted when a signal stops it (run/stop.ts). Its alert is sent knowing that. */
+  readonly stop?: AbortSignal | undefined;
   /** The current time; honors CROFT_NOW. */
   now(): Date;
 }

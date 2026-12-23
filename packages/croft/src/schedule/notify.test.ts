@@ -8,10 +8,11 @@ import { problem } from "../core/errors.ts";
 import type { Problem, StepResult } from "../core/types.ts";
 import { RunsDb } from "../history/runs-db.ts";
 import { ProjectEnv } from "../project/env.ts";
+import { TransportError } from "../read/http.ts";
 import type { RunSummary } from "../run/runner.ts";
 import {
   appleScriptString, desktopCommand, desktopMessage, type NotifyOptions, notifyScheduledFailure, notificationsPath, notifyLogPath,
-  type ScheduledFailure, sendWebhook, WEBHOOK_ATTEMPTS,
+  type ScheduledFailure, sendWebhook, STOPPED_TIMEOUT_MS, WEBHOOK_ATTEMPTS,
 } from "./notify.ts";
 import type { ExecOptions, ExecResult, OsRunner } from "./os.ts";
 
@@ -527,6 +528,62 @@ describe("sendWebhook", () => {
     const hook = mockHook([status(500), status(400)]);
     const r = await sendWebhook(new URL(hook.url()), "{}", { sleep: async () => {}, retryDelaysMs: [1, 1] });
     expect(r).toMatchObject({ ok: false, attempts: 2, httpStatus: 400, retryable: false });
+  });
+
+  const fast = { sleep: async () => {}, retryDelaysMs: [1, 1] } as const;
+  const URL_ = new URL("http://127.0.0.1:1/hook");
+
+  /** A transport that never gets an answer through, the given way every time. */
+  function failing(e: () => unknown) {
+    const tries: number[] = [];
+    const post: NonNullable<NotifyOptions["post"]> = async (_u, _b, _h, t) => {
+      tries.push(t.responseMs);
+      throw e();
+    };
+    return { post, tries };
+  }
+
+  test("noResend: a post that may have arrived is not sent again; one that never left is", async () => {
+    const silent = failing(() => new TransportError("response", "no reply"));
+    expect(await sendWebhook(URL_, "{}", { ...fast, post: silent.post, noResend: true })).toMatchObject({ attempts: 1, retryable: false });
+    const refused = failing(() => new TransportError("connect", "refused"));
+    expect(await sendWebhook(URL_, "{}", { ...fast, post: refused.post, noResend: true })).toMatchObject({ attempts: WEBHOOK_ATTEMPTS });
+    // fetch calls a connection that broke after the post "connect" too.
+    const away = new URL("https://hooks.example.com/x");
+    const reset = failing(() => new TransportError("connect", "lost", { code: "ECONNRESET" }));
+    expect(await sendWebhook(away, "{}", { ...fast, post: reset.post, noResend: true })).toMatchObject({ attempts: 1 });
+    const unmade = failing(() => new TransportError("connect", "unreachable", { code: "ConnectionRefused" }));
+    expect(await sendWebhook(away, "{}", { ...fast, post: unmade.post, noResend: true })).toMatchObject({ attempts: WEBHOOK_ATTEMPTS });
+    // Without it, as before.
+    expect(await sendWebhook(URL_, "{}", { ...fast, post: silent.post })).toMatchObject({ attempts: WEBHOOK_ATTEMPTS });
+  });
+
+  test("noResend: an answer that says the post was not taken is retried, a gateway's timeout is not", async () => {
+    const busy = mockHook([status(503), status(200)]);
+    expect(await sendWebhook(new URL(busy.url()), "{}", { ...fast, noResend: true })).toMatchObject({ ok: true, attempts: 2 });
+    const gateway = mockHook([status(504), status(200)]);
+    expect(await sendWebhook(new URL(gateway.url()), "{}", { ...fast, noResend: true })).toMatchObject({ ok: false, attempts: 1 });
+  });
+
+  test("stopped already: one short try", async () => {
+    const t = failing(() => new TransportError("connect", "refused"));
+    const stop = AbortSignal.abort();
+    expect(await sendWebhook(URL_, "{}", { ...fast, post: t.post, noResend: true, stop })).toMatchObject({ attempts: 1 });
+    expect(t.tries).toEqual([STOPPED_TIMEOUT_MS]);
+  });
+
+  test("stopped during a wait: the wait ends, and one more short try is all", async () => {
+    const ac = new AbortController();
+    const tries: number[] = [];
+    const post: NonNullable<NotifyOptions["post"]> = async (_u, _b, _h, t) => {
+      tries.push(t.responseMs);
+      setTimeout(() => ac.abort(), 0);
+      return { status: 503, headers: {}, body: "" };
+    };
+    // A wait of an hour: only the stop ends it, or the test's own timeout does.
+    const r = await sendWebhook(URL_, "{}", { post, retryDelaysMs: [3_600_000], noResend: true, stop: ac.signal });
+    expect(r).toMatchObject({ ok: false, attempts: 2 });
+    expect(tries).toEqual([10_000, STOPPED_TIMEOUT_MS]);
   });
 });
 

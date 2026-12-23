@@ -1176,16 +1176,23 @@ async function runSteps(o: RunnerOptions): Promise<RunOutcome> {
             : step.hold ? (step.reason.startsWith("held: ") ? step.reason : HOLD_WORDS[step.hold] ?? `held: ${step.hold}`)
             : `held: run ${leasedBy.get(asset)} holds it; it stays due`;
           skipped(step, held);
-          if (hp) problems.push({ ...hp, asset: hp.asset ?? asset, runId });
-          // A wait that follows an allowed failure: the run still says how old the data in use is.
-          if (step.hold === "retry_after" && step.spec?.allowFailure) {
-            // Only the warning is at stake: each reader checks the table in its own attempt, so a busy file here is
+          // A wait that follows an allowed failure: the run still says how old the data in use is. An unattended run
+          // says it of every source it holds, on the HTTP_WAIT itself (run/unattended.ts oldSources).
+          const waiting = step.hold === "retry_after";
+          const listed = waiting && o.unattended === true && (step.kind === "rows" || step.kind === "file");
+          let state: LoadState | undefined;
+          if (listed || (waiting && step.spec?.allowFailure)) {
+            // Only what is said is at stake: each reader checks the table in its own attempt, so a busy file here is
             // not the step's failure.
             try {
-              const state = await loadState(warehouse!, runs, asset, runSignal);
-              if (state.kind === "good") sayOldData(asset, step.file, state.loadedAt);
+              state = await loadState(warehouse!, runs, asset, runSignal);
             } catch {}
           }
+          if (hp) {
+            const at = listed ? state?.kind === "good" ? lastGoodAt(state.loadedAt, project.timezone, clock()) : { loadedAt: null, ageSeconds: null } : null;
+            problems.push({ ...hp, asset: hp.asset ?? asset, runId, ...(at ? { details: { ...hp.details, ...at } } : {}) });
+          }
+          if (step.spec?.allowFailure && state?.kind === "good") sayOldData(asset, step.file, state.loadedAt);
           // A known wait (D105) keeps the asset's table as it is, which is what its readers read anyway; every other
           // hold stops them, since the held code may change what they would read.
           return step.hold === "retry_after" ? null : `input ${asset} is ${held}`;

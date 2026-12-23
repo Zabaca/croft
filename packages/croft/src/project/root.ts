@@ -156,8 +156,8 @@ export const CONFIG_KEYS: { key: string; type: string; default: string; descript
   { key: "secretsFrom.command", type: "string[]", default: "null", description: "a command, run from the project folder without a shell, that prints the secrets the shell and .env lack as KEY=value lines, e.g. [\"sops\", \"-d\", \"--output-type\", \"dotenv\", \"secrets.enc.yaml\"] (croft docs secrets)" },
   { key: "after.command", type: "string[]", default: "null", description: "a command, run from the project folder without a shell, after each good `croft run --unattended`, e.g. [\"bun\", \"scripts/publish.ts\"] (croft docs unattended)" },
   { key: "after.timeout", type: "string", default: `"${DEFAULTS.after.timeout}"`, description: "how long the after command may take before it is stopped, e.g. \"10m\" (1 second to 24 hours)" },
-  { key: "after.secrets", type: "string[]", default: "[]", description: "the NAMES of the secrets the after command is handed; it gets no other secret croft knows of" },
-  { key: "jobs", type: "object", default: "{}", description: "named jobs for `croft run --unattended --job <name>`, each with its own \"after\" (or null for none): {\"nightly\": {\"after\": null}}" },
+  { key: "after.secrets", type: "string[]", default: "[]", description: "the NAMES of the secrets (or other variables) the after command is handed; besides them it gets only what a program needs to run (PATH, HOME and the like)" },
+  { key: "jobs", type: "object", default: "{}", description: "named jobs for `croft run --unattended --job <name>`, each with its own \"after\", or false to run nothing; a job without one uses the top-level \"after\": {\"nightly\": {\"after\": false}}" },
 ];
 
 const TOP_KEYS = ["$schema", "database", "timezone", "readCopy", "serverMode", "lake", "notify", "concurrency", "run", "http", "serve", "stateDir", "secretsFrom", "after", "jobs"];
@@ -236,7 +236,13 @@ export function parseConfig(text: string, place?: ConfigPlace, over?: { file: st
     const p = top.paths.get(path);
     return p ? { file, line: p.line, column: p.column } : { file };
   };
-  const layer = { ...top.raw };
+  let layer = { ...top.raw };
+  let under = base.raw;
+  // Each file's own, before the merge: it would take such a null for "remove the key", and run the top-level command.
+  for (const path of nullJobAfters(under)) own.push(nullJobAfter(path, base.paths.get(path)));
+  for (const path of nullJobAfters(layer)) own.push(nullJobAfter(path, at(path)));
+  under = withoutNullJobAfters(under);
+  layer = withoutNullJobAfters(layer);
   if ("timezone" in layer) {
     own.push({
       path: "timezone", ...at("timezone"),
@@ -246,18 +252,44 @@ export function parseConfig(text: string, place?: ConfigPlace, over?: { file: st
     delete layer.timezone;
   }
   const keys = CONFIG_KEYS.map((k) => k.key);
-  for (const i of unknownRemovals(base.raw, layer, keys, { "http.budgets": BUDGET_KEYS, jobs: JOB_KEYS })) own.push({ ...i, ...at(i.path) });
+  for (const i of unknownRemovals(under, layer, keys, { "http.budgets": BUDGET_KEYS, jobs: JOB_KEYS })) own.push({ ...i, ...at(i.path) });
 
   const shared = new Set<string>();
-  const merged = mergeSettings(base.raw, layer, shared);
+  const merged = mergeSettings(under, layer, shared);
   const result = validateConfig(merged, (path) => {
     const p = shared.has(path) ? undefined : top.paths.get(path);
     return p ? { ...p, file } : base.paths.get(path);
   }, place);
   // Another warehouse needs a state folder of its own: the one there would describe this one's data as the other's.
-  if (result.ok) own.push(...sharedState(base.raw, merged, file, typeof layer.stateDir === "string", at("stateDir"), place));
+  if (result.ok) own.push(...sharedState(under, merged, file, typeof layer.stateDir === "string", at("stateDir"), place));
   if (!own.length) return result;
   return { ok: false, issues: [...own, ...(result.ok ? [] : result.issues)] };
+}
+
+/** The jobs of one settings file whose "after" is null. */
+function nullJobAfters(raw: Record<string, unknown>): string[] {
+  if (!isPlainObject(raw.jobs)) return [];
+  return Object.entries(raw.jobs).filter(([, job]) => isPlainObject(job) && job.after === null).map(([name]) => joinPath(joinPath("jobs", name), "after"));
+}
+
+/** A copy without them, so they are reported once. */
+function withoutNullJobAfters<T extends Record<string, unknown>>(raw: T): T {
+  if (!nullJobAfters(raw).length) return raw;
+  const jobs = Object.entries(raw.jobs as Record<string, unknown>).map(([name, job]) => {
+    if (!isPlainObject(job) || job.after !== null) return [name, job];
+    const { after: _after, ...rest } = job;
+    return [name, rest];
+  });
+  return { ...raw, jobs: Object.fromEntries(jobs) };
+}
+
+/** null is not "run nothing": in croft.server.json it removes a key, and the job would fall back to the top-level command. */
+function nullJobAfter(path: string, where: { line?: number; column?: number; file?: string } | undefined): ConfigIssue {
+  return {
+    path, ...where,
+    message: `"${path}" cannot be null: it does not say which of two things is meant`,
+    hint: `write "after": false to run nothing for this job, or leave "after" out to use the top-level one`,
+  };
 }
 
 function sharedState(base: Record<string, unknown>, merged: Record<string, unknown>, file: string, setsStateDir: boolean, where: { file: string }, place?: ConfigPlace): ConfigIssue[] {
@@ -608,10 +640,10 @@ export function validateConfig(raw: unknown, locate: Locate = () => undefined, p
 
   // after and jobs (D213)
   const afterOf = (path: string, v: unknown): AfterConfig | null => {
-    if (v === null) return null;
+    if (v === false) return null;
     const example = '{"command": ["bun", "scripts/publish.ts"]}';
     if (!isPlainObject(v)) {
-      add(path, `"${path}" must be an object like ${example}, or null; found ${show(v)}`, `write it as ${example}`);
+      add(path, `"${path}" must be an object like ${example}, or false for none; found ${show(v)}`, `write it as ${example}`);
       return null;
     }
     unknownKeys(v, AFTER_KEYS, path);
@@ -632,16 +664,22 @@ export function validateConfig(raw: unknown, locate: Locate = () => undefined, p
     }
     return command ? { command, timeoutMs, secrets } : null;
   };
-  const after = raw.after === undefined ? null : afterOf("after", raw.after);
+  // At the top a null says what false does: no command.
+  const after = raw.after === undefined || raw.after === null ? null : afterOf("after", raw.after);
   const jobs: Record<string, JobConfig> = {};
   if (raw.jobs !== undefined) {
     for (const [name, v] of Object.entries(obj("jobs", "jobs"))) {
       const path = joinPath("jobs", name);
       if (!JOB_NAME.test(name)) add(path, `"${path}" is not a job name: use up to 64 letters, digits, "-" and "_", starting with a letter or digit`, "rename the job");
-      else if (!isPlainObject(v)) add(path, `"${path}" must be an object like {"after": null}; found ${show(v)}`, `write it as {} or {"after": …}`);
+      else if (!isPlainObject(v)) add(path, `"${path}" must be an object like {"after": false}; found ${show(v)}`, `write it as {} or {"after": …}`);
       else {
         unknownKeys(v, JOB_KEYS, path);
-        jobs[name] = v.after === undefined ? {} : { after: afterOf(joinPath(path, "after"), v.after) };
+        const own = joinPath(path, "after");
+        if (v.after === null) {
+          const { path: at, message, hint } = nullJobAfter(own, undefined);
+          add(at, message, hint);
+        }
+        jobs[name] = v.after === undefined ? {} : { after: v.after === null ? null : afterOf(own, v.after) };
       }
     }
   }

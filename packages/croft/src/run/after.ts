@@ -1,9 +1,54 @@
 // The command `croft run --unattended` runs after a good run (croft.json "after", DESIGN.md §8 "Unattended runs", D213):
 // an argv from the project folder, no shell, no input. It runs in a process group of its own, so that whatever it starts
 // is stopped with it: at its time limit, or when croft is told to stop, the group gets SIGTERM, then SIGKILL after a
-// grace. Its output comes back line by line (stdout and stderr as they arrive) for the caller to redact and show.
+// grace. Its output comes back line by line (stdout and stderr as they arrive) for the caller to redact and show, up
+// to AFTER_OUTPUT: a flood must neither fill the disk nor keep croft from its time limit.
 import { type ChildProcess, spawn } from "node:child_process";
 import { resolve } from "node:path";
+import type { Problem } from "../core/types.ts";
+
+/** The after command's output in the run's log folder. Its name starts with "_", which no asset name can. */
+export const AFTER_LOG_FILE = "_after.log";
+
+/** How much output is passed on as it comes. Past it only the last lines are, when the command ends. */
+export const AFTER_OUTPUT = { lines: 10_000, chars: 1024 * 1024 };
+const LAST_OUTPUT = { lines: 200, chars: 64 * 1024 };
+
+/** The problem a run's after command left on the run's record (runs.sqlite's summary), or null. */
+export function afterProblem(summary: unknown): Problem | null {
+  const problems = (summary as { problems?: unknown } | null | undefined)?.problems;
+  if (!Array.isArray(problems)) return null;
+  return (problems as Problem[]).find((p) => (p.code === "AFTER_FAILED" || p.code === "INTERRUPTED") && Array.isArray(p.details?.command)) ?? null;
+}
+
+function capped(onLine: (line: string) => void) {
+  let lines = 0;
+  let chars = 0;
+  let dropped = 0;
+  let kept = 0;
+  const tail: string[] = [];
+  return {
+    line(line: string): void {
+      if (lines < AFTER_OUTPUT.lines && chars + line.length <= AFTER_OUTPUT.chars) {
+        lines++;
+        chars += line.length + 1;
+        onLine(line);
+        return;
+      }
+      lines = AFTER_OUTPUT.lines; // once over, over
+      tail.push(line);
+      kept += line.length;
+      while (tail.length > LAST_OUTPUT.lines || kept > LAST_OUTPUT.chars) {
+        kept -= tail.shift()!.length;
+        dropped++;
+      }
+    },
+    end(): void {
+      if (dropped) onLine(`croft: ${dropped} lines of output left out here`);
+      for (const line of tail.splice(0)) onLine(line);
+    },
+  };
+}
 
 export interface AfterInput {
   command: readonly string[];
@@ -44,23 +89,29 @@ export async function runAfter(i: AfterInput): Promise<AfterOutcome> {
     return notStarted((e as Error).message);
   }
 
+  const output = capped(i.onLine);
+  const partial: (() => void)[] = [];
   const drained = Promise.all([child.stdout, child.stderr].map((stream) => new Promise<void>((done) => {
     if (!stream) return done();
     let held = "";
+    const rest = () => {
+      if (held) output.line(held);
+      held = "";
+    };
+    partial.push(rest);
     stream.setEncoding("utf8");
     stream.on("data", (chunk: string) => {
       const lines = (held + chunk).split("\n");
       held = lines.pop()!;
-      for (const line of lines) i.onLine(line.replace(/\r$/, ""));
+      for (const line of lines) output.line(line.replace(/\r$/, ""));
       if (held.length > MAX_LINE) {
-        i.onLine(held);
+        output.line(held);
         held = "";
       }
     });
     stream.on("error", () => {});
     stream.once("close", () => {
-      if (held) i.onLine(held);
-      held = "";
+      rest();
       done();
     });
   })));
@@ -103,6 +154,8 @@ export async function runAfter(i: AfterInput): Promise<AfterOutcome> {
     let timer: ReturnType<typeof setTimeout> | undefined;
     await Promise.race([drained, new Promise<void>((r) => (timer = setTimeout(r, DRAIN_MS)))]);
     clearTimeout(timer);
+    for (const rest of partial) rest();
+    output.end();
     child.stdout?.destroy();
     child.stderr?.destroy();
 

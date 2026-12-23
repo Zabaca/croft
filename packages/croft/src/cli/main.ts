@@ -10,6 +10,7 @@ import { isHookArgv } from "../agent/hook.ts";
 import { CODES, CroftError, EXIT, exitCodeFor, problem } from "../core/errors.ts";
 import type { Envelope, Problem } from "../core/types.ts";
 import { didYouMean } from "../project/suggest.ts";
+import { listenForStop } from "../run/stop.ts";
 import type { Command, CommandResult, OptionSpec } from "./command.ts";
 import { COMMANDS } from "./commands/index.ts";
 import { GLOBAL_OPTIONS } from "./commands/help.ts";
@@ -119,6 +120,9 @@ export async function main(argv: readonly string[], io: MainIO = {}): Promise<nu
   let cmd: Command | undefined;
   let result: CommandResult | undefined;
   let failure: { problem: Problem; exit: number } | undefined;
+  // Listening before anything runs, and until the alert is out: a run nobody watches is stopped by signals (D213).
+  const stop = name === "run" && wantsUnattended(argv) ? listenForStop() : undefined;
+  ctx.stop = stop?.signal;
   try {
     const bun = io.bunVersion ?? Bun.version;
     if (!versionAtLeast(bun, BUN_FLOOR)) {
@@ -156,7 +160,9 @@ export async function main(argv: readonly string[], io: MainIO = {}): Promise<nu
     if (isHookArgv(argv)) failure = { ...failure, exit: EXIT.FAILED };
     // An unattended run that stopped with no result: nobody reads this output, so it is alerted (D213). A run that
     // returns a result is told by the run itself (run/unattended.ts).
-    if (name === "run" && wantsUnattended(argv)) await alertStopped(ctx, argv, failure);
+    if (stop) await alertStopped(ctx, argv, failure);
+  } finally {
+    stop?.dispose();
   }
 
   try {

@@ -15,15 +15,15 @@ a destructive step, or a paid transform past its cost guard, fails the run (and 
 
   "notify": {"webhookSecret": "ALERT_URL", "webhookFormat": "text", "pingSecret": "PING_URL"},
   "after": {"command": ["bun", "scripts/publish.ts"], "timeout": "10m", "secrets": ["DEPLOY_TOKEN"]},
-  "jobs": {"nightly": {}, "hourly": {"after": null}}
+  "jobs": {"nightly": {}, "hourly": {"after": false}}
 
 Addresses that carry a token are secrets: the value of ALERT_URL comes from .env, the shell or secretsFrom (croft docs
 secrets), and croft never prints it. notify.webhook still takes an address written in croft.json. Without these keys an
 unattended run sends nothing and runs nothing after.
 
-On a server, croft.server.json (CROFT_ENV=server, croft docs config) may hold its own addresses, "after" and "jobs". There
-null removes a key, as everywhere in that file: "after": null turns croft.json's command off, while
-"jobs": {"x": {"after": null}} only removes that job's own entry, which leaves it the command above it.
+On a server, croft.server.json (CROFT_ENV=server, croft docs config) may hold its own addresses, "after" and "jobs". To
+run nothing there, write "after": false, at the top or for a job. A job's "after": null is refused in both files: it
+reads as "nothing", but removing a key would run the top-level command.
 
 ## The alert
 
@@ -31,17 +31,27 @@ One per run that was not good, also when it stopped before it had a run id: a cr
 missing secret, an unreachable lake, a lock that stayed busy, a flag croft refuses. A good run with every source up
 sends none.
 
-A good run that went on with older data, because an allowFailure source was down (croft docs SOURCE_FAILED), posts one
-notice instead, to the same address. It is not an alert: the run succeeded, pinged and ran "after". Its title begins
+A good run that went on with older data posts one notice instead: an allowFailure source was down (croft docs
+SOURCE_FAILED), or a source, with or without allowFailure, is held for a long Retry-After or a spent request budget
+(croft docs HTTP_WAIT). It goes to the same address. It is not an alert: the run succeeded, pinged and ran "after". Its title begins
 "croft OK, old data:" (an alert's begins "croft:"), and its line says which source is old and since when. In JSON,
 "outcome" is "old_data" (an alert's is "failed") and "oldSources" is [{"asset", "loadedAt", "ageSeconds"}]. croft does
 not remember that it told you: while the source stays down, every run posts it again.
 
-- "webhookFormat": "json" (the default) posts what croft run --json prints, with "text" (one line), "title",
-  "project" and, with --job, "job". data.runId is null when there was no run.
+- "webhookFormat": "json" (the default) posts what croft run --json prints, with "text" (one line), "project" and,
+  with --job, "job". data.runId is null when there was no run.
 - "webhookFormat": "text" posts the title and one line of message as plain text, for services such as ntfy.
-- Up to 3 tries of 10 s each. One that cannot be sent is said on stderr and in .croft/logs/notify.log; the run keeps its
-  own exit code.
+- A post that may have arrived is never sent twice. It gets 10 s; only one that could not connect, or was answered 429
+  or 5xx (not 504), is tried again, up to 3 times. One that cannot be sent is said on stderr and in
+  .croft/logs/notify.log; the run keeps its own exit code.
+
+## Stopping
+
+On Ctrl-C, SIGTERM or SIGHUP the run is stopped, recorded and alerted, and exits 130. A service manager that signals the
+whole process group is fine: repeats are ignored, and only a second Ctrl-C two seconds or more after the first signal
+ends croft at once, with no alert. After a stop a post gets one try of 5 s, so croft is done well within a 30 s stop
+grace (a secretsFrom command that must run for the address adds its own time). After SIGKILL nothing is sent, and a
+running after command is left running.
 
 ## The ping
 
@@ -52,24 +62,39 @@ never started, the job was killed, croft.json cannot be read as JSON, or the add
 ## The after command
 
 One command, run from the project folder without a shell (name a script for anything longer), after a good run: exit 0,
-which includes a run that went on without an allowFailure source. It runs with no lock held, so it may read the data
-(croft query). It is told:
+which includes a run that went on with older data. It runs with no lock held, so it may read the data (croft query). It
+is told:
 
   CROFT_RUN_ID         the run
   CROFT_JOB            --job's name, when there is one
   CROFT_OLD_SOURCES    JSON: [{"asset", "loadedAt", "ageSeconds"}] of the sources that are old; [] when none
 
-Check CROFT_OLD_SOURCES before publishing what must not be old.
+Old are the allowFailure sources that failed and every source the run held (HTTP_WAIT). loadedAt and ageSeconds are
+null when no whole load is on record: the table is missing, or holds none or only part of one. A source the run did not
+select is not listed. Check CROFT_OLD_SOURCES before publishing what must not be old.
 
-It gets the environment croft was started with, less every secret croft knows the name of (the lake's logins and keys,
-the alert addresses, what assets declare, .env's names); after.secrets lists the ones it is handed. A bun script loads
-the project's .env by itself: add --no-env-file to the command to stop that.
+### What it is handed
+
+Not croft's environment. It gets what a program needs to run (PATH, HOME, USER, SHELL, the locale, TZ, TMPDIR, the XDG
+folders, SSL_CERT_FILE and the like), CROFT_ENV, CROFT_HOME and the extension settings, and the names after.secrets
+lists, read from the shell, .env or secretsFrom. So a key croft cannot know by name (the one that opens your secret
+store, such as SOPS_AGE_KEY, or a CI token) does not reach it unless you list it. List any other variable it needs the
+same way (HTTPS_PROXY behind a proxy; a shared lake's reader logins if it runs croft query), or set a plain one in the
+command: ["env", "NODE_ENV=production", "bun", "scripts/publish.ts"].
+
+This is no sandbox: it runs as you, in your folder, and can read the files there, and a bun script loads the project's
+.env by itself. Add --no-env-file to the command to stop that.
+
+### How it ends
 
 It has 30 minutes (after.timeout). Past that, or on Ctrl-C or SIGTERM, it is stopped with everything it started. One
 that fails makes the run not good (AFTER_FAILED): the data stays, exit 1, an alert, no ping, no retry.
 
---job <name> takes the "after" of jobs.<name> in place of croft.json's (null: none). --no-after runs none, for a run
-you start by hand.
+Its output is on stderr and in .croft/logs/<runId>/_after.log, never in the alert. croft logs <runId> shows it after the
+steps, and croft status says when the last one failed. Past 10,000 lines or 1 MB only the last lines are kept.
+
+--job <name> takes the "after" of jobs.<name> in place of the top-level one; a job without "after" uses that one.
+"after": false runs nothing, at the top or for a job. --no-after runs none, for a run you start by hand.
 
 ## A cron line
 

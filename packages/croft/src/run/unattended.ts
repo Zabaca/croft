@@ -15,25 +15,18 @@
 import { appendFileSync, mkdirSync } from "node:fs";
 import { join, relative } from "node:path";
 import type { CommandResult, Ctx, OptionValues } from "../cli/command.ts";
-import { LAUNCH_ENV } from "../cli/launcher.ts";
 import { CroftError, exitCodeFor, problem } from "../core/errors.ts";
 import type { Problem } from "../core/types.ts";
 import { logDir } from "../history/logs.ts";
 import { RunsDb } from "../history/runs-db.ts";
-import { commandText, NOT_PASSED, type ProjectEnv } from "../project/env.ts";
-import { lakeSecretNames } from "../project/lake-config.ts";
+import { commandText, type ProjectEnv } from "../project/env.ts";
 import { type AfterConfig, afterSecretNames, alertSecretNames, findRoot, looseAlertSettings, type Project } from "../project/root.ts";
 import { didYouMean } from "../project/suggest.ts";
-import { CONFIRM_GRANT_ENV } from "../safety/confirm.ts";
-import { assetSecrets, type Delivery, failuresOf, type NotifyOptions, notifyScheduledFailure, type OldSource, sendPing } from "../schedule/notify.ts";
-import { type AfterOutcome, runAfter } from "./after.ts";
+import { TICK_PASS_ENV } from "../schedule/user-tick.ts";
+import { type Delivery, failuresOf, type NotifyOptions, notifyScheduledFailure, type OldSource, sendPing } from "../schedule/notify.ts";
+import { AFTER_LOG_FILE, type AfterOutcome, runAfter } from "./after.ts";
 import { redactValue } from "./redact.ts";
 import type { RunData, RunSummary } from "./runner.ts";
-
-export const AFTER_LOG_FILE = "_after.log";
-
-/** A run stopped by a signal is being killed: one short try, then one more. */
-const STOPPED_SEND = { timeoutMs: 5_000, retryDelaysMs: [500, 1_000] } as const;
 
 /** The flags an unattended run does not take. */
 function checkFlags(v: OptionValues): void {
@@ -61,7 +54,8 @@ function jobName(project: Project, value: OptionValues[string]): string | null {
   });
 }
 
-/** Run `body`, the run itself, as an unattended run: signals stop it and the after command alike, and its end is told. */
+/** Run `body`, the run itself, as an unattended run: a signal (ctx.stop) stops it and the after command alike, and its
+ *  end is told. */
 export async function runUnattended(ctx: Ctx, body: (signal: AbortSignal) => Promise<CommandResult<RunData>>): Promise<CommandResult<RunData>> {
   checkFlags(ctx.values);
   const project = ctx.project;
@@ -69,23 +63,9 @@ export async function runUnattended(ctx: Ctx, body: (signal: AbortSignal) => Pro
   // Declared before anything runs: whatever a run prints or records never holds an address or what "after" is handed.
   ctx.env.declare([...alertSecretNames(project.config), ...afterSecretNames(project.config)]);
 
-  const ac = new AbortController();
-  let signals = 0;
-  const onSignal = (sig: NodeJS.Signals) => {
-    if (++signals > 1) process.exit(130); // a second signal does not wait for cleanup
-    ac.abort(new CroftError("INTERRUPTED", {
-      message: `the run was stopped by ${sig}`,
-      hint: "steps that had not committed saved nothing and their cursors did not move; run again to finish",
-    }));
-  };
-  const listened = ["SIGINT", "SIGTERM", "SIGHUP"] as const;
-  for (const s of listened) process.on(s, onSignal);
-  try {
-    const result = await body(ac.signal);
-    return await finish(ctx, project, result, { job, noAfter: ctx.values["no-after"] === true, signal: ac.signal });
-  } finally {
-    for (const s of listened) process.off(s, onSignal);
-  }
+  const signal = ctx.stop ?? new AbortController().signal;
+  const result = await body(signal);
+  return finish(ctx, project, result, { job, noAfter: ctx.values["no-after"] === true, signal });
 }
 
 async function finish(ctx: Ctx, project: Project, result: CommandResult<RunData>,
@@ -104,7 +84,7 @@ async function finish(ctx: Ctx, project: Project, result: CommandResult<RunData>
     ranAfter = good();
   }
 
-  const send: NotifyOptions = { env, processEnv: ctx.processEnv, ...(o.signal.aborted ? STOPPED_SEND : {}) };
+  const send: NotifyOptions = { env, processEnv: ctx.processEnv, noResend: true, stop: o.signal };
   if (good() && project.config.notify.pingSecret !== null) {
     said(await sendPing(project.root, out.data.runId, send), "ping", say);
   }
@@ -149,14 +129,13 @@ async function afterCommand(ctx: Ctx, project: Project, run: RunSummary, after: 
 
   o.say(`running the after command: ${shown}`);
   const started = Date.now();
-  const made = afterEnv(project, env, ctx.processEnv, after);
+  const made = afterEnv(env, ctx.processEnv, after);
   let outcome: AfterOutcome;
   if (typeof made === "string") {
     outcome = { ok: false, reason: "not_started", what: `could not start: ${made}` };
   } else {
     made.CROFT_RUN_ID = runId;
     if (o.job !== null) made.CROFT_JOB = o.job;
-    else delete made.CROFT_JOB;
     made.CROFT_OLD_SOURCES = JSON.stringify(oldSources(run));
     outcome = await runAfter({
       command: after.command, cwd: project.root, env: made, timeoutMs: after.timeoutMs, signal: o.signal,
@@ -168,6 +147,8 @@ async function afterCommand(ctx: Ctx, project: Project, run: RunSummary, after: 
     });
   }
   if (outcome.ok) {
+    // Written too, so that a command that printed nothing is still on record as the last one (croft status).
+    write("croft: the after command finished");
     o.say(`the after command finished (${((Date.now() - started) / 1000).toFixed(1)} s)`);
     return run;
   }
@@ -201,36 +182,39 @@ async function afterCommand(ctx: Ctx, project: Project, run: RunSummary, after: 
   return failed;
 }
 
-/** The sources the run went on without, and how old the data in their place is (CROFT_OLD_SOURCES). */
+/** The sources the run went on without, and how old the data in their place is (CROFT_OLD_SOURCES): those that failed
+ *  and may, and those it held for HTTP_WAIT, whether or not they may fail. A source the run did not take is not one. */
 export function oldSources(run: Pick<RunSummary, "data" | "problems">): OldSource[] {
   const out = new Map<string, OldSource>();
   for (const s of run.data.steps) {
     if (s.usingLastGood) out.set(s.asset, { asset: s.asset, ...s.usingLastGood });
   }
-  // A run that built from an ingest it did not load says so as a warning alone.
+  // A run that built from an ingest it did not load says so as a warning alone: SOURCE_FAILED for one that failed
+  // before, HTTP_WAIT for one it held (runner.ts puts the load's date on it).
   for (const p of run.problems) {
+    if ((p.code !== "SOURCE_FAILED" && p.code !== "HTTP_WAIT") || !p.asset || out.has(p.asset)) continue;
     const { loadedAt, ageSeconds } = p.details ?? {};
-    if (p.code !== "SOURCE_FAILED" || !p.asset || out.has(p.asset) || typeof loadedAt !== "string" || typeof ageSeconds !== "number") continue;
-    out.set(p.asset, { asset: p.asset, loadedAt, ageSeconds });
+    if (typeof loadedAt === "string" && typeof ageSeconds === "number") out.set(p.asset, { asset: p.asset, loadedAt, ageSeconds });
+    else if (p.code === "HTTP_WAIT" && loadedAt === null) out.set(p.asset, { asset: p.asset, loadedAt: null, ageSeconds: null });
   }
   return [...out.values()];
 }
 
+/** What of croft's environment the after command is handed: what a program needs to run at all, and what a croft it
+ *  starts needs to read the same project. */
+const AFTER_PASS_ENV = [
+  "HOME", "PATH", "LANG", "LC_ALL", "LC_CTYPE", "SHELL", "TERM", "NO_COLOR", "XDG_CONFIG_HOME", "XDG_DATA_HOME",
+  "SSL_CERT_FILE", "SSL_CERT_DIR", "NODE_EXTRA_CA_CERTS", "CROFT_ENV", "CROFT_HOME", ...TICK_PASS_ENV,
+];
+
 /**
- * The after command's environment: the one croft was started with, less every secret croft knows the name of (the
- * lake's logins and keys, the alert addresses, the assets' secrets, .env's names) and croft's own variables that mean
- * something only to this process; plus the ones after.secrets lists, from wherever croft reads them. So a publish
- * script gets a credential because croft.json says so, never because a run needed it. A string: why it cannot be made.
+ * The after command's environment: AFTER_PASS_ENV, and the names after.secrets lists, from wherever croft reads them.
+ * Nothing else of croft's own is passed, so a credential croft cannot know by name (a key that opens the secret store,
+ * a CI token) stays out, and a publish script gets one because croft.json says so. A string: why it cannot be made.
  */
-function afterEnv(project: Project, env: ProjectEnv, processEnv: Record<string, string | undefined>, after: AfterConfig): Record<string, string> | string {
-  const { config } = project;
-  const hidden = new Set<string>([
-    ...NOT_PASSED, CONFIRM_GRANT_ENV, ...Object.values(LAUNCH_ENV), ...env.toJSON().names,
-    ...(config.lake ? lakeSecretNames(config.lake) : []), ...(config.idleLake ? lakeSecretNames(config.idleLake) : []),
-    ...alertSecretNames(config), ...afterSecretNames(config), ...assetSecrets(project.paths.assetsDir),
-  ]);
+function afterEnv(env: ProjectEnv, processEnv: Record<string, string | undefined>, after: AfterConfig): Record<string, string> | string {
   const out: Record<string, string> = {};
-  for (const [k, v] of Object.entries(processEnv)) if (v !== undefined && !hidden.has(k)) out[k] = v;
+  for (const k of AFTER_PASS_ENV) if (processEnv[k] !== undefined) out[k] = processEnv[k]!;
   env.declare(after.secrets);
   for (const name of after.secrets) {
     let found: { value: string } | null;
@@ -265,7 +249,7 @@ export async function alertUnattendedStop(ctx: Ctx, failure: Problem, exit: numb
     const job = at >= 0 ? ctx.argv[at + 1] ?? null : ctx.argv.find((a) => a.startsWith("--job="))?.slice("--job=".length) ?? null;
     const d = await notifyScheduledFailure(root, {
       project: root, runId: null, failed: [], scheduled: false, unattended: { job }, problems: [failure], exit,
-    }, { ...(env ? { env } : {}), processEnv: ctx.processEnv, ...(failure.code === "INTERRUPTED" ? STOPPED_SEND : {}) });
+    }, { ...(env ? { env } : {}), processEnv: ctx.processEnv, noResend: true, stop: ctx.stop });
     said(d, "alert", say);
     if (d.status === "none") say(looseAlertSettings(root, ctx.processEnv) === null ? "croft.json cannot be read as JSON, so there is no address to alert" : NOBODY);
   } catch (e) {
