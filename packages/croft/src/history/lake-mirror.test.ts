@@ -212,7 +212,11 @@ describe("a lake project on a machine that starts empty", () => {
       const warning = offline.json.problems.find((p: any) => p.message.startsWith("the lake could not be read"));
       expect(warning).toMatchObject({ severity: "warning", code: "LAKE_ATTACH_FAILED" });
       expect((await croft(a, "run", "--dry-run")).exit).toBe(0);
-      expect((await croft(a, "run", "--foreground")).exit).not.toBe(0);
+      // The run fails as it always has, with a record of its own and a failed step for each asset.
+      const failed = await croft(a, "run", "--foreground");
+      expect(failed.exit).not.toBe(0);
+      expect(failed.json.data.runId).toBeDefined();
+      expect(failed.json.data.steps.map((s: any) => s.status)).toContain("failed");
     } finally {
       if (!stopped) proxy.stop();
     }

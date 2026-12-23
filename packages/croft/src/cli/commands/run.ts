@@ -96,9 +96,12 @@ interface PlanFlags { selectors: readonly string[]; only: boolean; upstream: boo
 
 /** The run's plan, from the catalog mirror in runs.sqlite (never the warehouse). A run by hand holds what is inside
  *  a known wait (D105). */
-async function planFor(project: Project, env: () => ProjectEnv, f: PlanFlags, now: Date, o: { fill: boolean }): Promise<RunPlan> {
-  // A lake project plans from what any machine built (history/lake-mirror.ts): the mirror is filled first.
-  if (o.fill) await fillMirror(project, env, { writes: true });
+async function planFor(project: Project, env: () => ProjectEnv, f: PlanFlags, now: Date,
+  o: { fill: boolean; unread: (p: Problem) => void }): Promise<RunPlan> {
+  // A lake project plans from what any machine built (history/lake-mirror.ts): the mirror is filled first. When the
+  // lake cannot be read, the run itself fails on it and says why.
+  const memory = o.fill ? await fillMirror(project, env, { writes: true }) : null;
+  if (memory?.problem) o.unread(memory.problem);
   if (f.due) return duePlan(project, f.selectors, f.due.now);
   const catalog = readMirror(project.paths.stateDir);
   return planRun({
@@ -257,10 +260,16 @@ export const run: CommandImpl<RunData | DryRunData> = {
       }
     }
 
+    // A run that succeeds although the lake could not be read for its plan says so.
+    let unread: Problem | undefined;
+    const note = (p: Problem) => { unread = p; };
+    const said = <T extends { exit?: number; problems: Problem[] }>(r: T): T =>
+      (unread && !r.exit ? { ...r, problems: [...r.problems, unread] } : r);
+
     let planned: RunPlan | undefined;
     if (!foreground) {
       // Report usage problems here, at once, rather than from a child nobody is watching.
-      const plan = planned = await planFor(project, () => ctx.env, flags, ctx.now(), { fill: true });
+      const plan = planned = await planFor(project, () => ctx.env, flags, ctx.now(), { fill: true, unread: note });
       checkRunFlags(plan, { selectors, ...(from !== undefined ? { from } : {}), allowShrink, rebuild, ...(confirmToken !== undefined ? { confirmToken } : {}) });
       const willRun = plan.steps.some((s) => s.action !== "skip" && !s.hold && loadErrors(s).length === 0);
       if (willRun) {
@@ -279,7 +288,7 @@ export const run: CommandImpl<RunData | DryRunData> = {
         });
         if (res.kind === "not_started") throw croftFrom(res.problem);
         if (confirmToken !== undefined) settleConfirmation(ctx, confirmToken, res.summary);
-        return toResult(res.summary);
+        return said(toResult(res.summary));
       }
     }
 
@@ -289,7 +298,7 @@ export const run: CommandImpl<RunData | DryRunData> = {
     let plan: RunPlan;
     try {
       // A detached child of a run by hand: its parent filled the mirror a moment ago.
-      plan = planned ?? await planFor(project, () => ctx.env, flags, ctx.now(), { fill: due || !detachedChild });
+      plan = planned ?? await planFor(project, () => ctx.env, flags, ctx.now(), { fill: due || !detachedChild, unread: note });
     } catch (e) {
       if (detachedChild && runIdFlag !== undefined) {
         const err = croftError(e) ?? new CroftError("INTERNAL_ERROR", { message: String(e), hint: "report this croft bug" });
@@ -330,7 +339,7 @@ export const run: CommandImpl<RunData | DryRunData> = {
       if (confirmToken !== undefined) settleConfirmation(ctx, confirmToken, out);
       // Nothing due is not an empty project: the template hint of an empty run does not apply.
       if (due && out.data.steps.length === 0) out.next = out.next.filter((n) => n.command !== "croft new --list");
-      return toResult(out);
+      return said(toResult(out));
     } finally {
       process.off("SIGINT", onSignal);
       process.off("SIGTERM", onSignal);

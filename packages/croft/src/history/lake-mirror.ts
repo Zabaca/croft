@@ -12,6 +12,8 @@
 // record.
 //
 // A caller places the call, after whatever it must do first and before it plans; nothing reading the mirror fills it.
+// It never fails the command: a lake that cannot be read is a warning, and a command that needs the lake opens it next
+// and fails there as it always has (a run with its record and a failed step for each asset).
 //
 // Commands that must load without the DuckDB binding import this file, so the catalog (and DuckDB with it) is
 // imported only once a project is known to have a lake.
@@ -30,16 +32,13 @@ export interface MirrorFill {
   /** Whether the mirror now says what the lake said a moment ago. False in a file project, and when the lake could
    *  not be read. */
   filled: boolean;
-  /** Why the lake could not be read (a warning): the mirror is what this machine last saw. */
+  /** Why the lake could not be read, as a warning: the mirror is what this machine last saw. */
   problem?: Problem;
 }
 
 export interface FillOptions {
-  /**
-   * The command writes the warehouse (a run, a delete, a rename): it cannot do its work without the lake, so a lake
-   * that cannot be read is its error, and where the reader's login does not work it reads with the writer's.
-   * Otherwise (status, a dry run) the command goes on with the mirror as it is, and says so.
-   */
+  /** The command writes the warehouse (a run, a rename): where the reader's login does not work, it reads with the
+   *  writer's, which the command needs anyway. */
   writes?: boolean;
   /** A warehouse the command has open already, so that the lake is attached once. It is left open. */
   warehouse?: DuckWarehouse;
@@ -63,7 +62,7 @@ export async function fillMirror(project: Project, env: () => ProjectEnv, o: Fil
     apply(catalog, stateDir, entries, startedAt);
     return { filled: true };
   } catch (e) {
-    if (o.writes || !(e instanceof CroftError)) throw e;
+    if (!(e instanceof CroftError)) throw e;
     return { filled: false, problem: staleProblem(e.problem) };
   }
 }
