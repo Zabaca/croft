@@ -239,16 +239,34 @@ function sharedState(base: Record<string, unknown>, merged: Record<string, unkno
   const root = place?.root ?? "/project";
   const path = (v: string) => resolve(root, expandHome(v, place?.home ?? homedir()));
   const changed = otherWarehouse(base, merged, DEFAULTS.database, path);
-  const stateDir = (c: Record<string, unknown>) => path(typeof c.stateDir === "string" && c.stateDir ? c.stateDir : ".croft");
-  if (!changed.length || stateDir(base) !== stateDir(merged)) return [];
+  const written = (c: Record<string, unknown>) => (typeof c.stateDir === "string" && c.stateDir ? c.stateDir : ".croft");
+  const theirs = path(written(base));
+  const mine = path(written(merged));
+  // Under .croft/ is locationIssues' to refuse; this is the folder croft.json moved the state to.
+  const use = stateUseHolding(mine, theirs);
+  if (use) return [{ path: "stateDir", ...where, message: inStateUse(written(merged), use), hint: `name a folder of its own, such as "${written(base).replace(/\/+$/, "")}/env/${file.split(".")[1]}"` }];
+  if (!changed.length || theirs !== mine) return [];
   const names = changed.map((n) => `"${n}"`).join(" and ");
-  const own = `${typeof base.stateDir === "string" && base.stateDir ? base.stateDir.replace(/\/+$/, "") : ".croft"}/${file.split(".")[1]}`;
+  const own = `${written(base).replace(/\/+$/, "")}/env/${file.split(".")[1]}`;
   return [{
     path: "stateDir", ...where,
     message: `${file} changes ${names}, so it names another warehouse than ${CONFIG_FILE}, and it keeps the same state folder: the run history in it would describe one warehouse's data as the other's, and a run could skip what was never built`,
-    hint: `give it a state folder of its own: add "stateDir": "${own}" to ${file}`,
+    hint: `give it a state folder of its own: add "stateDir": "${own}" to ${file}. A machine that has already run with these settings moves its state folder there first, or it starts as "never run" (croft docs config)`,
   }];
 }
+
+/** What croft makes, empties or deletes inside a state folder: a state folder put in one of these would go with it (`croft rename`
+ *  deletes preview/ whole). env/ is not one: it is where the state folders of other environments go. */
+const STATE_USES = ["backups", "lake-backups", "lake-secrets", "lake-write.lock", "logs", "move", "preview", "readers-secrets", "serve-keys.lock", "staging", "trash", "types", "write-intent.d"];
+
+/** The folder of croft's own, inside the state folder `state`, that `dir` is or is in; null when it is in none. */
+function stateUseHolding(dir: string, state: string): string | null {
+  const [first] = relative(state, dir).split(sep);
+  // Any case: the file systems of macOS and Windows take Preview for preview.
+  return first && STATE_USES.includes(first.toLowerCase()) ? join(state, first) : null;
+}
+
+const inStateUse = (stateDir: string, use: string): string => `"stateDir" is ${show(stateDir)}, in ${use}, a folder croft uses for something else and may empty or delete`;
 
 /**
  * The `lake` block every project gets under croft's own test harness when CROFT_TEST_LAKE=local is set (together with CROFT_TEST_HARNESS=1, which
@@ -548,6 +566,7 @@ function locationIssues(database: string, stateDir: string | null, place: Config
   const fixState = 'remove "stateDir" to use .croft/ in the project folder, or name a folder of its own such as "~/.local/share/croft/<project>/.croft"';
   if (stateDir !== null) {
     const found = `"stateDir" is ${show(stateDir)}`;
+    const use = stateUseHolding(state, real(join(place.root, ".croft")));
     const folder = folders.find(([, f]) => inside(state, f) || inside(f, state));
     if (inside(root, state)) {
       out.push({ path: "stateDir", message: `${found}, which is or holds the project folder; SQL could then read .env and the warehouse file`, hint: fixState });
@@ -555,6 +574,8 @@ function locationIssues(database: string, stateDir: string | null, place: Config
       out.push({ path: "stateDir", message: `${found}, which is or holds your home folder; SQL could then read every file in it`, hint: fixState });
     } else if (folder) {
       out.push({ path: "stateDir", message: `${found}, which overlaps the project's ${folder[0]} folder; croft query could then read serve.json (the serve token) and runs.sqlite`, hint: fixState });
+    } else if (use) {
+      out.push({ path: "stateDir", message: inStateUse(stateDir, use), hint: fixState });
     } else if (inside(db, state)) {
       out.push({ path: "stateDir", message: `${found}, a state folder that is or holds the database ${show(database)}; SQL assets may read the state folder but must never reach the warehouse file`, hint: "keep the database outside the state folder" });
     }

@@ -40,6 +40,8 @@ export interface MaintenanceState {
   running: (ProcessIdentity & { at: string }) | null;
   /** When the scheduler's tick started a pass that has not yet claimed the lake: the next tick leaves it be for a few minutes. */
   spawnedAt: string | null;
+  /** The bucket folder a pass has written the lake's marker into (db/modes.ts), so that the next pass does not write it again. */
+  marked?: string;
 }
 
 export function readState(runs: Pick<RunsDb, "getSetting">): MaintenanceState | null {
@@ -47,7 +49,7 @@ export function readState(runs: Pick<RunsDb, "getSetting">): MaintenanceState | 
   if (!v || typeof v.baselineAt !== "string") return null;
   return {
     baselineAt: v.baselineAt, lastAttemptAt: v.lastAttemptAt ?? null, lastOkAt: v.lastOkAt ?? null, last: v.last ?? null, lastError: v.lastError ?? null,
-    running: v.running ?? null, spawnedAt: v.spawnedAt ?? null,
+    running: v.running ?? null, spawnedAt: v.spawnedAt ?? null, ...(typeof v.marked === "string" ? { marked: v.marked } : {}),
   };
 }
 

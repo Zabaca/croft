@@ -203,7 +203,7 @@ describe("another warehouse takes another state folder", () => {
   const shared = (base: unknown, over: unknown): string => {
     const { error } = refused(project(base, over));
     expect(error.problem.message).toContain("names another warehouse than croft.json, and it keeps the same state folder");
-    expect(error.problem.hint).toContain('"stateDir": ".croft/server"');
+    expect(error.problem.hint).toContain('"stateDir": ".croft/env/server"');
     expect(error.problem.file).toBe("croft.server.json");
     return error.problem.message;
   };
@@ -232,6 +232,37 @@ describe("another warehouse takes another state folder", () => {
     expect(load(BASE, { lake: host }).lake).toMatchObject({ catalog: { host: "postgres.internal" } });
     expect(load(BASE, { lake: { bucket: { endpoint: "store.internal", folder: "croft/orders" } } }).lake).toBeTruthy();
     expect(shared(BASE, { lake: { ...host, bucket: { endpoint: "store.internal" } } })).toContain('"lake.catalog.host" and "lake.bucket.endpoint"');
+  });
+});
+
+describe("a state folder is never in a folder croft uses for something else", () => {
+  const uses = (root: string, env: Record<string, string>) => {
+    const { error } = refused(root, env);
+    expect(error.problem.message).toContain("a folder croft uses for something else");
+    return error.problem;
+  };
+
+  test("the folder suggested to an environment named like one of them is not one", () => {
+    const root = project({ timezone: "UTC" }, { database: "other.duckdb" }, "croft.preview.json");
+    expect(refused(root, { CROFT_ENV: "preview" }).error.problem.hint).toContain('"stateDir": ".croft/env/preview"');
+    writeFileSync(join(root, "croft.preview.json"), JSON.stringify({ database: "other.duckdb", stateDir: ".croft/env/preview" }));
+    expect(loadProject({ root, env: { CROFT_ENV: "preview" } }).paths.stateDir).toBe(join(root, ".croft/env/preview"));
+  });
+
+  test("in croft.json or in the file over it", () => {
+    for (const stateDir of [".croft/preview", "./.croft/Trash/", ".croft/staging/server", ".croft/logs", ".croft/types"]) {
+      expect(uses(project({ timezone: "UTC", stateDir }), {}).file).toBe("croft.json");
+      expect(uses(project({ timezone: "UTC" }, { stateDir }), SERVER).file).toBe("croft.server.json");
+    }
+    expect(load({ timezone: "UTC" }, { stateDir: ".croft/previews" }).stateDir).toBe(".croft/previews");
+  });
+
+  test("nor in one of the folder croft.json moved its state to, whether or not the warehouse differs", () => {
+    for (const over of [{ stateDir: "state/preview" }, { database: "other.duckdb", stateDir: "state/preview" }]) {
+      const problem = uses(project({ timezone: "UTC", stateDir: "state" }, over), SERVER);
+      expect(problem.hint).toContain('"state/env/server"');
+    }
+    expect(load({ timezone: "UTC", stateDir: "state" }, { stateDir: "state/env/server" }).stateDir).toBe("state/env/server");
   });
 });
 

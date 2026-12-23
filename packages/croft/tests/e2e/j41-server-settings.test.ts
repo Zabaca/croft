@@ -5,9 +5,10 @@
 //   b. what is refused under CROFT_ENV: a missing file, move-to-lake, and a scheduler job that would not pass it on;
 //   c. a lake project: each environment reaches its own lake (its own catalog database and bucket folder);
 //   d. another catalog database over the same bucket folder makes no lake there, so neither side's orphan cleanup can
-//      delete the other's files; a creation that failed is tried again; a move refuses a used folder before it starts.
+//      delete the other's files; a creation that failed is tried again; a move refuses a used folder before it starts; a lake
+//      without its marker gets it from a maintenance pass; a key that may not list is told so.
 import { afterAll, describe, expect, test } from "bun:test";
-import { existsSync, mkdirSync, readdirSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { lakeRigReady } from "../../src/db/lake-testkit.ts";
 import { cleanupAll, fileOnly, initProject, LAKE, lakeRig, type Project, show, tempDir } from "./harness.ts";
@@ -159,7 +160,7 @@ describe("journey 41: one bucket folder, one lake", () => {
     await run(p, here);
     const stored = files(laptop.files);
     expect(stored.length).toBeGreaterThan(0);
-    p.write("croft.server.json", JSON.stringify({ stateDir: ".croft/server", lake: { catalog: { database } } }));
+    p.write("croft.server.json", JSON.stringify({ stateDir: ".croft/env/server", lake: { catalog: { database } } }));
 
     const server = await p.json(["run"], there);
     await cleanOrphans(p, there);
@@ -178,12 +179,58 @@ describe("journey 41: one bucket folder, one lake", () => {
     const { p, laptop, database } = await laptopLake(1);
     await run(p, here);
     expect(files(laptop.files)).toEqual([]);
-    p.write("croft.server.json", JSON.stringify({ stateDir: ".croft/server", lake: { catalog: { database } } }));
+    p.write("croft.server.json", JSON.stringify({ stateDir: ".croft/env/server", lake: { catalog: { database } } }));
     const server = await p.json(["run"], there);
     expect(server.code).not.toBe(0);
     expect(JSON.stringify(server.json)).toContain("LAKE_CATALOG_MISMATCH");
     await run(p, here);
     expect((await cleanOrphans(p, here)).json.data.orphans.files).toEqual([]);
+  }, 240_000);
+
+  // As a lake made before croft wrote the marker is, or one whose creation stopped between the catalog and the marker.
+  lakes("a lake without its marker gets it from a maintenance pass, and from nothing else", async () => {
+    const { p, laptop, database } = await laptopLake(1);
+    await run(p, here);
+    const marker = join(laptop.files, "croft-lake.txt");
+    rmSync(marker);
+    await run(p, here);
+    expect(existsSync(marker)).toBe(false);
+
+    const maintained = await p.json(["maintain"], here);
+    if (maintained.code !== 0) throw new Error(show(maintained));
+    expect(existsSync(marker)).toBe(true);
+    p.write("croft.server.json", JSON.stringify({ stateDir: ".croft/env/server", lake: { catalog: { database } } }));
+    const server = await p.json(["run"], there);
+    expect(JSON.stringify(server.json)).toContain("already holds files");
+  }, 240_000);
+
+  lakes("a local lake without its marker gets it with its next write", async () => {
+    const { project: p } = await initProject();
+    p.write("assets/counted.ts", counting(1));
+    const config = JSON.parse(p.read("croft.json"));
+    p.write("croft.json", JSON.stringify({ ...config, lake: { catalog: { kind: "sqlite", path: "lake/catalog.sqlite" }, dataPath: "lake/data" } }));
+    await run(p, here);
+    rmSync(join(p.root, "lake/data/croft-lake.txt"));
+    await run(p, here);
+    expect(p.exists("lake/data/croft-lake.txt")).toBe(true);
+  }, 240_000);
+
+  lakes("a key that may write and not list is told which right it is missing", async () => {
+    const { p, laptop, count } = await laptopLake(1);
+    const endpoint = (laptop.block as { bucket: { endpoint: string } }).bucket.endpoint;
+    const lists = (denied: 0 | 1) => fetch(`http://${endpoint}/__control?denyLists=${denied}`, { method: "POST" });
+    await lists(1);
+    try {
+      const r = await p.json(["run"], here);
+      expect(r.code).not.toBe(0);
+      const said = JSON.stringify(r.json);
+      expect(said).toContain("could not list the lake's folder");
+      expect(said).toContain("s3:ListBucket");
+    } finally {
+      await lists(0);
+    }
+    await run(p, here);
+    expect(await count()).toBe(1);
   }, 240_000);
 
   lakes("a creation that failed is tried again, over a console's folder placeholder or nothing", async () => {
