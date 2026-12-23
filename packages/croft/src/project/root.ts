@@ -230,24 +230,63 @@ export function parseConfig(text: string, place?: ConfigPlace, over?: { file: st
     return p ? { ...p, file } : base.paths.get(path);
   }, place);
   // Another warehouse needs a state folder of its own: the one there would describe this one's data as the other's.
-  if (result.ok) own.push(...sharedState(base.raw, merged, file, at("stateDir"), place));
+  if (result.ok) own.push(...sharedState(base.raw, merged, file, typeof layer.stateDir === "string", at("stateDir"), place));
   if (!own.length) return result;
   return { ok: false, issues: [...own, ...(result.ok ? [] : result.issues)] };
 }
 
-function sharedState(base: Record<string, unknown>, merged: Record<string, unknown>, file: string, where: { file: string }, place?: ConfigPlace): ConfigIssue[] {
+function sharedState(base: Record<string, unknown>, merged: Record<string, unknown>, file: string, setsStateDir: boolean, where: { file: string }, place?: ConfigPlace): ConfigIssue[] {
   const root = place?.root ?? "/project";
   const path = (v: string) => resolve(root, expandHome(v, place?.home ?? homedir()));
   const changed = otherWarehouse(base, merged, DEFAULTS.database, path);
-  const stateDir = (c: Record<string, unknown>) => path(typeof c.stateDir === "string" && c.stateDir ? c.stateDir : ".croft");
-  if (!changed.length || stateDir(base) !== stateDir(merged)) return [];
+  const written = (c: Record<string, unknown>) => (typeof c.stateDir === "string" && c.stateDir ? c.stateDir : ".croft");
+  const theirs = path(written(base));
+  const mine = path(written(merged));
+  // A croft.json that keeps its state in such a folder ran that way before this was checked: it is warned about (stateDirProblem),
+  // and nothing is put under it. What the file over it names is new, and is refused.
+  const dflt = path(".croft");
+  const beside = stateUseHolding(theirs, dflt) ? ".croft" : written(base).replace(/\/+$/, "");
+  const own = `${beside}/env/${file.split(".")[1]}`;
+  const use = setsStateDir ? stateUseHolding(mine, dflt) ?? stateUseHolding(mine, theirs) : null;
+  if (use) {
+    return [{ path: "stateDir", ...where, message: inStateUse(written(merged), use), hint: `name a folder of its own, such as "${own}". A machine that already keeps state there moves it first, or it starts as "never run"` }];
+  }
+  if (!changed.length || theirs !== mine) return [];
   const names = changed.map((n) => `"${n}"`).join(" and ");
-  const own = `${typeof base.stateDir === "string" && base.stateDir ? base.stateDir.replace(/\/+$/, "") : ".croft"}/${file.split(".")[1]}`;
   return [{
     path: "stateDir", ...where,
     message: `${file} changes ${names}, so it names another warehouse than ${CONFIG_FILE}, and it keeps the same state folder: the run history in it would describe one warehouse's data as the other's, and a run could skip what was never built`,
-    hint: `give it a state folder of its own: add "stateDir": "${own}" to ${file}`,
+    hint: `give it a state folder of its own: add "stateDir": "${own}" to ${file}. A machine that has already run with these settings moves its state folder there first, or it starts as "never run" (croft docs config)`,
   }];
+}
+
+/** What croft makes, empties or deletes inside a state folder: a state folder put in one of these would go with it (`croft rename`
+ *  deletes preview/ whole). env/ is not one: it is where the state folders of other environments go. */
+const STATE_USES = ["backups", "lake-backups", "lake-secrets", "lake-write.lock", "logs", "move", "preview", "readers-secrets", "serve-keys.lock", "staging", "trash", "types", "write-intent.d"];
+
+/** The folder of croft's own, inside the state folder `state`, that `dir` is or is in; null when it is in none. */
+function stateUseHolding(dir: string, state: string): string | null {
+  const [first] = relative(physicalPath(state).path, physicalPath(dir).path).split(sep);
+  // Any case: the file systems of macOS and Windows take Preview for preview.
+  return first && STATE_USES.includes(first.toLowerCase()) ? join(state, first) : null;
+}
+
+const inStateUse = (stateDir: string, use: string): string => `"stateDir" is ${show(stateDir)}, in ${use}, a folder croft uses for something else and may empty or delete`;
+
+/**
+ * STATE_DIR_RESERVED (a warning): croft.json keeps the state in one of those folders under .croft/. croft accepted it before, so
+ * the project goes on running; `croft run`, `status` and `doctor` say what can go wrong. A file CROFT_ENV lays over croft.json that
+ * names such a folder is refused (sharedState), so what is left to warn about here is croft.json's own.
+ */
+export function stateDirProblem(project: Project): Problem | null {
+  const { stateDir } = project.config;
+  const use = stateDir === null ? null : stateUseHolding(project.paths.stateDir, join(project.root, ".croft"));
+  if (!use) return null;
+  return problem("STATE_DIR_RESERVED", {
+    message: `${inStateUse(stateDir!, use)}: the run history, schedules and trash kept there can go with it`,
+    hint: `move the folder first, with nothing of croft running (where it is a mount, mount it at the new path instead), then set "stateDir" in ${CONFIG_FILE} to the new place, such as ".croft/env/default". Changing the line alone starts the project as "never run"`,
+    file: CONFIG_FILE,
+  });
 }
 
 /**

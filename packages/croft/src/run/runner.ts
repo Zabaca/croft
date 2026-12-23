@@ -106,7 +106,7 @@ import { discoverAssets } from "../project/discover.ts";
 import { tsFingerprint } from "../project/ts-asset.ts";
 import { generateInputTypes } from "../project/types-gen.ts";
 import { ProjectEnv, secretsCommandHash } from "../project/env.ts";
-import { loadProject, type Project, runResources } from "../project/root.ts";
+import { loadProject, type Project, runResources, stateDirProblem } from "../project/root.ts";
 import {
   croftError, type FreshStart, fromSince, isRetryable, type ProgressSnapshot, runIngest, savedCursors, SHRINK_ACTION, shrinkCommand, StepProgress,
 } from "./ingest.ts";
@@ -730,7 +730,8 @@ async function runSteps(o: RunnerOptions): Promise<RunOutcome> {
     else o.signal?.addEventListener("abort", onOuterAbort, { once: true });
     const runSignal = runAc.signal;
 
-    const problems: Problem[] = [...rec.problems, ...plan.problems];
+    const reserved = stateDirProblem(project);
+    const problems: Problem[] = [...(reserved ? [reserved] : []), ...rec.problems, ...plan.problems];
     const results = new Map<string, StepResult>();
     /** A scheduled run: assets another run held when this one took its leases (overlaps skip, §8), by holder. */
     const leasedBy = new Map<string, string>();

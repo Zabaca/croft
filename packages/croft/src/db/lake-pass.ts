@@ -17,6 +17,7 @@ import { currentIdentity, type ProcessIdentity, recordAlive } from "../core/proc
 import type { LockHolder, Problem } from "../core/types.ts";
 import { RunsDb } from "../history/runs-db.ts";
 import type { ProjectEnv } from "../project/env.ts";
+import { bucketPath } from "../project/lake-config.ts";
 import { type Project, runResources } from "../project/root.ts";
 import { pinnedSnapshots, pruneTrash } from "../safety/trash.ts";
 import { backupRunning, lakeOption, MAINTENANCE_LOCK_LABEL } from "./lake.ts";
@@ -24,6 +25,7 @@ import {
   ageBasedExpiryOptions, countSuperseded, DEFAULT_RETRY, deleteOrphans, type ExpiryOption, lakeStats, type LakeStats, listOrphans, type PassReport, planExpiry, type RetryPolicy, readPlanInput, runPass,
   type StepName,
 } from "./lake-maintenance.ts";
+import { markerStatement } from "./modes.ts";
 import { ensureState, MAINTENANCE_RETRY, maintenanceDue, type MaintenanceState, type PassSummary, writeState } from "./lake-maintenance-state.ts";
 import { storeTlsProblem } from "./store-tls.ts";
 import { openWarehouse } from "./warehouse.ts";
@@ -119,9 +121,12 @@ export async function maintainProject(project: Project, env: ProjectEnv, o: Main
       const pins = pinnedSnapshots(stateDir, { now: o.now });
       // The backup is looked for again with the lock held: one that took its dump while this pass waited for the lock is mirroring the folder
       // now, and a pass would delete files it has yet to copy (a backup marks itself under the lock, so this cannot miss one).
-      const report = await warehouse.write(MAINTENANCE_LOCK_LABEL, async (sql) => (backupRunning(stateDir) ? null : runPass(sql, {
-        now: o.now, pins, ...(o.retry ? { retry: o.retry } : {}), ...(o.onStep ? { onStep: o.onStep } : {}),
-      })), { runId: "maintenance", transaction: false, touchesLake: false, ...(o.waitMs !== undefined ? { waitMs: o.waitMs } : {}) });
+      const lake = project.config.lake;
+      const report = await warehouse.write(MAINTENANCE_LOCK_LABEL, async (sql) => {
+        if (backupRunning(stateDir)) return null;
+        if (lake?.kind === "postgres") await markFolder(sql, runs, o.now, bucketPath(lake.bucket));
+        return runPass(sql, { now: o.now, pins, ...(o.retry ? { retry: o.retry } : {}), ...(o.onStep ? { onStep: o.onStep } : {}) });
+      }, { runId: "maintenance", transaction: false, touchesLake: false, ...(o.waitMs !== undefined ? { waitMs: o.waitMs } : {}) });
       if (report === null) {
         attempted = false;
         outcome = { status: "backup_running" };
@@ -159,6 +164,20 @@ export async function maintainProject(project: Project, env: ProjectEnv, o: Main
     return outcome;
   } finally {
     if (ownRuns) runs.close();
+  }
+}
+
+/** A lake made before the marker, or whose creation stopped short of it, gets it here: the pass has attached the lake with this folder
+ *  and the catalog took it, so the folder is this lake's own. Once for each folder, so that a pass makes no request for it again; a
+ *  write the store refuses is tried at the next pass. A local lake needs no pass: any writing attach marks it (db/modes.ts). */
+async function markFolder(sql: Parameters<typeof runPass>[0], runs: RunsDb, now: Date, folder: string): Promise<void> {
+  const s = ensureState(runs, now);
+  if (s.marked === folder) return;
+  try {
+    await sql.exec(markerStatement(folder));
+    writeState(runs, { ...s, marked: folder });
+  } catch {
+    // Not the pass's work, so not its failure.
   }
 }
 
