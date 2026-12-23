@@ -48,8 +48,9 @@ export interface HttpConfig {
   /** By host as ctx.http sees it in a URL ("api.example.com", or "127.0.0.1:8080" with a port), lower case. */
   budgets: Record<string, HostBudget>;
 }
-/** DuckDB's limits while croft builds (`run` in croft.json): `croft run`, `croft preview` and a lake's maintenance.
- *  Null: DuckDB's own default. croft serve has limits of its own (db/connect.ts serveResources). */
+/** DuckDB's limits while croft builds (`run` in croft.json): `croft run`, `croft preview`, read-copy refreshes and a
+ *  lake's maintenance. Null: DuckDB's own default. croft serve's queries have limits of their own (db/connect.ts
+ *  serveResources). */
 export interface RunConfig { memoryLimit: string | null; threads: number | null }
 export interface CroftConfig {
   database: string;                  // as written: relative to the root, or absolute after relocation
@@ -124,7 +125,7 @@ export const CONFIG_KEYS: { key: string; type: string; default: string; descript
   { key: "notify.desktop", type: "boolean", default: "true", description: "desktop notification when a scheduled run fails" },
   { key: "notify.webhook", type: "string | null", default: "null", description: "http(s) URL that receives the failure envelope of a scheduled run" },
   { key: "concurrency", type: "integer", default: String(DEFAULTS.concurrency), description: "extractions that run at the same time in one run (1-64)" },
-  { key: "run.memoryLimit", type: "string", default: "(DuckDB's own: 80% of the machine's memory)", description: "DuckDB's memory_limit for croft run, croft preview and a lake's maintenance, e.g. \"2GB\" or \"512MiB\"; set it when runs are killed for memory, as in a container. It bounds each DuckDB instance, not the whole process: besides the warehouse's, a step that reads through ctx.query or newRows(), or reads CSV or Parquet files, has a private one of its own, and Bun and asset code need memory too" },
+  { key: "run.memoryLimit", type: "string", default: "(DuckDB's own: 80% of the machine's memory)", description: "DuckDB's memory_limit for croft run, croft preview, read-copy refreshes and a lake's maintenance, e.g. \"2GB\" or \"512MiB\"; set it when runs are killed for memory, as in a container. It bounds each DuckDB instance, not the whole process: besides the warehouse's, a step that reads through ctx.query or newRows(), or reads CSV or Parquet files, has a private one of its own, and Bun and asset code need memory too" },
   { key: "run.threads", type: "integer", default: "(DuckDB's own: one per core)", description: "DuckDB's threads for the same commands (1-1024); fewer threads need less memory" },
   { key: "http.budgets", type: "object", default: "{}", description: "requests ctx.http may send to each host across runs and previews, e.g. {\"api.example.com\": {\"perHour\": 50, \"perDay\": 125}} (perMinute, perHour, perDay)" },
   { key: "serve.port", type: "integer", default: String(DEFAULTS.serve.port), description: "read server port" },

@@ -200,7 +200,7 @@ export async function buildTypedBatch(tx: Sql, o: BuildTypedBatchOptions): Promi
   const pins = normalizePins(o.pins as Record<string, string | Pin> | undefined);
   const lake = await inLake(tx);
   const plan = evolve(known, incoming, pins, { lake });
-  if (raw.rows === 0 || known.length === 0) plan.push(...declaredOnly(plan, pins, { lake }));
+  if (await takesDeclared(tx, table, { rows: raw.rows, columns: known.length })) plan.push(...declaredOnly(plan, pins, { lake }));
   const byName = new Map(incoming.map((c) => [c.name, c]));
 
   if ((o.source ?? "json") === "json") {
@@ -290,10 +290,20 @@ export async function buildTypedBatch(tx: Sql, o: BuildTypedBatchOptions): Promi
 // ---------------------------------------------------------------------------------------------------------
 
 /**
- * The columns the asset declares (`columns:`) that neither the table nor the batch has. A load with no rows, and a table
- * with no column yet, take them: rows would have brought their columns, so without this an ingest that found nothing made
- * a table with none, and SQL that names them failed (D207). A table that has columns and a load that has rows leave a
- * declared column no row carries out, as before. Each is named as a row's field of that name would be (§7 "Column names").
+ * Whether a load takes the declared columns it lacks (D207): one with no rows, over a table that holds none or does not
+ * exist yet, and any load over a table that has no column of its own. Otherwise a declared column no row carries stays
+ * out, so a misspelled name adds nothing to a table with data.
+ */
+export async function takesDeclared(tx: Sql, table: string, load: { rows: number; columns: number }): Promise<boolean> {
+  if (!(await tableExists(tx, table))) return load.rows === 0;
+  if (load.columns === 0) return true;
+  return load.rows === 0 && (await tx.all(`SELECT 1 AS one FROM main.${ident(table)} LIMIT 1`)).length === 0;
+}
+
+/**
+ * The columns the asset declares (`columns:`) that neither the table nor the batch has: rows would have brought their
+ * columns, so without them an ingest that found nothing made a table with none, and SQL that names them failed. Each is
+ * named as a row's field of that name would be (§7 "Column names").
  */
 export function declaredOnly(plan: readonly ColumnDecision[], pins: Record<string, Pin>, o: { lake?: boolean } = {}): ColumnDecision[] {
   const taken = new Set(plan.map((d) => d.column.toLowerCase()));

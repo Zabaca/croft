@@ -58,7 +58,7 @@ import { ensureState } from "../db/state.ts";
 import { LeaseSql } from "../db/warehouse.ts";
 import { excerpt, parseRetryAfter } from "../http/http.ts";
 import type { FileFormat, FileIngest, Http, HttpInit, HttpResponse, Row } from "../types.ts";
-import { buildTypedBatch, castExpr, declaredOnly, lossExpr, realColumns, typedTableName, type TypedBatchResult } from "./cast.ts";
+import { buildTypedBatch, castExpr, declaredOnly, lossExpr, realColumns, takesDeclared, typedTableName, type TypedBatchResult } from "./cast.ts";
 import { classify, classifyCsv, ident, sqlString, stageRaw } from "./classify.ts";
 import { RESERVED, type TypedBatch } from "./contract.ts";
 import { currentDatabase, isReservedColumn, normalizeType, readTableSchema, tableRef, tempRef } from "./evolve.ts";
@@ -1556,7 +1556,7 @@ async function typeRaw(tx: Sql, raw: RawRelation, o: TypeRawOptions): Promise<{ 
   const pins = normalizePins(o.pins as Record<string, string | Pin> | undefined);
   const lake = await inLake(tx);
   const plan = evolve(known, incoming, pins, { lake });
-  if (raw.rows === 0 || known.length === 0) plan.push(...declaredOnly(plan, pins, { lake }));
+  if (await takesDeclared(tx, asset, { rows: raw.rows, columns: known.length })) plan.push(...declaredOnly(plan, pins, { lake }));
   const colOf = new Map(raw.columns.map((c) => [c.name.toLowerCase(), c]));
   const col = (d: ColumnDecision) => colOf.get(d.column.toLowerCase());
   const incomingOf = new Map(incoming.map((c) => [c.name.toLowerCase(), c]));

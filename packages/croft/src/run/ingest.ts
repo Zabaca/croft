@@ -697,8 +697,11 @@ export async function runIngest(i: IngestInput): Promise<IngestOutcome> {
           manifest: null,
           files: await extractFiles({
             asset, config: config as FileIngest, root: project.root, stateDir, runId, http, signal, resources: runResources(project.config),
-            // A table with no column, though the asset declares some (D207): unchanged files are read again, so it gains them.
-            known: state.known.length === 0 && Object.keys(spec.pins).length > 0 ? [] : state.files,
+            // A table with no column, though the asset declares some (D207): its files are read again, so it gains them.
+            // They stay known, only as changed, so one deleted since is still reported gone.
+            known: state.known.length === 0 && Object.keys(spec.pins).length > 0
+              ? state.files.map((f) => ({ ...f, sha256: "", etag: null, mtime: null }))
+              : state.files,
             log: (...args: unknown[]) => log.log(...args),
             // The stored columns are the asset's header decision for later CSV files (§3b), and the stored
             // spellings for staged rows.

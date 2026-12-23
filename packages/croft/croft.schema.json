@@ -301,7 +301,7 @@
       "default": 4
     },
     "run": {
-      "description": "DuckDB's limits while croft builds: croft run, croft preview and a lake's maintenance. croft serve has its own",
+      "description": "DuckDB's limits while croft builds: croft run, croft preview, read-copy refreshes and a lake's maintenance. croft serve's queries have their own",
       "type": "object",
       "additionalProperties": false,
       "properties": {

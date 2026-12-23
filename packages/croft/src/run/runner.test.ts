@@ -2125,6 +2125,49 @@ export default ingest({ file: "files/none.json", ${config} });
     expect(await columnsOf(root)).toEqual(GAINED);
     expect(statuses(await run(root))).toEqual([["empty_source", "unchanged"]]);
   });
+
+  test("a load with no rows adds no column to a table that holds rows", async () => {
+    const MISSPELT = `columns: { id: "BIGINT", name: "VARCHAR", nmae: "VARCHAR" },`;
+    const csv = (config: string) => `import { ingest } from "@zabaca/croft";
+export default ingest({ file: "files/*.csv", incremental: true, key: "id", ${config} });
+`;
+    const APPEND = `write: "append",`;
+    const root = makeProject({ "assets/empty_source.ts": source(COLUMNS, APPEND), "files/a.csv": "id,name\n1,a\n", "assets/from_file.ts": csv(COLUMNS) });
+    await run(root, [], [{ id: 1, name: "a" }]);
+    writeFiles(root, { "assets/empty_source.ts": source(MISSPELT, APPEND), "assets/from_file.ts": csv(MISSPELT), "files/b.csv": "id,name\n" });
+    const out = await run(root, ["empty_source", "from_file"]);
+    expect(statuses(out)).toEqual([["empty_source", "ok"], ["from_file", "ok"]]);
+    expect(await columnsOf(root)).toEqual(DECLARED);
+    expect((await rows(root, "select column_name from duckdb_columns() where table_name = 'from_file' order by column_index"))
+      .map((c) => c.column_name)).toEqual(["id", "name", "_file", "_loaded_at"]);
+  });
+
+  test("a table that still holds no rows gains a column declared later", async () => {
+    const root = makeProject({ "assets/empty_source.ts": source(COLUMNS) });
+    await run(root);
+    writeFiles(root, { "assets/empty_source.ts": source(`columns: { id: "BIGINT", name: "VARCHAR", added: "DATE" },`) });
+    await run(root);
+    expect(await columnsOf(root)).toEqual([...DECLARED, "added DATE"]);
+  });
+
+  test("a first load with rows leaves out a declared column that no row carries", async () => {
+    const root = makeProject({ "assets/empty_source.ts": source(`columns: { id: "BIGINT", nmae: "VARCHAR" },`) });
+    await run(root, ["empty_source"], [{ id: 1, name: "a" }]);
+    expect(await columnsOf(root)).toEqual(DECLARED);
+  });
+
+  test("declaring columns after the file of a table with none was deleted does not fail the run", async () => {
+    const files = (config: string) => `import { ingest } from "@zabaca/croft";
+export default ingest({ file: "files/none.json", incremental: true, ${config} });
+`;
+    const root = makeProject({ "files/none.json": "[]", "assets/empty_source.ts": files("") });
+    await run(root);
+    writeFiles(root, { "assets/empty_source.ts": files(COLUMNS) });
+    rmSync(join(root, "files/none.json"));
+    const out = await run(root);
+    expect(out.problems.filter((p) => p.severity === "error")).toEqual([]);
+    expect(statuses(out)).toEqual([["empty_source", "unchanged"]]);
+  });
 });
 
 describe("croft.json run.memoryLimit and run.threads (D208)", () => {
