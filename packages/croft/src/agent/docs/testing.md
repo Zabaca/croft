@@ -82,7 +82,7 @@ Every ingest the build reads must be in `given`; an ingest runs its own code onl
 | `secrets` | what `ctx.secret()` returns |
 | `since` | `ctx.since` by ingest, handed over as written |
 | `now` | the time `new Date()` and `Date.now()` give in asset code, and `_loaded_at` |
-| `root` | a folder in the project; default the current one |
+| `root` | a folder in the project; default the current one. Where `bun test` runs above the project, pass `import.meta.dir` |
 
 It returns `rows(name)`, `checks(name)` (every check and warning, passed or failed: `check`, `ok`, `blocking`,
 `failing`, `sample`), `columns(name)` (`name`, `type`, `from`), `warnings(name)` and `log(name)`. Values are as

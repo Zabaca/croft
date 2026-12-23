@@ -74,7 +74,8 @@ export async function build(assets: string | readonly string[], options: BuildOp
   const targets = typeof assets === "string" ? [assets] : [...assets];
   const from = resolve(options.root ?? process.cwd());
   const root = findRoot(from);
-  if (!root) throw new BuildError(notFound(from, options.root !== undefined).problem);
+  // bun test run from a repository's top folder is outside the project.
+  if (!root) throw new BuildError({ ...notFound(from, options.root !== undefined).problem, hint: "pass the project's folder, or one under it: build(..., { root: import.meta.dir })" });
   const time = options.now === undefined ? undefined : new Date(options.now).getTime();
   if (Number.isNaN(time)) fail("USAGE_ERROR", `now is not a time: ${JSON.stringify(options.now)}`, 'pass a Date or ISO-8601 text such as "2026-01-31T12:00:00Z"');
 
