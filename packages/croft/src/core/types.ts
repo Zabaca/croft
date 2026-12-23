@@ -1,6 +1,12 @@
 // Internal types shared by every module. Source of truth: DESIGN.md §10.
 import type { Row } from "../types.ts";
 
+/** The last good load a source that failed is read as: when it was (project zone), and how old it was then. */
+export interface UsingLastGood {
+  loadedAt: string;
+  ageSeconds: number;
+}
+
 export type AssetKind = "ingest" | "sql" | "ts";
 export type WriteMode = "replace" | "append" | "merge";
 export type CursorType = "timestamp" | "date" | "integer" | "string";
@@ -45,9 +51,9 @@ export interface StepResult {
    *  has none (RunsDb.lastStepChecks, D107). */
   checks: { check: string; ok: boolean; blocking?: boolean; failing?: number; sample?: Row[] }[];
   trashed?: { path: string; rows: number }; logsCommand: string; durationMs: number; error?: Problem;
-  /** A failed ingest with allowFailure whose table has an earlier good load: what reads it uses that data, and the
-   *  failure is a warning (SOURCE_FAILED) rather than the run's. `loadedAt` is in the project zone. */
-  usingLastGood?: { loadedAt: string; ageSeconds: number };
+  /** A failed ingest with allowFailure whose table is its last good load: what reads it uses that data, and the
+   *  failure is a warning (SOURCE_FAILED) rather than the run's. */
+  usingLastGood?: UsingLastGood;
   /** Present when this step created the table ("new table, 31 columns (7 JSON)", §4.2): its columns
    *  without croft's _loaded_at, and how many of them are JSON. */
   created?: { columns: number; jsonColumns: number };

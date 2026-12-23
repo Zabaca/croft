@@ -46,9 +46,12 @@
 //   signals         the caller's AbortSignal (SIGINT/SIGTERM): the step is interrupted, its transaction
 //                   discarded, the run marked interrupted, exit 130
 //   allowFailure    an ingest with allowFailure whose source failed for good (last-good.ts isSourceFailure; not under
-//                   --from or --rebuild) and whose table has an earlier good load: the step stays failed, with
+//                   --from or --rebuild) and whose table is its last good load: the step stays failed, with
 //                   usingLastGood; the failure is the warning SOURCE_FAILED, not an error, so the run succeeds (exit 0
-//                   when nothing else failed) and the steps that read it run on the data it has
+//                   when nothing else failed) and the steps that read it run on the data it has. A table written by a
+//                   load that did not finish is never mixed in: in this run and any later one (a wait included), its
+//                   readers are skipped and the run fails with NO_GOOD_LOAD. A run that builds from an ingest it did
+//                   not load says SOURCE_FAILED too when that ingest's latest load failed
 //   finishRun       the whole command result goes into runs.summary, so a detached run's parent and
 //                   `croft wait` print exactly what an in-process run prints
 //   after the run   a run that committed a write refreshes the read copy (db/readcopy.ts); a run whose steps did not
@@ -83,7 +86,7 @@ import { canonicalPath } from "../db/connect.ts";
 import { lakeOption } from "../db/lake.ts";
 import { openWarehouse, type DuckWarehouse } from "../db/warehouse.ts";
 import { allCatalog, type CatalogAsset, getCatalog } from "../history/catalog.ts";
-import { acquire, release, tryAcquire } from "../history/leases.ts";
+import { acquire, release, tryAcquire, holderOf } from "../history/leases.ts";
 import { logDir, logPath, NOT_STARTED_RECORD, openLog, type LogWriter, writeRunRecord } from "../history/logs.ts";
 import { reconcile } from "../history/reconcile.ts";
 import { RunsDb, type RunStatus, type RunTrigger } from "../history/runs-db.ts";
@@ -108,7 +111,7 @@ import {
   croftError, type FreshStart, fromSince, isRetryable, type ProgressSnapshot, runIngest, savedCursors, SHRINK_ACTION, shrinkCommand, StepProgress,
 } from "./ingest.ts";
 import { unknownInputs } from "./inputs.ts";
-import { isSourceFailure, lastGoodAt, lastGoodLoad, sourceFailed } from "./last-good.ts";
+import { isSourceFailure, lastGoodAt, latestLoad, type LoadState, loadState, noGoodLoad, sourceFailed, usingLastGoodOf } from "./last-good.ts";
 import { backfillUnsupported, buildFirst, isGlob, loadErrors, planRun, type PlannedStep, rebuildSelectors, type RunPlan, skipProblem } from "./plan.ts";
 import { rebuildQuestion, Rebuilds, rebuildTrashes } from "./rebuild.ts";
 import { runSqlStep } from "./sql.ts";
@@ -724,8 +727,8 @@ async function runSteps(o: RunnerOptions): Promise<RunOutcome> {
     const leasedBy = new Map<string, string>();
     /** A scheduled run: steps the cost guard held (LARGE_REPROCESS), instead of failing them. */
     const heldByGuard = new Set<string>();
-    /** Ingests with allowFailure that failed with no good load to fall back on: their readers' skip says so. */
-    const nothingToUse = new Set<string>();
+    /** Ingests with allowFailure that failed with a table that is not a good load: why their readers are skipped. */
+    const notToRead = new Map<string, string>();
     /** A scheduled run: steps held as they started (holdAtStart), and why. */
     const heldAtStart = new Map<string, string>();
     const confirms = new ConfirmState();
@@ -990,12 +993,26 @@ async function runSteps(o: RunnerOptions): Promise<RunOutcome> {
       const usingLastGood = (step: PlannedStep, result: StepResult, error: Problem, loadedAt: string): void => {
         const used = lastGoodAt(loadedAt, project.timezone, clock());
         result.usingLastGood = used;
-        runs.setStepError(runId, step.asset, result.attempt, redactValue(jsonSafe({ ...error, details: { ...error.details, usingLastGood: { loadedAt: used.loadedAt } } }), env));
+        runs.setStepError(runId, step.asset, result.attempt, redactValue(jsonSafe({ ...error, details: { ...error.details, usingLastGood: used } }), env));
         const warning = sourceFailed({ asset: step.asset, file: step.file, runId, error, used });
         problems.push(warning);
         const log = openLog(paths.stateDir, runId, step.asset, { redact: (t) => env.redact(t) });
         log.write(`${warning.code}: ${warning.message}`);
         log.close();
+      };
+
+      /** SOURCE_FAILED for an ingest this run did not load, whose latest load failed at its source: said once. */
+      const sayOldData = (asset: string, file: string | undefined, loadedAt: string): void => {
+        const latest = latestLoad(runs, asset);
+        if (latest?.status !== "failed" || !latest.error || !isSourceFailure(latest.error)) return;
+        if (problems.some((p) => p.code === "SOURCE_FAILED" && p.asset === asset)) return;
+        problems.push(sourceFailed({ asset, ...(file ? { file } : {}), runId, error: latest.error, used: lastGoodAt(loadedAt, project.timezone, clock()) }));
+      };
+
+      /** NO_GOOD_LOAD, once per ingest. */
+      const sayNoGoodLoad = (asset: string, file: string | undefined, state: LoadState): void => {
+        if (problems.some((p) => p.code === "NO_GOOD_LOAD" && p.asset === asset)) return;
+        problems.push(noGoodLoad({ asset, ...(file ? { file } : {}), runId, state, timezone: project.timezone, now: clock() }));
       };
 
       /** A step that failed with no attempt left: its error is the run's, unless the asset allows it (last-good.ts). */
@@ -1007,20 +1024,62 @@ async function runSteps(o: RunnerOptions): Promise<RunOutcome> {
           problems.push(error);
           return;
         }
-        let loadedAt: string | null;
+        let state: LoadState;
         try {
-          loadedAt = await lastGoodLoad(warehouse!, runs, step.asset);
+          state = await loadState(warehouse!, runs, step.asset);
         } catch {
           // Not known, so not allowed: the failure stands as it is.
           problems.push(error);
           return;
         }
-        if (loadedAt === null) {
-          nothingToUse.add(step.asset);
-          problems.push(error);
-          return;
+        if (state.kind === "good") return usingLastGood(step, result, error, state.loadedAt);
+        problems.push(error);
+        notToRead.set(step.asset, state.kind === "partial"
+          ? `a newer load of ${step.asset} was saved only in part, so what reads it keeps what it was built on`
+          : `${step.asset} may fail, but no good load of it is on record to use: a load that finishes records one`);
+        if (state.kind !== "absent") sayNoGoodLoad(step.asset, step.file, state);
+      };
+
+      /**
+       * Whether a step may be built from the ingests this run did not load (not selected, or held in a wait), of those
+       * with allowFailure. Why not, when one's table is not a good load; null otherwise, saying SOURCE_FAILED for one
+       * whose latest load failed, also when a transform that is not rebuilt stands between.
+       */
+      const oldInputs = async (step: PlannedStep): Promise<string | null> => {
+        const stepNamed = new Map(plan.steps.map((s) => [s.asset.toLowerCase(), s]));
+        const seen = new Set<string>();
+        const walk = inputsOf(step).map((name) => ({ name, direct: true }));
+        for (const { name: input, direct } of walk) {
+          const other = stepNamed.get(input.toLowerCase());
+          const name = other?.asset ?? input;
+          if (seen.has(name)) continue;
+          seen.add(name);
+          // Loaded by this run, or failed in it: settle has decided what reads it.
+          const ran = results.get(name)?.status;
+          if (ran === "ok" || ran === "unchanged" || ran === "failed") continue;
+          const entry = getCatalog(runs, name);
+          if (other ? other.kind === "sql" || other.kind === "transform" : entry !== null && entry.kind !== "ingest") {
+            walk.push(...(other ? inputsOf(other) : entry?.reads ?? []).map((n) => ({ name: n, direct: false })));
+            continue;
+          }
+          const state = await loadState(warehouse!, runs, name);
+          // The definition says whether it may fail; for an ingest the run did not import, the warehouse and its history do.
+          const mayFail = other?.spec ? other.spec.allowFailure === true : state.mayFail || usingLastGoodOf(latestLoad(runs, name)?.error) !== null;
+          if (!mayFail || state.kind === "absent") continue;
+          if (state.kind === "good") {
+            sayOldData(name, other?.file, state.loadedAt);
+            continue;
+          }
+          if (!direct) continue;
+          // A load still going on holds only part of itself too, and nothing has failed.
+          const holder = holderOf(runs, name);
+          if (holder && holder.runId !== runId) return `input ${name} is being loaded by run ${holder.runId}, which has saved only part of that load so far`;
+          sayNoGoodLoad(name, other?.file, state);
+          return state.kind === "partial"
+            ? `input ${name} holds part of a load that did not finish, so this keeps what it was built on`
+            : `input ${name} has no good load on record, so this keeps what it was built on`;
         }
-        usingLastGood(step, result, error, loadedAt);
+        return null;
       };
 
       const runStep = async (step: PlannedStep): Promise<void> => {
@@ -1112,11 +1171,10 @@ async function runSteps(o: RunnerOptions): Promise<RunOutcome> {
             : `held: run ${leasedBy.get(asset)} holds it; it stays due`;
           skipped(step, held);
           if (hp) problems.push({ ...hp, asset: hp.asset ?? asset, runId });
-          // A wait that follows an allowed failure: its readers still use the old data, and the run still says how old.
-          const last = step.hold === "retry_after" && step.spec?.allowFailure ? runs.latestStep(asset) : null;
-          const since = (last?.error?.details?.usingLastGood as { loadedAt?: unknown } | undefined)?.loadedAt;
-          if (last?.error && typeof since === "string") {
-            problems.push(sourceFailed({ asset, file: step.file, runId, error: last.error, used: lastGoodAt(since, project.timezone, clock()) }));
+          // A wait that follows an allowed failure: the run still says how old the data in use is.
+          if (step.hold === "retry_after" && step.spec?.allowFailure) {
+            const state = await loadState(warehouse!, runs, asset);
+            if (state.kind === "good") sayOldData(asset, step.file, state.loadedAt);
           }
           // A known wait (D105) keeps the asset's table as it is, which is what its readers read anyway; every other
           // hold stops them, since the held code may change what they would read.
@@ -1145,6 +1203,11 @@ async function runSteps(o: RunnerOptions): Promise<RunOutcome> {
             skipped(step, fresh);
             return null;
           }
+          const old = await oldInputs(step);
+          if (old) {
+            skipped(step, old, { record: true });
+            return `input ${asset} was not built: ${old}`;
+          }
           problems.push(...step.problems.filter((p) => p.severity !== "error").map((p) => ({ ...p, runId })));
           await runStep(step);
         } finally {
@@ -1152,7 +1215,7 @@ async function runSteps(o: RunnerOptions): Promise<RunOutcome> {
         }
         const r = results.get(asset);
         if (!r || (r.status === "failed" && !r.usingLastGood)) {
-          const why = nothingToUse.has(asset) ? `; ${asset} may fail, but no load of it has succeeded, so there is nothing to use` : "";
+          const why = notToRead.has(asset) ? `; ${notToRead.get(asset)}` : "";
           return `input ${asset} failed (${runId})${why}`;
         }
         if (r.status === "skipped" && heldAtStart.has(asset)) return `input ${asset} is ${heldAtStart.get(asset)}`;

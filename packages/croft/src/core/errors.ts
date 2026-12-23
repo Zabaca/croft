@@ -71,6 +71,7 @@ export const CODES = {
   HTTP_ERROR: { category: "run", severity: "error", exit: 1 },
   HTTP_BUDGET_SPENT: { category: "run", severity: "error", exit: 1 },
   SOURCE_UNAVAILABLE: { category: "run", severity: "error", exit: 1 },
+  NO_GOOD_LOAD: { category: "run", severity: "error", exit: 1 },
   ASSET_CODE_ERROR: { category: "run", severity: "error", exit: 1 },
   ROW_NOT_OBJECT: { category: "run", severity: "error", exit: 1 },
   UNSERIALIZABLE_VALUE: { category: "run", severity: "error", exit: 1 },

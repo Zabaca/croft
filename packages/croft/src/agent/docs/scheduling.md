@@ -61,6 +61,8 @@ user), a pause, and an asset another run holds.
   "notify": {"desktop": false}. "notify": {"webhook": "https://..."} also posts the failure envelope (what
   croft run --json prints, with .env values redacted) to that URL. .croft/logs/notify.log says why a
   notification did not go out.
+- An ingest with allowFailure: true notifies the same way, saying the run went on with its data and how old that
+  is (croft docs SOURCE_FAILED). The webhook also hears of it from a run not at a terminal, scheduled or not.
 - Fix it the usual way: croft status --json, croft logs <asset> --failed, fix, croft validate --json,
   croft preview <asset>, croft run <asset>. The run by hand also releases the edited asset.
 

@@ -28,10 +28,11 @@ import { now as clockNow } from "../core/time.ts";
 import type { Sql } from "../core/types.ts";
 import { ASSET_TABLES, assetColumn, stateObjects } from "../db/bookkeeping.ts";
 import { LAKE_ALIAS } from "../db/modes.ts";
-import { CROFT_VERSION } from "../db/state.ts";
+import { CROFT_VERSION, hasState } from "../db/state.ts";
 import type { DuckWarehouse } from "../db/warehouse.ts";
 import type { RunsDb } from "../history/runs-db.ts";
 import { currentDatabase, quoteIdent, quoteLiteral, readTableSchema } from "../load/evolve.ts";
+import { LAST_GOOD_KEY } from "../run/last-good.ts";
 
 export const TRASH_DIR = "trash";
 
@@ -132,6 +133,10 @@ export async function trashTable(warehouse: DuckWarehouse, asset: string, reason
           if (!have.has(table)) continue;
           const col = assetColumn(table);
           await sql.exec(`CREATE TABLE ${t}._croft.${table} AS SELECT * FROM ${quoteIdent(db)}._croft.${table} WHERE ${col} = $1`, [asset]);
+        }
+        // Whether the table was a whole load (run/last-good.ts) goes with it, for a restore.
+        if (await hasState(sql)) {
+          await sql.exec(`CREATE TABLE ${t}._croft.meta AS SELECT key, value FROM ${quoteIdent(db)}._croft.meta WHERE key = $1`, [`${LAST_GOOD_KEY}${asset}`]);
         }
         await sql.exec(`CREATE TABLE ${t}._croft.trash AS SELECT $1::VARCHAR AS asset, $2::VARCHAR AS reason, $3::VARCHAR AS run_id,
           $4::TIMESTAMPTZ AS trashed_at, $5::VARCHAR AS croft_version, $6::VARCHAR AS kind, $7::VARCHAR AS where_sql`,

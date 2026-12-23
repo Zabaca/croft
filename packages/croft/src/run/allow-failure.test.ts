@@ -1,7 +1,7 @@
 // `allowFailure: true` on an ingest: when its source does not answer, what reads it builds from its last good load,
 // the run goes on and exits 0, and the failure is said everywhere (run result, status, run history, notifications).
-import { afterAll, beforeEach, describe, expect, test } from "bun:test";
-import { rmSync, writeFileSync } from "node:fs";
+import { afterAll, afterEach, beforeEach, describe, expect, test } from "bun:test";
+import { readdirSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { DuckDBInstance } from "@duckdb/node-api";
 import type { Server } from "bun";
@@ -12,6 +12,7 @@ import { localLakeBlock, useLake } from "../db/lake-testkit.ts";
 import { problem } from "../core/errors.ts";
 import { closeAllWarehouses } from "../db/warehouse.ts";
 import { isSourceFailure } from "./last-good.ts";
+import { release, tryAcquire } from "../history/leases.ts";
 import { RunsDb } from "../history/runs-db.ts";
 import { loadProject } from "../project/root.ts";
 import { loadTsAsset } from "../project/ts-asset.ts";
@@ -140,7 +141,7 @@ describe("a source that may fail is down", () => {
     const text = formatRun(out.data);
     expect(text).toContain("warning  compute");
     expect(text).toContain("may fail: the run goes on with its data from 2026-09-21T06:00:00-07:00 (26 h old)");
-    expect(text).toContain("0 failed · 1 source failed");
+    expect(text).toContain("0 failed · 1 ingest failed, using its last good load");
 
     // Run history keeps the failure as a failed step of a run that succeeded.
     const db = RunsDb.open(join(root, ".croft"));
@@ -148,13 +149,13 @@ describe("a source that may fail is down", () => {
       expect(db.getRun(out.data.runId)!.status).toBe("succeeded");
       const recorded = db.stepsFor(out.data.runId).filter((s) => s.asset === "compute").at(-1)!;
       expect(recorded.status).toBe("failed");
-      expect(recorded.error?.details?.usingLastGood).toEqual({ loadedAt: "2026-09-21T06:00:00-07:00" });
+      expect(recorded.error?.details?.usingLastGood).toEqual({ loadedAt: "2026-09-21T06:00:00-07:00", ageSeconds: 93_600 });
     } finally {
       db.close();
     }
 
     const status = await statusOf(root, 30);
-    expect(status.row("compute")).toMatchObject({ status: "failed", usingLastGood: { loadedAt: "2026-09-21T06:00:00-07:00", code: "HTTP_ERROR" } });
+    expect(status.row("compute")).toMatchObject({ status: "failed", usingLastGood: { loadedAt: "2026-09-21T06:00:00-07:00", ageSeconds: 30 * 3600 } });
     expect(status.text).toContain("using data from 30 h ago");
     expect(status.state.data.healthy).toBe(false);
     const said = status.state.problems.find((p) => p.code === "SOURCE_FAILED")!;
@@ -236,7 +237,7 @@ describe("with no earlier good load", () => {
     expect(stepOf(out, "compute").usingLastGood).toBeUndefined();
     expect(stepOf(out, "spend")).toMatchObject({
       status: "skipped",
-      skippedBecause: `input compute failed (${out.data.runId}); compute may fail, but no load of it has succeeded, so there is nothing to use`,
+      skippedBecause: `input compute failed (${out.data.runId}); compute may fail, but no good load of it is on record to use: a load that finishes records one`,
     });
     expect(out.problems.map((p) => p.code)).not.toContain("SOURCE_FAILED");
   });
@@ -294,9 +295,9 @@ describe("the warehouse remembers the last good load", () => {
     const root = await loadedThenDown();
     delete api.down.compute;
     await closeAllWarehouses();
-    // "good:<when>" or "reset:<when>" per asset.
+    // Per asset: a good load on record, or only that the table began again.
     const marks = async () => Object.fromEntries((await rows(root, "select key, value from _croft.meta where key like 'last_good:%'"))
-      .map((r) => [String(r.key).slice("last_good:".length), String(r.value).split(":")[0]]));
+      .map((r) => [String(r.key).slice("last_good:".length), JSON.parse(String(r.value)).good ? "good" : "reset"]));
     expect(await marks()).toEqual({ compute: "good" });
     expect((await cli(root, ["rename", "compute", "machines", "--json"])).code).toBe(0);
     expect(await marks()).toEqual({ machines: "good", compute: "reset" });
@@ -554,6 +555,281 @@ describe("notifications", () => {
     const root = makeProject(vendors());
     await notifyScheduledFailure(root, failure({ scheduled: false }), { processEnv: { CROFT_NOTIFY_DRY: "1" } });
     await expect(Bun.file(notificationsPath(join(root, ".croft"))).exists()).resolves.toBe(false);
+  });
+});
+
+/** A source that serves `pages` one request at a time, then answers `status` once `failAfter` of them were served. */
+function pagedSource() {
+  let pages: Record<string, unknown>[][] = [];
+  let served = 0;
+  let failAfter = Infinity;
+  let status = 500;
+  let retryAfter: string | undefined;
+  const server = Bun.serve({
+    port: 0, hostname: "127.0.0.1",
+    fetch() {
+      if (served >= failAfter) return new Response("upstream exploded", { status, ...(retryAfter ? { headers: { "retry-after": retryAfter } } : {}) });
+      return Response.json(pages[served++] ?? []);
+    },
+  });
+  return {
+    url: `http://127.0.0.1:${server.port}/events`,
+    serve(next: Record<string, unknown>[][], o: { failAfter?: number; status?: number; retryAfter?: string } = {}) {
+      pages = next;
+      served = 0;
+      failAfter = o.failAfter ?? Infinity;
+      status = o.status ?? 500;
+      retryAfter = o.retryAfter;
+    },
+    stop: () => server.stop(true),
+  };
+}
+
+const events = (from: number, n: number) => Array.from({ length: n }, (_, i) => ({ id: from + i, seq: from + i }));
+
+describe("a load that did not finish is not mixed in", () => {
+  const source = pagedSource();
+  const before = PARTIAL_COMMIT.rows;
+  beforeEach(() => void (PARTIAL_COMMIT.rows = 7));
+  afterEach(() => void (PARTIAL_COMMIT.rows = before));
+  afterAll(() => source.stop());
+
+  const ingestOf = (extra = "\n  allowFailure: true,") => `import { ingest } from "@zabaca/croft";
+export default ingest({
+  key: "id", incremental: "seq",${extra}
+  async *rows({ http }) {
+    for (;;) {
+      const page = (await http.get("${source.url}")).json<Record<string, unknown>[]>();
+      if (!page.length) return;
+      yield page;
+    }
+  },
+});
+`;
+  const project = (extra?: string) => makeProject({
+    ...vendors(), "assets/events.ts": ingestOf(extra), "assets/totals.sql": "SELECT count(*)::INTEGER AS n FROM events\n",
+  });
+  const counted = async (root: string, table: string) => Number((await rows(root, `select count(*) n from ${table}`))[0]!.n);
+  const total = async (root: string) => Number((await rows(root, "select n from totals"))[0]!.n);
+  const codes = (out: Awaited<ReturnType<typeof runIn>>) => out.problems.map((p) => p.code);
+
+  // A part holds back the newest cursor value it has seen, so a page of 8 saves 7 rows.
+  /** 6 good rows, then 26 h later a load that saves 7 more before every attempt gets `status`. */
+  async function partlyLoaded(o: { status?: number; retryAfter?: string; extra?: string } = {}) {
+    const root = project(o.extra);
+    source.serve([events(1, 6)]);
+    expect((await runIn(root, [], at(0))).exit).toBe(0);
+    source.serve([events(7, 8)], { failAfter: 1, ...o });
+    return { root, out: await runIn(root, [], at(26)) };
+  }
+
+  test("a good load, then a load that saves part and fails: readers keep what they were built on and the run fails", async () => {
+    const { root, out } = await partlyLoaded();
+    expect(await counted(root, "events")).toBe(13);
+    expect(await total(root)).toBe(6);
+    expect(out.exit).toBe(1);
+    expect(out.data.status).toBe("failed");
+    expect(stepOf(out, "events").usingLastGood).toBeUndefined();
+    expect(stepOf(out, "totals")).toMatchObject({
+      status: "skipped",
+      skippedBecause: `input events failed (${out.data.runId}); a newer load of events was saved only in part, so what reads it keeps what it was built on`,
+    });
+    expect(codes(out)).not.toContain("SOURCE_FAILED");
+    const said = out.problems.find((p) => p.code === "NO_GOOD_LOAD")!;
+    expect(said).toMatchObject({ severity: "error", asset: "events", details: { loadedAt: "2026-09-21T06:00:00-07:00", ageSeconds: 93_600 } });
+    expect(said.message).toContain("saved only in part");
+    expect(said.message).toContain("26 h old");
+
+    // The next run, with the source still down, saves nothing: the same.
+    const again = await runIn(root, [], at(27));
+    expect(again.exit).toBe(1);
+    expect(stepOf(again, "totals").status).toBe("skipped");
+    expect(await total(root)).toBe(6);
+
+    // A run that does not load events at all.
+    const reader = await runIn(root, ["totals"], at(28));
+    expect(reader.exit).toBe(1);
+    expect(stepOf(reader, "totals")).toMatchObject({ status: "skipped", skippedBecause: "input events holds part of a load that did not finish, so this keeps what it was built on" });
+    expect(codes(reader)).toContain("NO_GOOD_LOAD");
+    expect(await total(root)).toBe(6);
+
+    // Back: the load finishes, and readers go on.
+    source.serve([events(14, 2)]);                    // the load resumes after the last part saved
+    const back = await runIn(root, [], at(29));
+    expect(back.exit).toBe(0);
+    expect(await total(root)).toBe(15);
+  });
+
+  test("rows that came late in a load that failed, then a plain outage", async () => {
+    const root = project();
+    source.serve([events(20, 6)]);
+    await runIn(root, [], at(0));
+    source.serve([events(30, 8), events(40, 8), events(1, 2)], { failAfter: 3 });
+    const late = await runIn(root, [], at(1));
+    expect(stepOf(late, "events").error?.details?.lateRows).toBe(2);
+    expect(late.exit).toBe(1);
+    source.serve([], { failAfter: 0 });
+    const out = await runIn(root, [], at(2));
+    expect(out.exit).toBe(1);
+    expect(stepOf(out, "totals").status).toBe("skipped");
+    expect(await total(root)).toBe(6);
+  });
+
+  test("a load still running elsewhere skips its reader without failing", async () => {
+    const { root } = await partlyLoaded();
+    const db = RunsDb.open(join(root, ".croft"));
+    try {
+      tryAcquire(db, ["events"], "r_other");
+      const out = await runIn(root, ["totals"], at(27));
+      expect(out.exit).toBe(0);
+      expect(stepOf(out, "totals").skippedBecause).toBe("input events is being loaded by run r_other, which has saved only part of that load so far");
+      release(db, "r_other");
+    } finally {
+      db.close();
+    }
+  });
+
+  const confirmed = async (root: string, argv: string[]) => {
+    await closeAllWarehouses();
+    let r = await cli(root, [...argv, "--json"]);
+    if (r.code === 5) r = await cli(root, ["confirm", r.json!.confirmation.token, "--json"]);
+    expect(r.json?.problems.filter((p: { severity: string }) => p.severity === "error")).toEqual([]);
+    await closeAllWarehouses();
+    return r;
+  };
+
+  test("a first load that never finished, deleted and restored, is still not a load", async () => {
+    const root = project();
+    source.serve([events(1, 8)], { failAfter: 1 });       // of 12 rows: 500 part way, 7 saved
+    expect((await runIn(root, [], at(0))).exit).toBe(1);
+    expect(await counted(root, "events")).toBe(7);
+    await confirmed(root, ["delete", "events"]);
+    await confirmed(root, ["restore", "events"]);
+    source.serve([], { failAfter: 0 });
+    const out = await runIn(root, [], at(1));
+    expect(out.exit).toBe(1);
+    expect(stepOf(out, "events").usingLastGood).toBeUndefined();
+    expect(stepOf(out, "totals").status).toBe("skipped");
+    expect(await rows(root, "select 1 from information_schema.tables where table_name = 'totals'")).toEqual([]);
+  });
+
+  test("a table with a part in it keeps that through delete and restore", async () => {
+    const { root } = await partlyLoaded();
+    await confirmed(root, ["delete", "events"]);
+    await confirmed(root, ["restore", "events"]);
+    const out = await runIn(root, [], at(27));
+    expect(out.exit).toBe(1);
+    expect(await total(root)).toBe(6);
+  });
+
+  test("a version trashed with no record of its load is not known to be whole", async () => {
+    const root = project();
+    source.serve([events(1, 6)]);
+    await runIn(root, [], at(0));
+    await confirmed(root, ["delete", "events"]);
+    // As a version trashed before the record went with it.
+    const dir = join(root, ".croft", "trash", "events");
+    const file = join(dir, readdirSync(dir).find((f) => f.endsWith(".duckdb"))!);
+    const db = await DuckDBInstance.create(file);
+    const c = await db.connect();
+    await c.run("DROP TABLE _croft.meta");
+    c.disconnectSync();
+    db.closeSync();
+    await confirmed(root, ["restore", "events"]);
+    source.serve([], { failAfter: 0 });
+    const out = await runIn(root, [], at(1));
+    expect(out.exit).toBe(1);
+    expect(stepOf(out, "events").usingLastGood).toBeUndefined();
+  });
+
+  test("inside a known wait, a first load saved in part blocks its readers", async () => {
+    const root = project();
+    source.serve([events(1, 8)], { failAfter: 1, status: 429, retryAfter: "7200" });
+    expect((await runIn(root, [], at(0))).exit).toBe(1);
+    const held = await runIn(root, [], at(0.5));
+    expect(codes(held)).toContain("HTTP_WAIT");
+    expect(held.exit).toBe(1);
+    expect(stepOf(held, "totals").status).toBe("skipped");
+  });
+
+  test("inside a known wait, so does a part saved after a good load", async () => {
+    const { root } = await partlyLoaded({ status: 429, retryAfter: "7200" });
+    const held = await runIn(root, [], at(26.5));
+    expect(codes(held)).toContain("HTTP_WAIT");
+    expect(held.exit).toBe(1);
+    expect(await total(root)).toBe(6);
+  });
+
+  test("an ingest without allowFailure is as before inside a wait", async () => {
+    const root = project("");
+    source.serve([events(1, 8)], { failAfter: 1, status: 429, retryAfter: "7200" });
+    expect((await runIn(root, [], at(0))).exit).toBe(1);
+    const held = await runIn(root, [], at(0.5));
+    expect(held.exit).toBe(0);
+    expect(await total(root)).toBe(7);
+  });
+});
+
+describe("a report built by a run that does not load the source", () => {
+  test("says SOURCE_FAILED with the age, also through a transform that is not rebuilt", async () => {
+    const root = makeProject({
+      ...vendors(), "assets/spend.sql": "SELECT vendor, amount FROM compute_amounts UNION ALL SELECT 'hosting', amount FROM hosting\n",
+      "assets/compute_amounts.sql": "SELECT 'compute' AS vendor, amount FROM compute\n",
+    });
+    await runIn(root, [], at(0));
+    api.down.compute = 500;
+    await runIn(root, [], at(1));
+    api.rows.hosting = [{ id: 1, amount: 5 }, { id: 2, amount: 6 }];
+    const out = await runIn(root, ["hosting"], at(26));
+    expect(out.exit).toBe(0);
+    expect(out.data.steps.map((s) => [s.asset, s.status])).toEqual([["hosting", "ok"], ["spend", "ok"]]);
+    const said = out.problems.filter((p) => p.code === "SOURCE_FAILED");
+    expect(said.map((p) => [p.asset, p.severity])).toEqual([["compute", "warning"]]);
+    expect(said[0]!.message).toContain("its data from 2026-09-21T06:00:00-07:00 (26 h old)");
+  });
+
+  test("says nothing once the source has loaded again", async () => {
+    const root = await loadedThenDown();
+    await runIn(root, [], at(1));
+    delete api.down.compute;
+    await runIn(root, ["compute"], at(2));
+    api.rows.hosting = [{ id: 1, amount: 7 }];
+    const out = await runIn(root, ["hosting"], at(3));
+    expect(out.problems.map((p) => p.code)).not.toContain("SOURCE_FAILED");
+  });
+});
+
+describe("the age, wherever the failure is told", () => {
+  test("logs --runs", async () => {
+    const root = await loadedThenDown();
+    await runIn(root, [], at(26));
+    await closeAllWarehouses();
+    const text = await cli(root, ["logs", "--runs"]);
+    expect(text.stdout).toContain("may fail: used data 26 h old");
+  });
+
+  test("a notification of a run in which something else failed too", () => {
+    const error = { severity: "error" as const, code: "HTTP_ERROR", message: "boom", hint: "", docs: "" };
+    const m = desktopMessage("shop", [
+      { asset: "compute", error, usingLastGood: { loadedAt: "2026-09-21T06:00:00-07:00", ageSeconds: 93_600 } },
+      { asset: "hosting", error },
+    ], { text: (t) => t, data: (t) => t }, "r_1");
+    expect(m.body).toContain("compute failed too; the run used its data from 26 h ago.");
+  });
+
+  test("a table whole but with no record says no good load is on record", async () => {
+    const root = await loadedThenDown();
+    await closeAllWarehouses();
+    rmSync(join(root, ".croft"), { recursive: true, force: true });
+    const db = await DuckDBInstance.create(join(root, "warehouse.duckdb"));
+    const c = await db.connect();
+    await c.run("DELETE FROM _croft.meta WHERE key LIKE 'last_good:%'");
+    c.disconnectSync();
+    db.closeSync();
+    const out = await runIn(root, [], at(1));
+    expect(out.exit).toBe(1);
+    expect(stepOf(out, "spend").skippedBecause).toBe(
+      `input compute failed (${out.data.runId}); compute may fail, but no good load of it is on record to use: a load that finishes records one`);
   });
 });
 

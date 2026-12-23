@@ -6,7 +6,8 @@ lib/, so the first line of it is where to look. A map() failure also gives detai
 it received.
 
 An asset can also stop itself on purpose with fail("CODE", "message") from @zabaca/croft: croft reports that as
-ASSET_CODE_ERROR with details.requestedCode (only KEYSET_STUCK keeps its own code).
+ASSET_CODE_ERROR with details.requestedCode (only KEYSET_STUCK and SOURCE_UNAVAILABLE keep their own code:
+croft docs SOURCE_UNAVAILABLE).
 
 Nothing was written for the step, and its cursor did not move. Its downstream assets are skipped in this run.
 

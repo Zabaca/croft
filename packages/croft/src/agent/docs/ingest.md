@@ -248,7 +248,8 @@ When its source fails, its retries included, what reads the table is built from 
 assets run as usual, and the run exits 0 with the warning SOURCE_FAILED, which says why and how old the data is.
 status, the run's JSON and the notifications say the same until the source loads again. It covers only the source
 (no answer, 5xx, 429, a refused key, fail("SOURCE_UNAVAILABLE") for a client library or a database), never a
-failed check, a shrink or a mistake in the code, and it needs one earlier good load. croft docs SOURCE_FAILED.
+failed check, a shrink or a mistake in the code. It needs one earlier good load, and a table holding part of a load
+that did not finish is not one: its readers are skipped and the run fails (NO_GOOD_LOAD). croft docs SOURCE_FAILED.
 
 ## Changing an ingest that has data
 

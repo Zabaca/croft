@@ -10,11 +10,13 @@
 import { existsSync } from "node:fs";
 import { isAbsolute, join, relative } from "node:path";
 import { CroftError } from "../../core/errors.ts";
-import type { Problem } from "../../core/types.ts";
+import { spanText } from "../../core/time.ts";
+import type { Problem, UsingLastGood } from "../../core/types.ts";
 import { DEFAULT_TAIL_LINES, follow, logPath, tail } from "../../history/logs.ts";
 import { FAILED_STATUSES, isRunId, type RunRecord, type RunsDb, type StepRecord } from "../../history/runs-db.ts";
 import { NAME_PATTERN } from "../../project/discover.ts";
 import type { Project } from "../../project/root.ts";
+import { usingLastGoodOf } from "../../run/last-good.ts";
 import type { CommandImpl, Ctx } from "../command.ts";
 import { formatCount, formatDuration, formatProblem } from "../render.ts";
 import { effectiveStatus, openRunsDb, runAlive, runningEntries, zoned } from "./status.ts";
@@ -46,6 +48,8 @@ export interface RunEntry {
     asset: string; attempt: number; status: string; reason: string | null; startedAt: string; finishedAt: string | null;
     durationMs: number | null; rows: { in: number | null; added: number | null; updated: number | null };
     error: { code: string; message: string } | null; logsCommand: string;
+    /** A failure that was allowed (allowFailure): the last good load in use, and its age at this run. */
+    usingLastGood?: UsingLastGood;
   }[];
 }
 
@@ -219,6 +223,7 @@ function listRuns(ctx: Ctx, db: RunsDb, target: Target, failed: boolean, dead: S
         rows: { in: s.rowsIn, added: s.added, updated: s.updated },
         error: s.error ? { code: s.error.code, message: ctx.env.redact(s.error.message) } : null,
         logsCommand: `croft logs ${s.runId}`,
+        ...(usingLastGoodOf(s.error) ? { usingLastGood: usingLastGoodOf(s.error)! } : {}),
       })),
     };
   });
@@ -312,7 +317,8 @@ export function formatRuns(runs: RunEntry[]): string {
     lines.push(`${r.runId}  ${r.status}  ${r.trigger}${r.human ? "" : " (scheduled)"}  ${r.startedAt}${r.durationMs !== null ? `  ${formatDuration(r.durationMs)}` : ""}`);
     for (const s of r.steps) {
       const rows = s.rows.in !== null ? `  ${formatCount(s.rows.in)} in, +${formatCount(s.rows.added ?? 0)} added, ${formatCount(s.rows.updated ?? 0)} updated` : "";
-      const err = s.error ? `  ${s.error.code}: ${s.error.message}` : "";
+      const used = s.usingLastGood ? `  may fail: used data ${spanText(s.usingLastGood.ageSeconds * 1000)} old` : "";
+      const err = s.error ? `  ${s.error.code}: ${s.error.message}${used}` : "";
       lines.push(`  ${s.status.padEnd(11)} ${s.asset}${s.attempt > 1 ? ` (attempt ${s.attempt})` : ""}${s.durationMs !== null ? `  ${formatDuration(s.durationMs)}` : ""}${rows}${err}`);
     }
   }

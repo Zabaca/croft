@@ -55,7 +55,7 @@ import { join } from "node:path";
 import { CroftError, problem } from "../../core/errors.ts";
 import { formatInstant, parseInstant } from "../../core/time.ts";
 import { recordAlive } from "../../core/proc.ts";
-import type { AssetKind, ExtensionFilesView, Problem, Reason } from "../../core/types.ts";
+import type { AssetKind, ExtensionFilesView, Problem, Reason, UsingLastGood } from "../../core/types.ts";
 import { type ExtensionSearch, extensionFilesLine, inspectExtensionFiles, modesNeeded } from "../../db/extension-status.ts";
 import { assessCopyPolicy, type CloneProbe, copyCostlyProblem, notClonedProblem, type ProbeOptions } from "../../db/copy-policy.ts";
 import { failedPassProblem, type MaintenanceView, maintenanceView, readState } from "../../db/lake-maintenance-state.ts";
@@ -72,7 +72,7 @@ import { type Project, warehouseExists } from "../../project/root.ts";
 import { readServeRecord } from "../../read/locate.ts";
 import { deletedByCroft } from "../../safety/trash.ts";
 import { type EngineChange, engineWords } from "../../run/engine-change.ts";
-import { lastGoodAt, sourceFailed } from "../../run/last-good.ts";
+import { lastGoodAt, sourceFailed, usingLastGoodOf } from "../../run/last-good.ts";
 import { editedProblem, engineChangeOf, staleReasons, type StaleView } from "../../run/staleness.ts";
 import type { AssetScheduleView, HoldCode } from "../../schedule/due.ts";
 import { croftHome, type CroftHome } from "../../schedule/home.ts";
@@ -107,7 +107,7 @@ export interface StatusAsset {
   rows: number | null;
   lastRun: LastRun | null;
   /** Its last run failed and was allowed (allowFailure): what reads it uses the data of this load. */
-  usingLastGood?: { loadedAt: string; code: string };
+  usingLastGood?: UsingLastGood;
   next: AssetNext;
   /** A bare `croft run` would update it: staleReasons is not empty. */
   stale: boolean;
@@ -689,10 +689,10 @@ export async function collectStatus(project: Project, now: Date, o: { resolved?:
       };
       if (file && hold) out.hold = { code: hold.code, reason: hold.reason };
       // An allowed failure that is still the asset's latest run (runner.ts): which load its readers use, and how old.
-      const since = (step?.error?.details?.usingLastGood as { loadedAt?: unknown } | undefined)?.loadedAt;
-      if (file && status === "failed" && step?.error && typeof since === "string") {
-        out.usingLastGood = { loadedAt: since, code: step.error.code };
-        sourcesDown.push(sourceFailed({ asset: name, file: file.file, runId: step.runId, error: step.error, used: lastGoodAt(since, tz, now) }));
+      const used = usingLastGoodOf(step?.error);
+      if (file && status === "failed" && step?.error && used) {
+        out.usingLastGood = lastGoodAt(used.loadedAt, tz, now);
+        sourcesDown.push(sourceFailed({ asset: name, file: file.file, runId: step.runId, error: step.error, used: out.usingLastGood }));
       }
       const engine = view && reasons.includes("code_changed") ? engineChangeOf(view) : null;
       if (engine) out.engineChanged = engine;

@@ -30,7 +30,7 @@ import { appendFileSync, existsSync, mkdirSync, readFileSync } from "node:fs";
 import { basename, join } from "node:path";
 import { setTimeout as sleepMs } from "node:timers/promises";
 import { CroftError } from "../core/errors.ts";
-import { now as clockNow, spanWords } from "../core/time.ts";
+import { now as clockNow, spanText } from "../core/time.ts";
 import type { Problem } from "../core/types.ts";
 import { staticSecrets } from "../cli/commands/describe.ts";
 import { CROFT_VERSION } from "../cli/version.ts";
@@ -158,9 +158,12 @@ export function desktopMessage(project: string, failed: ScheduledFailure["failed
   // Redact, then collapse and cut: cutting first could leave a secret's prefix that no pattern matches.
   const text = first.error ? cut(oneLine(redact.text(first.error.message)), MESSAGE_CHARS) : "";
   const what = first.error ? `: ${first.error.code}: ${/[.!?…]$/.test(text) ? text : `${text}.`}` : ".";
-  const oldest = Math.max(0, ...failed.map((f) => f.usingLastGood?.ageSeconds ?? 0));
-  const went = !stopped.length ? ` The run went on with ${failed.length === 1 ? "its data" : "their data, the oldest"} from ${spanWords(oldest)} ago.`
-    : stopped.length < failed.length ? ` ${listOf(failed.filter((f) => f.usingLastGood))} failed too; the run used the last good data.` : "";
+  const allowed = failed.filter((f) => f.usingLastGood);
+  const from = `from ${spanText(Math.max(0, ...allowed.map((f) => f.usingLastGood!.ageSeconds)) * 1000)} ago`;
+  const its = allowed.length === 1 ? `its data ${from}` : `their data, the oldest ${from}`;
+  const went = !allowed.length ? ""
+    : !stopped.length ? ` The run went on with ${its}.`
+    : ` ${listOf(allowed)} failed too; the run used ${its}.`;
   return { title, body: `${listed} failed in ${o.scheduled === false ? "a run" : "a scheduled run"}${what}${went} See it with: croft logs ${asset} --failed` };
 }
 

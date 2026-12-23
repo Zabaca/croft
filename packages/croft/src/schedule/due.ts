@@ -61,7 +61,7 @@ import { dirname, join, relative, resolve, sep } from "node:path";
 import { version as duckdbVersion } from "@duckdb/node-api";
 import { CODES, isCode, problem } from "../core/errors.ts";
 import { recordAlive } from "../core/proc.ts";
-import { zonedParts, spanWords } from "../core/time.ts";
+import { zonedParts, spanText } from "../core/time.ts";
 import type { AssetKind, Hold, Incremental, Problem, Reason } from "../core/types.ts";
 import type { CatalogAsset } from "../history/catalog.ts";
 import { RUNS_DB_FILE, RunsDb, type ScheduleStateRow, type StepRecord } from "../history/runs-db.ts";
@@ -933,7 +933,7 @@ export function scheduleHeld(o: {
     return { reason, problem: { ...p, severity: "warning" } };
   }
   const zone = o.approved !== null && o.loads && o.timeZoneChanged ? o.timeZoneChanged : null;
-  const edited = `${o.approved === null ? "new: " : ""}code edited${o.editedAt !== null ? ` ${spanWords((o.now.getTime() - o.editedAt) / 1000)} ago` : ""}`;
+  const edited = `${o.approved === null ? "new: " : ""}code edited${o.editedAt !== null ? ` ${spanText(o.now.getTime() - o.editedAt)} ago` : ""}`;
   const reason = zone
     ? `the project time zone changed (${zone.from} → ${zone.to}) since it was last run by hand; ${run} releases it`
     : o.loads
