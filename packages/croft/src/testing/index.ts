@@ -10,12 +10,12 @@
 //     reads the asset is still not built;
 //   - the warehouse is a new file, whatever croft.json says: a lake project's catalog and bucket are not opened,
 //     and secretsFrom is not run;
+//   - the loaded project is kept between builds while its files are unchanged (testing/code.ts);
 //   - fetch and, when asked, Date are swapped under the asset's code (testing/sandbox.ts).
 import { existsSync, mkdtempSync, readFileSync, realpathSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { checksHook, runWarnings } from "../checks/run.ts";
-import { bindProject as bindSql } from "../cli/commands/validate.ts";
 import { type Code, CroftError, problem } from "../core/errors.ts";
 import { now as clockNow } from "../core/time.ts";
 import type { Check, Problem, StepResult } from "../core/types.ts";
@@ -28,17 +28,17 @@ import { normalizePins, type Pin } from "../load/types.ts";
 import { declaredShape } from "../project/declared.ts";
 import { ProjectEnv } from "../project/env.ts";
 import { findRoot, loadProject, notFound, type Project, runResources } from "../project/root.ts";
-import { resolveProject } from "../project/resolve.ts";
 import { didYouMean } from "../project/suggest.ts";
 import type { LoadedTsAsset, TsAssetSpec } from "../project/ts-asset.ts";
 import { croftError, runIngest, StepProgress } from "../run/ingest.ts";
-import { loadErrors, type PlannedStep, planRun } from "../run/plan.ts";
+import { loadErrors, type PlannedStep } from "../run/plan.ts";
 import { withProjectChecks } from "../run/runner.ts";
 import { runSqlStep } from "../run/sql.ts";
 import type { StepInput, StepOutcome } from "../run/step.ts";
 import { runTransform } from "../run/transform.ts";
 import type { FileIngest, IngestContext, RowsIngest, RowSource, TransformConfig, TransformContext } from "../types.ts";
 import type { BuildOptions, Built, ColumnPin, GivenRows, Row, TestCheck, TestColumn } from "./api.d.ts";
+import { type ProjectCode, projectCode } from "./code.ts";
 import { atTime, type Requests, withClock, withRequests } from "./sandbox.ts";
 
 export type * from "./api.d.ts";
@@ -116,18 +116,19 @@ async function buildIn(dir: string, project: Project, targets: string[], options
   requests: Requests): Promise<Map<string, Result>> {
   // Only test secrets: neither .env, the shell nor secretsFrom is read for a value.
   const env = new ProjectEnv({ root: project.root, fileValues: new Map(Object.entries(options.secrets ?? {})), shell: {} });
-  // Every asset, as a first `croft run` would plan it; `catalog: []` and `isolated` keep the project's run state out.
-  const at = { root: project.root, timezone: project.timezone };
-  const plan = await withProjectChecks(await planRun({ ...at, selectors: [], catalog: [], isolated: true }), project, env);
+  // Every asset, as a first `croft run` would plan it, with nothing of the project's run state.
+  const code = await projectCode(project);
+  const plan = await withProjectChecks(code.plan, project, env);
   const byName = new Map(plan.steps.map((s) => [s.asset, s]));
   const given = options.given ?? {};
   const needed = closure(byName, plan.problems, targets, given, options);
-  const outputs = await sqlOutputs(project, Object.keys(given).filter((n) => byName.get(n)!.kind === "sql"));
+  const outputs = await sqlOutputs(code, Object.keys(given).filter((n) => byName.get(n)!.kind === "sql"));
 
   const stateDir = project.paths.stateDir;
   const warehouse = openWarehouse({
     path: project.paths.database, mode: "read_write", writeIntent: false, register: false, label: "the test warehouse",
-    timezone: project.timezone, root: project.root, stateDir, ...runResources(project.config), isTTY: false,
+    // Made-up rows are few, and a thread for each core costs more than it does on them.
+    timezone: project.timezone, root: project.root, stateDir, threads: 1, ...runResources(project.config), isTTY: false,
   });
   const runs = RunsDb.open(stateDir);
   const results = new Map<string, Result>();
@@ -261,12 +262,10 @@ function missedColumn(p: Problem, given: Readonly<Record<string, GivenRows>>): P
 
 /** The columns each given SQL asset's SELECT has over the declared columns of what it reads, when they are certain
  *  (the bind check `croft validate` makes with nothing built). */
-async function sqlOutputs(project: Project, given: readonly string[]): Promise<Map<string, Record<string, Pin>>> {
+async function sqlOutputs(code: ProjectCode, given: readonly string[]): Promise<Map<string, Record<string, Pin>>> {
   const out = new Map<string, Record<string, Pin>>();
   if (!given.length) return out;
-  const resolved = await resolveProject({ root: project.root, timezone: project.timezone, builtHashes: () => null, isolated: true, keepOutput: true });
-  const order = [...resolved.graph.order, ...resolved.assets.map((a) => a.name).filter((n) => !resolved.graph.order.includes(n))];
-  const bound = await bindSql(resolved.assets, order, new Set(resolved.assets.map((a) => a.name)), [], project.timezone);
+  const bound = await code.bound();
   for (const name of given) {
     const columns = bound.outputs.get(name);
     if (!columns || bound.open.has(name)) continue;

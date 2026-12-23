@@ -119,8 +119,10 @@ asset's rows in `given`. `Bun.connect`, `Bun.sql`, `WebSocket`, `node:http2` and
 
 - `now` freezes the clock: code that waits for `Date.now()` to move never ends. SQL's `now()` and
   `current_date` are DuckDB's and are not moved. `Bun.sleep` and timers take real time (`spyOn` them).
-- A build loads the whole project, as a run does: about a second on a project of 30 assets. Name several
-  assets in one build() rather than building each. Raise `bun test --timeout` if a test makes many.
+- The first build of a `bun test` process loads the project, about a second on 30 assets, and keeps it
+  while the files are unchanged. After that a build costs what its assets do, roughly 0.1 s each, so name
+  several assets in one build() rather than building each. Builds are apart from each other, so
+  `test.concurrent` runs many side by side.
 - Each build starts empty: no saved cursor, no earlier rows. So a merge over existing rows, `newRows()` after
   a first run and `allowShrink` are not tested by it.
 - A file ingest that `assets` names reads the project's files/; given rows may carry `_file`.

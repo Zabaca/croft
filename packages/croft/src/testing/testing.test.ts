@@ -342,6 +342,44 @@ describe("the project is left alone", () => {
     expect(readdirSync(root, { recursive: true }).filter((f) => !String(f).startsWith("node_modules")).sort()).toEqual(listed);
   });
 
+  test("a later build sees what has changed in the project's files since the one before", async () => {
+    const root = shop();
+    const given = { orders: [ORDER(1, 20, "2026-01-02T12:00:00Z")] };
+    expect((await build("top_days", { root, given })).rows("top_days")).toHaveLength(1);
+
+    writeFileSync(join(root, "assets/top_days.sql"), TOP.replace("revenue > 10", "revenue > 100").replace("-- check: min_rows(1)\n", ""));
+    expect((await build("top_days", { root, given })).rows("top_days")).toEqual([]);
+
+    writeFileSync(join(root, "assets/order_count.sql"), "SELECT count(*) AS n FROM orders\n");
+    expect((await build("order_count", { root, given })).rows("order_count")).toEqual([{ n: 1 }]);
+
+    writeFileSync(join(root, "croft.json"), JSON.stringify({ timezone: "Pacific/Auckland" }));
+    expect((await build("daily_revenue", { root, given })).rows<{ day: string }>("daily_revenue")[0]!.day).toBe("2026-01-03");
+  });
+
+  test("builds one after another each have their own secret, stub, since and clock", async () => {
+    const root = shop();
+    const one = async (token: string, id: number, day: string) => {
+      const asked: TestRequest[] = [];
+      const built = await build("orders", {
+        root, now: `${day}T12:00:00Z`, since: { orders: `${day}T00:00:00Z` }, secrets: { SHOP_TOKEN: token },
+        http: (request) => {
+          asked.push(request);
+          return [ORDER(id, 1, `${day}T06:00:00Z`)];
+        },
+      });
+      return { built, asked };
+    };
+    for (const [token, id, day] of [["first", 1, "2026-01-02"], ["second", 2, "2026-03-04"]] as const) {
+      const { built, asked } = await one(token, id, day);
+      expect(built.rows<{ id: number }>("orders").map((r) => r.id)).toEqual([id]);
+      expect(asked).toHaveLength(1);
+      expect(asked[0]!.headers.get("authorization")).toBe(`Bearer ${token}`);
+      expect(asked[0]!.url).toContain(encodeURIComponent(day));
+      expect(built.log("orders")).toContain(`since ${day}`);
+    }
+  });
+
   test("a lake project's catalog and bucket are never contacted", async () => {
     let reached = 0;
     const server = Bun.listen({ hostname: "127.0.0.1", port: 0, socket: { open: (s) => { reached++; s.end(); }, data: () => {} } });
