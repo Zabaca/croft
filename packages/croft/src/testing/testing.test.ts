@@ -182,6 +182,7 @@ describe("code over a stubbed http, secrets, since and clock", () => {
 
   test("node:http and raw sockets are refused, and nothing is sent", async () => {
     let reached = 0;
+    const closed = Promise.withResolvers<void>();
     const server = Bun.listen({ hostname: "127.0.0.1", port: 0, socket: { open: (s) => { reached++; s.end(); }, data: () => {} } });
     try {
       const asset = (body: string) => `import { ingest } from "@zabaca/croft";
@@ -200,8 +201,11 @@ export default ingest({ async *rows() {
       await expect(build("a", { root, http: () => [] })).rejects.toThrow(/a made a request a test cannot answer, GET http:\/\/127.0.0.1\/a \(node:http\)/);
       await expect(build("b", { root })).rejects.toThrow(/POST http:\/\/127.0.0.1\/b/);
       await expect(build("c", { root })).rejects.toThrow(/TCP 127.0.0.1:/);
-      await Bun.sleep(50);
-      expect(reached).toBe(0);
+      // One connection of the test's own, awaited: had a build's request been sent, it would be counted before it.
+      const own = await Bun.connect({ hostname: "127.0.0.1", port: server.port, socket: { data: () => {}, close: () => closed.resolve() } });
+      await closed.promise;
+      own.end();
+      expect(reached).toBe(1);
     } finally {
       server.stop(true);
     }
@@ -232,7 +236,7 @@ export default ingest({ async *rows() {
     const root = makeProject({
       "assets/a.ts": `import { ingest } from "@zabaca/croft";
 export default ingest({ async *rows() {
-  for (const id of [1, 2]) { await Bun.sleep(5); yield [{ id, at: new Date().toISOString(), ms: Date.now() }]; }
+  for (const id of [1, 2]) { await new Promise(setImmediate); yield [{ id, at: new Date().toISOString(), ms: Date.now() }]; }
 } });
 `,
       "assets/b.sql": "SELECT id, _loaded_at AS loaded FROM a ORDER BY id\n",
