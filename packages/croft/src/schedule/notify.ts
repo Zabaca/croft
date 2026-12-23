@@ -46,8 +46,8 @@ export interface ScheduledFailure {
   /** The project's name: its folder's (a path is cut to its last segment). */
   project: string;
   runId: string;
-  /** Assets whose step failed, crashed or was interrupted. `usingLastGood`: the failure was allowed (allowFailure),
-   *  and what reads the asset uses its last good load. */
+  /** Assets whose step failed, crashed or was interrupted, and ingests nothing was built from (NO_GOOD_LOAD).
+   *  `usingLastGood`: the failure was allowed (allowFailure), and what reads the asset uses its last good load. */
   failed: { asset: string; error: Problem | null; usingLastGood?: { loadedAt: string; ageSeconds: number } }[];
   /** false: a run by hand that nobody watches (runner.ts), posted to the webhook only. Default true. */
   scheduled?: boolean;
@@ -164,7 +164,8 @@ export function desktopMessage(project: string, failed: ScheduledFailure["failed
   const went = !allowed.length ? ""
     : !stopped.length ? ` The run went on with ${its}.`
     : ` ${listOf(allowed)} failed too; the run used ${its}.`;
-  return { title, body: `${listed} failed in ${o.scheduled === false ? "a run" : "a scheduled run"}${what}${went} See it with: croft logs ${asset} --failed` };
+  const head = main.every((f) => f.error?.code === "NO_GOOD_LOAD") ? `What reads ${listed} was not rebuilt` : `${listed} failed`;
+  return { title, body: `${head} in ${o.scheduled === false ? "a run" : "a scheduled run"}${what}${went} See it with: croft logs ${asset} --failed` };
 }
 
 function oneLine(s: string): string {

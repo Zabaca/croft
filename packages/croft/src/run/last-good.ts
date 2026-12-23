@@ -129,7 +129,7 @@ function lastLoadStep(runs: Pick<RunsDb, "sqlite">, asset: string, after: string
 export type LoadState = { mayFail: boolean } & ({ kind: "absent" | "none" } | { kind: "partial" | "good"; loadedAt: string });
 
 /** Read under a short read lease. */
-export async function loadState(warehouse: Warehouse, runs: Pick<RunsDb, "sqlite">, asset: string): Promise<LoadState> {
+export async function loadState(warehouse: Warehouse, runs: Pick<RunsDb, "sqlite">, asset: string, signal?: AbortSignal): Promise<LoadState> {
   return warehouse.read(async (db): Promise<LoadState> => {
     if (!(await hasState(db))) return { kind: "absent", mayFail: false };
     const mark = await readMark(db, asset);
@@ -142,7 +142,7 @@ export async function loadState(warehouse: Warehouse, runs: Pick<RunsDb, "sqlite
     // To the millisecond, as run history keeps a step's finish.
     const written = recorded.us === null ? null : BigInt(recorded.us) / 1000n;
     return { kind: written !== null && written > parseInstant(loadedAt) / 1000n ? "partial" : "good", loadedAt, mayFail };
-  }, { purpose: `find the last good load of ${asset}` });
+  }, { purpose: `find the last good load of ${asset}`, ...(signal ? { signal } : {}) });
 }
 
 /** The asset's latest step that says how a load of it ended (not a skip, a restore or a delete of rows). */
@@ -170,9 +170,9 @@ export function noGoodLoad(o: { asset: string; file?: string; runId?: string; st
   return problem("NO_GOOD_LOAD", {
     asset, ...(o.file ? { file: o.file } : {}), ...(o.runId ? { runId: o.runId } : {}),
     message: `${what}; what reads it is not rebuilt and keeps what it was built on`,
-    hint: `croft run ${asset} once its source answers: a load that finishes is one to read`,
+    hint: `croft run ${asset} once its source answers; a source gone for good: croft docs NO_GOOD_LOAD (accept the table, or restore an older one)`,
     effect: "what reads it was not rebuilt",
-    fix: { kind: "command", description: `finish a load of ${asset}`, command: `croft run ${asset}` },
+    fix: { kind: "manual", description: `finish a load of ${asset}, or croft docs NO_GOOD_LOAD` },
     ...(used ? { details: { loadedAt: used.loadedAt, ageSeconds: used.ageSeconds } } : {}),
   });
 }

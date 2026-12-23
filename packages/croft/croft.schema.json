@@ -286,7 +286,7 @@
           "default": true
         },
         "webhook": {
-          "description": "http(s) URL that receives the failure envelope of a scheduled run, and of a run not at a terminal in which an ingest with allowFailure failed",
+          "description": "http(s) URL that receives the failure envelope of a scheduled run, and of a run not at a terminal in which an ingest with allowFailure failed or whose only failure is NO_GOOD_LOAD",
           "type": ["string", "null"],
           "pattern": "^https?://\\S+$",
           "default": null

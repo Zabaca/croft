@@ -14,5 +14,16 @@ table, or that was trashed by a croft that kept no record of its load; or on a m
 a table loaded before allowFailure was added. The next load that finishes records one.
 
 What to do: croft logs <asset> --failed for why the load stopped, then croft run <asset> once the source answers.
-The load resumes from the last part saved. Until then, tell the user which reports were not rebuilt. Do not remove
-allowFailure to make the run pass: the reports would then be built from a part of a load.
+The load resumes from the last part saved. Until then, tell the user which reports were not rebuilt.
+
+A source that is gone for good never finishes that load. There are two ways out, and both decide what the reports
+are built from, so ask the user first:
+- Accept the table as it is: put return; at the top of rows(), so it yields nothing, croft run <asset>, and take
+  the return out again. That load finishes, so the table, part load and all, counts as a good one. Its age is then counted from that run, not
+  from when the rows were fetched, so tell the user how old they really are.
+- Go back to an older version: croft restore lists what the trash keeps, and croft restore <asset> [--at <time>]
+  puts one back after a confirmation. A version helps only if its own load had finished. The trash has one only if
+  something replaced or removed the table (--rebuild, --allow-shrink, croft delete); a part load alone puts none
+  there.
+
+Removing allowFailure is not a way out: a run that loads the ingest still fails, and skips what reads it.

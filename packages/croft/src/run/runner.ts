@@ -212,6 +212,8 @@ export interface RunnerOptions {
   retryDelaysMs?: readonly number[];
   /** Overrides RETRY_WAIT_LIMIT_MS (tests). */
   retryWaitLimitMs?: number;
+  /** Overrides how long a run by hand waits for the database file (tests). */
+  lockWaitMs?: number;
   concurrency?: number;
   /** Overrides every asset's no-progress timeout (tests). */
   timeoutMs?: number;
@@ -628,11 +630,17 @@ async function afterRun(o: RunnerOptions, out: RunOutcome): Promise<void> {
   const scheduled = o.trigger === "schedule";
   const failed = out.data.steps.filter((s) => s.status === "failed")
     .map((s) => ({ asset: s.asset, error: s.error ?? null, ...(s.usingLastGood ? { usingLastGood: s.usingLastGood } : {}) }));
+  // NO_GOOD_LOAD fails a run with no failed step of its own: the reader was skipped.
+  const unbuilt = out.problems.filter((p) => p.code === "NO_GOOD_LOAD" && !failed.some((f) => f.asset === p.asset))
+    .map((p) => ({ asset: p.asset!, error: p }));
   // A failure that was allowed leaves the exit code 0, so whatever waits on the run (cron, CI) learns it from the
   // webhook alone. A person at a terminal reads it in the result.
-  const unwatched = !scheduled && o.interactive !== true && Boolean(o.project.config.notify.webhook) && failed.some((f) => f.usingLastGood);
-  if ((scheduled && failed.length > 0) || unwatched) {
-    const failure: ScheduledFailure = { project: root, runId: out.data.runId, failed, ...(scheduled ? {} : { scheduled: false }) };
+  // So is a run whose only failure is a report not rebuilt: nothing was tried that anyone saw fail.
+  const unwatched = !scheduled && o.interactive !== true && Boolean(o.project.config.notify.webhook)
+    && (failed.some((f) => f.usingLastGood) || (failed.length === 0 && unbuilt.length > 0));
+  const told = [...failed, ...unbuilt];
+  if ((scheduled && told.length > 0) || unwatched) {
+    const failure: ScheduledFailure = { project: root, runId: out.data.runId, failed: told, ...(scheduled ? {} : { scheduled: false }) };
     // The run's own ProjectEnv: its declared secrets and what secret() handed out are redacted too.
     await quietly(() => o.hooks?.notifyScheduledFailure
       ? o.hooks.notifyScheduledFailure(root, failure)
@@ -692,7 +700,8 @@ async function runSteps(o: RunnerOptions): Promise<RunOutcome> {
         ...lakeOption(project, env), ...runResources(project.config), isTTY: interactive, ...(o.runId ? { runId: o.runId } : {}),
         // --no-wait: a held database file is exit 4 at once, like a held asset. A scheduled run waits 30 min.
         ...(o.noWait ? { waits: { offTtyMs: 0, ttyReadMs: 0, ttyWriteMs: 0 } }
-          : scheduled ? { waits: { offTtyMs: SCHEDULED_LOCK_WAIT_MS, ttyReadMs: SCHEDULED_LOCK_WAIT_MS, ttyWriteMs: SCHEDULED_LOCK_WAIT_MS } } : {}),
+          : scheduled ? { waits: { offTtyMs: SCHEDULED_LOCK_WAIT_MS, ttyReadMs: SCHEDULED_LOCK_WAIT_MS, ttyWriteMs: SCHEDULED_LOCK_WAIT_MS } }
+          : o.lockWaitMs !== undefined ? { waits: { offTtyMs: o.lockWaitMs, ttyReadMs: o.lockWaitMs, ttyWriteMs: o.lockWaitMs } } : {}),
         lookupHolder: (pid) => {
           const h = runs.getLockHolder();
           return h && h.pid === pid ? h : null;
@@ -731,6 +740,8 @@ async function runSteps(o: RunnerOptions): Promise<RunOutcome> {
     const notToRead = new Map<string, string>();
     /** A scheduled run: steps held as they started (holdAtStart), and why. */
     const heldAtStart = new Map<string, string>();
+    /** Steps not built because an input they would read is not a good load (oldInputs), and why. */
+    const notBuilt = new Map<string, string>();
     const confirms = new ConfirmState();
     /** --rebuild: what each rebuilt asset's confirmation, trash and reset got to (a retry goes on from there). */
     const rebuilds = new Rebuilds();
@@ -845,6 +856,15 @@ async function runSteps(o: RunnerOptions): Promise<RunOutcome> {
             const held = await warehouse!.read(() => holdAtStart(step, runs, project, clock()),
               { purpose: `check that ${asset} may still run`, signal: runSignal });
             if (held) return { ok: null, held };
+          } catch (e) {
+            beforeStart = e ?? new Error("the wait for the warehouse failed");
+          }
+        }
+        // Part of the attempt, so a wait for a busy file that fails here is recorded and retried like the step's own.
+        if (beforeStart === undefined) {
+          try {
+            const old = await oldInputs(step);
+            if (old) return { ok: null, old };
           } catch (e) {
             beforeStart = e ?? new Error("the wait for the warehouse failed");
           }
@@ -1047,6 +1067,7 @@ async function runSteps(o: RunnerOptions): Promise<RunOutcome> {
        */
       const oldInputs = async (step: PlannedStep): Promise<string | null> => {
         const stepNamed = new Map(plan.steps.map((s) => [s.asset.toLowerCase(), s]));
+        const loaded = new Map(Object.entries(plan.allowFailure ?? {}).map(([name, may]) => [name.toLowerCase(), may]));
         const seen = new Set<string>();
         const walk = inputsOf(step).map((name) => ({ name, direct: true }));
         for (const { name: input, direct } of walk) {
@@ -1062,9 +1083,12 @@ async function runSteps(o: RunnerOptions): Promise<RunOutcome> {
             walk.push(...(other ? inputsOf(other) : entry?.reads ?? []).map((n) => ({ name: n, direct: false })));
             continue;
           }
-          const state = await loadState(warehouse!, runs, name);
-          // The definition says whether it may fail; for an ingest the run did not import, the warehouse and its history do.
-          const mayFail = other?.spec ? other.spec.allowFailure === true : state.mayFail || usingLastGoodOf(latestLoad(runs, name)?.error) !== null;
+          // The definition says whether it may fail; for an ingest the run did not import, the warehouse and its history
+          // do. An ingest defined without it costs no read of the warehouse.
+          const defined = loaded.get(name.toLowerCase());
+          if (defined === false) continue;
+          const state = await loadState(warehouse!, runs, name, runSignal);
+          const mayFail = defined ?? (state.mayFail || usingLastGoodOf(latestLoad(runs, name)?.error) !== null);
           if (!mayFail || state.kind === "absent") continue;
           if (state.kind === "good") {
             sayOldData(name, other?.file, state.loadedAt);
@@ -1086,6 +1110,11 @@ async function runSteps(o: RunnerOptions): Promise<RunOutcome> {
         const maxAttempts = step.retries + 1;
         for (let attempt = 1; ; attempt++) {
           const a = await attemptStep(step, attempt, maxAttempts);
+          if (a.ok === null && a.old !== undefined) {
+            skipped(step, a.old, { record: true });
+            notBuilt.set(step.asset, a.old);
+            return;
+          }
           if (a.ok === null) {
             // Held as it started (holdAtStart): skipped like a step the plan held, with no attempt recorded (it stays due).
             skipped(step, a.held.why);
@@ -1173,8 +1202,12 @@ async function runSteps(o: RunnerOptions): Promise<RunOutcome> {
           if (hp) problems.push({ ...hp, asset: hp.asset ?? asset, runId });
           // A wait that follows an allowed failure: the run still says how old the data in use is.
           if (step.hold === "retry_after" && step.spec?.allowFailure) {
-            const state = await loadState(warehouse!, runs, asset);
-            if (state.kind === "good") sayOldData(asset, step.file, state.loadedAt);
+            // Only the warning is at stake: each reader checks the table in its own attempt, so a busy file here is
+            // not the step's failure.
+            try {
+              const state = await loadState(warehouse!, runs, asset, runSignal);
+              if (state.kind === "good") sayOldData(asset, step.file, state.loadedAt);
+            } catch {}
           }
           // A known wait (D105) keeps the asset's table as it is, which is what its readers read anyway; every other
           // hold stops them, since the held code may change what they would read.
@@ -1203,16 +1236,13 @@ async function runSteps(o: RunnerOptions): Promise<RunOutcome> {
             skipped(step, fresh);
             return null;
           }
-          const old = await oldInputs(step);
-          if (old) {
-            skipped(step, old, { record: true });
-            return `input ${asset} was not built: ${old}`;
-          }
           problems.push(...step.problems.filter((p) => p.severity !== "error").map((p) => ({ ...p, runId })));
           await runStep(step);
         } finally {
           free();
         }
+        const old = notBuilt.get(asset);
+        if (old) return `input ${asset} was not built: ${old}`;
         const r = results.get(asset);
         if (!r || (r.status === "failed" && !r.usingLastGood)) {
           const why = notToRead.has(asset) ? `; ${notToRead.get(asset)}` : "";

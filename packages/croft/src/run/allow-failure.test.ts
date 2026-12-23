@@ -1,6 +1,6 @@
 // `allowFailure: true` on an ingest: when its source does not answer, what reads it builds from its last good load,
 // the run goes on and exits 0, and the failure is said everywhere (run result, status, run history, notifications).
-import { afterAll, afterEach, beforeEach, describe, expect, test } from "bun:test";
+import { afterAll, afterEach, beforeEach, describe, expect, spyOn, test } from "bun:test";
 import { readdirSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { DuckDBInstance } from "@duckdb/node-api";
@@ -10,7 +10,7 @@ import { collectStatus, formatStatus } from "../cli/commands/status.ts";
 import { extensionsReady } from "../db/extension-dir-testkit.ts";
 import { localLakeBlock, useLake } from "../db/lake-testkit.ts";
 import { problem } from "../core/errors.ts";
-import { closeAllWarehouses } from "../db/warehouse.ts";
+import { closeAllWarehouses, DuckWarehouse } from "../db/warehouse.ts";
 import { isSourceFailure } from "./last-good.ts";
 import { release, tryAcquire } from "../history/leases.ts";
 import { RunsDb } from "../history/runs-db.ts";
@@ -760,6 +760,80 @@ export default ingest({
     expect(await total(root)).toBe(6);
   });
 
+  describe("is told to whoever is not watching", () => {
+    const webhook = { webhook: "http://127.0.0.1:9/hook" };
+    const listen = () => {
+      const told: ScheduledFailure[] = [];
+      return { told, hooks: { notifyScheduledFailure: async (_r: string, f: ScheduledFailure) => void told.push(f) } };
+    };
+    const configure = (root: string) => writeFiles(root, { "croft.json": JSON.stringify({ database: "warehouse.duckdb", timezone: "America/Los_Angeles", notify: webhook }) });
+
+    test("a scheduled run that fails only with NO_GOOD_LOAD notifies", async () => {
+      const { root } = await partlyLoaded();
+      const db = RunsDb.open(join(root, ".croft"));
+      db.setScheduling({ state: "on" } as Parameters<RunsDb["setScheduling"]>[0]);
+      db.close();
+      const { told, hooks } = listen();
+      const out = await runIn(root, ["totals"], { ...at(27), trigger: "schedule", human: false, hooks });
+      expect(out.exit).toBe(1);
+      expect(out.data.steps.map((s) => s.status)).toEqual(["skipped"]);
+      expect(told.map((f) => f.failed.map((x) => [x.asset, x.error?.code]))).toEqual([[["events", "NO_GOOD_LOAD"]]]);
+    });
+
+    test("so does a run by hand that nobody watches, to the webhook; one at a terminal does not", async () => {
+      const { root } = await partlyLoaded();
+      configure(root);
+      const { told, hooks } = listen();
+      await runIn(root, ["totals"], { ...at(27), hooks, interactive: true });
+      expect(told).toEqual([]);
+      await runIn(root, ["totals"], { ...at(28), hooks });
+      expect(told.map((f) => [f.scheduled, f.failed.map((x) => x.asset)])).toEqual([[false, ["events"]]]);
+    });
+
+    test("the words say the report was not rebuilt, not that a step failed", () => {
+      const error = { severity: "error" as const, code: "NO_GOOD_LOAD", message: "events has no good load on record", hint: "", docs: "" };
+      const m = desktopMessage("shop", [{ asset: "events", error }], { text: (t) => t, data: (t) => t }, "r_1", { scheduled: true });
+      expect(m.body).toBe("What reads events was not rebuilt in a scheduled run: NO_GOOD_LOAD: events has no good load on record. See it with: croft logs events --failed");
+    });
+  });
+
+  describe("when the source is gone for good", () => {
+    test("a run whose rows() yields nothing takes the table as it is", async () => {
+      const flag = join(makeProject({}), "gone.flag");
+      const root = project();
+      writeFiles(root, {
+        "assets/events.ts": ingestOf()
+          .replace('import { ingest }', 'import { existsSync } from "node:fs";\nimport { ingest }')
+          .replace("for (;;) {", `if (existsSync(${JSON.stringify(flag)})) return;\n    for (;;) {`),
+      });
+      source.serve([events(1, 6)]);
+      await runIn(root, [], at(0));
+      source.serve([events(7, 8)], { failAfter: 1 });
+      expect((await runIn(root, [], at(26))).exit).toBe(1);
+      writeFileSync(flag, "");
+      const out = await runIn(root, ["events"], at(27));
+      expect(out.exit).toBe(0);
+      expect(await total(root)).toBe(13);
+    });
+
+    test("restoring the version from before the part load brings back a table to build from", async () => {
+      const root = project();
+      source.serve([events(1, 6)]);
+      await runIn(root, [], at(0));
+      // A rebuild trashes the good table, saves part of the new one and fails.
+      source.serve([events(7, 8)], { failAfter: 1 });
+      const asked = await runIn(root, ["events"], { ...at(1), rebuild: true });
+      expect((await runIn(root, ["events"], { ...at(1), rebuild: true, confirmToken: asked.confirmation!.token })).exit).toBe(1);
+      expect(await counted(root, "events")).toBe(7);
+      await confirmed(root, ["restore", "events"]);
+      source.serve([], { failAfter: 0 });
+      const out = await runIn(root, [], at(2));
+      expect(out.exit).toBe(0);
+      expect(await total(root)).toBe(6);
+      expect(stepOf(out, "events").usingLastGood?.loadedAt).toBe("2026-09-21T06:00:00-07:00");
+    });
+  });
+
   test("an ingest without allowFailure is as before inside a wait", async () => {
     const root = project("");
     source.serve([events(1, 8)], { failAfter: 1, status: 429, retryAfter: "7200" });
@@ -830,6 +904,65 @@ describe("the age, wherever the failure is told", () => {
     expect(out.exit).toBe(1);
     expect(stepOf(out, "spend").skippedBecause).toBe(
       `input compute failed (${out.data.runId}); compute may fail, but no good load of it is on record to use: a load that finishes records one`);
+  });
+});
+
+describe("a file another program holds while a reader is about to be built", () => {
+  /** `selectors` run off a terminal while the file is held, let go once the first attempt has failed. */
+  async function runHeld(root: string, selectors: string[], hours: number) {
+    const { releaseHolder, spawnHolder, cleanup } = await import("../read/testkit.ts");
+    await closeAllWarehouses();
+    const holder = spawnHolder(join(root, "warehouse.duckdb"), "release");
+    try {
+      await holder.waitFor("held");
+      return await runIn(root, selectors, {
+        ...at(hours), lockWaitMs: 500, retryDelaysMs: [2000, 2000],
+        onEvent: (_line, e) => void (e.type === "retry" && releaseHolder(holder)),
+      });
+    } finally {
+      cleanup();
+    }
+  }
+  const attempts = (root: string, runId: string, asset: string) => {
+    const db = RunsDb.open(join(root, ".croft"));
+    try {
+      return db.stepsFor(runId).filter((s) => s.asset === asset).map((s) => [s.attempt, s.status, s.error?.code ?? null]);
+    } finally {
+      db.close();
+    }
+  };
+
+  for (const [what, extra] of [["without allowFailure", ""], ["with it", "\n  allowFailure: true,"]] as const) {
+    test(`${what}: the attempt is recorded and retried`, async () => {
+      const root = makeProject(vendors(extra));
+      await runIn(root, [], at(0));
+      const out = await runHeld(root, ["spend"], 1);
+      expect(out.exit).toBe(0);
+      expect(stepOf(out, "spend")).toMatchObject({ status: "ok", attempt: 2 });
+      expect(attempts(root, out.data.runId, "spend")).toEqual([[1, "failed", "DB_HELD_BY_OTHER_PROGRAM"], [2, "ok", null]]);
+    }, 30_000);
+  }
+
+  test("an ingest held in a wait is still only held", async () => {
+    const root = await loadedThenDown(vendors(), 429);
+    api.retryAfter = "7200";
+    await runIn(root, [], at(1));
+    const out = await runHeld(root, [], 1.5);
+    expect(stepOf(out, "compute").status).toBe("skipped");
+    expect(out.exit).toBe(0);
+  }, 30_000);
+
+  test("a project without allowFailure never reads the warehouse for its inputs", async () => {
+    const root = makeProject(vendors(""));
+    await runIn(root, [], at(0));
+    const read = spyOn(DuckWarehouse.prototype, "read");
+    try {
+      await runIn(root, ["spend"], at(1));
+      await runIn(root, [], at(2));
+      expect(read.mock.calls.map((c) => c[1]?.purpose ?? "").filter((p) => p.startsWith("find the last good load"))).toEqual([]);
+    } finally {
+      read.mockRestore();
+    }
   });
 });
 
