@@ -26,7 +26,7 @@ import { CroftError, problem } from "../../core/errors.ts";
 import { formatInstant, zonedParts } from "../../core/time.ts";
 import type { Fix, Problem } from "../../core/types.ts";
 import { RUNS_DB_FILE, RunsDb } from "../../history/runs-db.ts";
-import type { Project } from "../../project/root.ts";
+import { ENV_VAR, type Project } from "../../project/root.ts";
 import { didYouMean } from "../../project/suggest.ts";
 import { liveServer } from "../../read/locate.ts";
 import type { AssetScheduleView, HoldCode, ScheduleViewInput } from "../../schedule/due.ts";
@@ -696,6 +696,14 @@ async function turnOn(e: Invocation, noOsJob: boolean): Promise<CommandResult<Sc
   const stateDir = project.paths.stateDir;
   const tz = project.timezone;
   guardRealHome(home, e.env);
+  // The per-user job passes its ticks no CROFT_ENV (it is every project's job), so they would run on croft.json alone.
+  if (project.overlay && !noOsJob) {
+    throw new CroftError("USAGE_ERROR", {
+      message: `the scheduler's job does not pass ${ENV_VAR} on, so its runs would use croft.json without ${project.overlay.file}`,
+      hint: `on a server, start croft run from the server's own scheduler with ${ENV_VAR} set, or croft schedule on --no-os-job and keep croft serve running with it`,
+      effect: "nothing was changed",
+    });
+  }
   const previousEntry = listProjects(home).find((x) => x.root === canonicalRoot(root)) ?? null;
 
   // The setting first, then the registry, then the job: the job's first run (RunAtLoad) must find the project.

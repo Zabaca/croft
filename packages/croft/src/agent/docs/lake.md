@@ -42,8 +42,8 @@ The catalog's connection uses TLS, and which check croft makes is a setting of t
   hosted Postgres (Neon, Supabase, RDS): the password and every catalog row cross the internet, and an unchecked certificate
   lets anyone in the path read them. croft trusts this machine's CA bundle (`$SSL_CERT_FILE`, else /etc/ssl/cert.pem on macOS,
   /etc/ssl/certs/ca-certificates.crt on Debian and Ubuntu, /etc/pki/tls/certs/ca-bundle.crt on Fedora and RHEL), or the PEM file
-  `"sslRootCert"` names (relative to the project folder; `~/` is the home folder). With neither, croft refuses with CONFIG_INVALID naming the setting; it
-  never skips the check. Use the host name the certificate was issued for (a provider's direct endpoint, not an IP address).
+  `"sslRootCert"` names (relative to the project folder; `~/` is the home folder). A machine with no bundle (a slim container
+  image) gets Bun's own root certificates, written to `ca-roots.pem` in the state folder. croft never skips the check. Use the host name the certificate was issued for (a provider's direct endpoint, not an IP address).
 - `"require"`: encrypt, and do not check the host name (libpq also verifies the certificate chain if a root.crt exists in
   the user's ~/.postgresql, which croft does not set up). `"prefer"`: encrypt when the server offers TLS, otherwise go on in plaintext (what croft did
   before this setting, and the default for `localhost` and `127.x.x.x`). `"disable"`: never encrypt. `croft doctor` warns about
@@ -62,15 +62,18 @@ opens (a download of about 34 MB, about 109 MB on disk once unpacked, once per m
 
 The store is reached over HTTPS, and croft checks its certificate against one CA file it lets DuckDB read: the file
 `lake.bucket.sslRootCert` names (relative to the project folder), for a store whose certificate a private authority signed;
-else the file `$SSL_CERT_FILE` names (in `.env` or the shell); else this machine's own CA bundle, which is all a store with
-a public certificate (R2, S3) needs. A certificate that does not check out, or a machine with no bundle, fails every read
-and write of the bucket with LAKE_STORE_TLS, in whichever command meets it. `croft doctor` lists the bucket's folder and reads the footer of one data
+else the file `$SSL_CERT_FILE` names (in `.env` or the shell); else this machine's own CA bundle, or Bun's own roots where
+there is none, which is all a store with a public certificate (R2, S3) needs. A certificate that does not check out fails
+every read and write of the bucket with LAKE_STORE_TLS, in whichever command meets it. `croft doctor` lists the bucket's folder and reads the footer of one data
 file with the read-only key before the first run, so a store croft cannot reach is found before `croft run` fails on it;
 it writes nothing, and says whether the catalog's connection is encrypted as the client knows it: `verify-full` and `require`
 make libpq end a connection the server will not encrypt, `disable` never encrypts, and under `prefer` it asks the server the
 question libpq asks first (may we use TLS), because a Postgres that offers no TLS is then reached in plain text without a word
 from the client. It never asks the database whether the connection is encrypted: behind a pooler or a proxy the database sees
 only the last hop, and says plain text of a connection that was checked. When it cannot know it says so and does not warn.
+
+A server that reaches the catalog by another name, or has its secrets in its environment, says so in croft.server.json
+with `CROFT_ENV=server` (croft docs config); do not rewrite croft.json before a run.
 
 The first `croft run` creates the lake, at DuckLake format 1.0 (so DuckDB 1.5 can read it too). croft never lets
 DuckLake migrate a catalog by itself. The writer's login and key are used only by commands that write; `croft serve`,

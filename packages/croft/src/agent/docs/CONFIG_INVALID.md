@@ -5,6 +5,10 @@ it has, each with its line: JSON that does not parse, an unknown key (with a did
 type or out of range, a time zone DuckDB does not know, a path that cannot be used. croft docs config lists every
 key, its type and its default.
 
+With CROFT_ENV set, the settings are croft.json with croft.<CROFT_ENV>.json laid over it (croft docs config), and each
+issue names the file and line it is in. It is also this code when that file does not exist, when it sets "timezone",
+when CROFT_ENV is no short lower-case name, and when .env sets CROFT_ENV.
+
 It also covers the scheduler's per-user files under ~/.croft: projects.json (the projects the scheduler serves) or
 its lock file, when they are damaged.
 

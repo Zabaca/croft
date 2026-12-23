@@ -60,7 +60,7 @@ import { missingSecret, type ProjectEnv } from "../../project/env.ts";
 import { discoverAssets } from "../../project/discover.ts";
 import { buildGraph, type Graph } from "../../project/graph.ts";
 import { type ResolvedAsset, type ResolvedProject, resolveProject, selectorWords } from "../../project/resolve.ts";
-import { findRoot, type Project } from "../../project/root.ts";
+import { findRoot, type Project, resolvePaths } from "../../project/root.ts";
 import type { LoadedSqlAsset } from "../../project/sql-asset.ts";
 import { didYouMean } from "../../project/suggest.ts";
 import { parseJsonc, toValue } from "../../project/init-tsconfig.ts";
@@ -189,6 +189,7 @@ export function lakeFileProblems(config: NonNullable<Project["config"]>, root: s
   const lake = config.lake;
   if (!lake || lake.kind !== "postgres") return [];
   const tlsEnv = { SSL_CERT_FILE: env.lookup("SSL_CERT_FILE")?.value };
+  const { stateDir } = resolvePaths(root, config);
   const out: Problem[] = [];
   const check = (named: unknown, make: () => unknown): void => {
     if (named === undefined) return;
@@ -199,8 +200,8 @@ export function lakeFileProblems(config: NonNullable<Project["config"]>, root: s
       out.push(e.problem);
     }
   };
-  check(lake.catalog.sslRootCert, () => catalogTls(lake.catalog, root, { env: tlsEnv }));
-  check(lake.bucket.sslRootCert, () => storeCaFile(lake.bucket, root, { env: tlsEnv }));
+  check(lake.catalog.sslRootCert, () => catalogTls(lake.catalog, root, { stateDir, env: tlsEnv }));
+  check(lake.bucket.sslRootCert, () => storeCaFile(lake.bucket, root, { stateDir, env: tlsEnv }));
   return out;
 }
 

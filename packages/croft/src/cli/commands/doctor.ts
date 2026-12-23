@@ -56,8 +56,9 @@ import { RUNS_DB_FILE, RunsDb } from "../../history/runs-db.ts";
 import { commandText, ProjectEnv } from "../../project/env.ts";
 import { appRootOf, relocationPlan } from "../../project/init.ts";
 import { bucketPath, type CatalogSslMode, isLoopbackHost } from "../../project/lake-config.ts";
-import { configProblems, findRoot, loadProject, syncedLocation, type ConfigIssue, type Project, type SecretsFrom } from "../../project/root.ts";
+import { configProblems, findRoot, loadProject, settingsWords, syncedLocation, type ConfigIssue, type Project, type SecretsFrom } from "../../project/root.ts";
 import { croftHome, type CroftHome } from "../../schedule/home.ts";
+import { bunRootsPath, caSource, type CaSource } from "../../db/ca-bundle.ts";
 import { installedSettings, jobPath, jobSettings, settingsDifferences } from "../../schedule/register.ts";
 import { type OsRunner, realRunner } from "../../schedule/os.ts";
 import type { CommandImpl } from "../command.ts";
@@ -178,7 +179,7 @@ function nextFor(problems: Problem[]): { command: string; reason: string }[] {
 
 /** One ProjectEnv for a whole doctor run, so a secretsFrom command that a lake's secrets make croft run is run once, whichever check asks (D163). */
 function envOf(r: Report, d: DoctorDeps, project: Project): ProjectEnv {
-  r.env ??= ProjectEnv.load(project.root, d.env);
+  r.env ??= ProjectEnv.load(project.root, d.env, { settings: d.env });
   return r.env;
 }
 
@@ -200,7 +201,7 @@ export async function runDoctor(cwd: string, d: DoctorDeps): Promise<{ data: Doc
   let configIssues: ConfigIssue[] | null = null;
   if (root) {
     try {
-      project = loadProject({ root, home: d.home });
+      project = loadProject({ root, home: d.home, env: d.env });
     } catch (e) {
       if (!(e instanceof CroftError)) throw e;
       configIssues = (e.problem.details?.issues as ConfigIssue[] | undefined) ?? [{ path: "", message: e.problem.message, hint: e.problem.hint }];
@@ -226,9 +227,9 @@ export async function runDoctor(cwd: string, d: DoctorDeps): Promise<{ data: Doc
     r.add("project", "project", "info", "no croft project here (croft init creates one)");
   } else if (configIssues) {
     const problems = configProblems(configIssues);
-    problems.forEach((p, i) => r.add("project", i === 0 ? "config" : `config.${i}`, "error", `croft.json: ${p.message}`, p));
+    problems.forEach((p, i) => r.add("project", i === 0 ? "config" : `config.${i}`, "error", `${p.file}: ${p.message}`, p));
   } else if (project) {
-    r.add("project", "config", "ok", `croft.json · timezone ${project.timezone}`);
+    r.add("project", "config", "ok", `${settingsWords(project)} · timezone ${project.timezone}`, undefined, project.overlay ? { settings: project.overlay } : undefined);
   }
   if (project) {
     await checkAssets(r, d, project, probe.ok);
@@ -583,6 +584,12 @@ async function checkWarehouse(r: Report, d: DoctorDeps, project: Project, bindin
   }
 }
 
+const CA_WORDS: Record<CaSource, string> = {
+  env: "chosen by $SSL_CERT_FILE",
+  system: "this machine's CA bundle",
+  bun: "Bun's own roots: this machine has no CA bundle",
+};
+
 /**
  * The catalog's TLS (D159): the check croft makes and, for verify-full, the CA file it will trust and what chose it, found the way the
  * attach finds it; or the refusal the attach would give. A warning when the password and rows cross a network with no certificate check.
@@ -591,17 +598,19 @@ async function checkCatalogTls(r: Report, d: DoctorDeps, project: Project, catal
   const { host, sslMode } = catalog;
   const { catalogTls } = await import("../../db/catalog-tls.ts");
   const fromEnv = envOf(r, d, project).lookup("SSL_CERT_FILE")?.value;
+  const { stateDir } = project.paths;
   let ca: string | undefined;
   try {
-    ca = catalogTls(catalog, project.root, { env: { SSL_CERT_FILE: fromEnv } }).sslRootCert;
+    ca = catalogTls(catalog, project.root, { stateDir, env: { SSL_CERT_FILE: fromEnv } }).sslRootCert;
   } catch (e) {
     if (!(e instanceof CroftError)) throw e;
     r.add("environment", "lake.catalog.tls", "error", `${e.problem.message}; ${e.problem.hint}`, undefined, { host, sslMode, ...(catalog.sslRootCert ? { sslRootCert: catalog.sslRootCert } : {}) });
     return;
   }
-  const details = { host, sslMode, ...(ca ? { sslRootCert: ca } : {}) };
+  const source = ca && !catalog.sslRootCert ? caSource(ca, { stateDir, env: { SSL_CERT_FILE: fromEnv } }) : undefined;
+  const details = { host, sslMode, ...(ca ? { sslRootCert: ca } : {}), ...(source ? { caSource: source } : {}) };
   if (sslMode === "verify-full") {
-    const why = catalog.sslRootCert ? "named by lake.catalog.sslRootCert" : fromEnv && fromEnv === ca ? "chosen by $SSL_CERT_FILE" : "this machine's CA bundle";
+    const why = source ? CA_WORDS[source] : "named by lake.catalog.sslRootCert";
     r.add("environment", "lake.catalog.tls", "ok", `the catalog connection checks the server's certificate and host name (sslMode verify-full) against ${ca} (${why})`, undefined, details);
   } else if (isLoopbackHost(host)) {
     r.add("environment", "lake.catalog.tls", "info", `the catalog is on this machine; its connection uses sslMode ${sslMode}`, undefined, details);
@@ -626,7 +635,8 @@ async function checkLakeStore(r: Report, d: DoctorDeps, project: Project): Promi
   try {
     const { probeStore } = await import("../../db/lake-probe.ts");
     const p = await probeStore(project, envOf(r, d, project));
-    const ca = p.caFile ? ` against ${p.caFile}` : "";
+    const own = p.caFile === bunRootsPath(project.paths.stateDir) ? ` (${CA_WORDS.bun})` : "";
+    const ca = p.caFile ? ` against ${p.caFile}${own}` : "";
     const text = p.empty
       ? `the bucket answers (listed in ${p.listMs} ms${ca}): ${p.folder} is empty, which the first croft run changes`
       : p.many ? `the bucket answers (a page of ${p.folder} listed in ${p.listMs} ms${ca}): it holds more than 1,000 objects, which croft's locked instance does not list further`

@@ -31,7 +31,7 @@ import { CROFT_VERSION } from "../../db/state.ts";
 import { discoverAssets } from "../../project/discover.ts";
 import { readJournal } from "../../project/rename.ts";
 import { isServeAlive, readServeRecord } from "../../read/locate.ts";
-import { CONFIG_FILE, type Project, withoutBom } from "../../project/root.ts";
+import { CONFIG_FILE, ENV_VAR, type Project, withoutBom } from "../../project/root.ts";
 import { Confirmations, type HashedImpact, impactHash } from "../../safety/confirm.ts";
 import { listTrash, withTrashFile } from "../../safety/trash.ts";
 import type { CommandImpl, CommandResult, Ctx } from "../command.ts";
@@ -376,6 +376,13 @@ async function move(ctx: Ctx, s: Session, handles: LakeHandles, p: Preflight, ru
 export const moveToLake: CommandImpl<MoveToLakeData> = {
   async run(ctx): Promise<CommandResult<MoveToLakeData>> {
     const project = ctx.project;
+    if (project.overlay) {
+      throw new CroftError("USAGE_ERROR", {
+        message: `croft move-to-lake edits croft.json and moves this machine's file, and ${ENV_VAR} is "${project.overlay.env}", which lays ${project.overlay.file} over croft.json`,
+        hint: `unset ${ENV_VAR} and run croft move-to-lake again; the move is made with croft.json's own settings`,
+        effect: "nothing was changed",
+      });
+    }
     refuseUnlessReady(project);
     const lp = lakeProjectOf(project);
     const s = await openSession(ctx, COMMAND);

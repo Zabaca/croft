@@ -395,7 +395,7 @@ function lakeFailure(e: unknown, secrets: readonly string[], access?: "write" | 
       ? "the lake does not exist yet: the machine that writes creates it with its first run (croft run), then readers can attach"
       : tls
         ? sslMode === "verify-full"
-          ? `croft checks the catalog's certificate and it did not check out: it must be signed by a CA in the file lake.catalog.sslRootCert names (default: this machine's CA bundle) and issued for the name in lake.catalog.host. A catalog with no TLS fails here too. Fix the catalog's certificate or ${TLS_SETTINGS}; trying again will not help. Do not weaken lake.catalog.sslMode without asking the user`
+          ? `croft checks the catalog's certificate and it did not check out: it must be signed by a CA in the file lake.catalog.sslRootCert names (default: this machine's CA bundle, else Bun's own roots) and issued for the name in lake.catalog.host. A catalog with no TLS fails here too. Fix the catalog's certificate or ${TLS_SETTINGS}; trying again will not help. Do not weaken lake.catalog.sslMode without asking the user`
           : `the catalog's TLS handshake failed with lake.catalog.sslMode "${sslMode ?? "prefer"}": check that setting against what the catalog offers (${TLS_SETTINGS}); trying again will not help`
       : refused
         ? "the catalog or the store refused the login or the key: ask the user to check the secrets the lake block names (croft docs LAKE_ATTACH_FAILED); trying again will not help"

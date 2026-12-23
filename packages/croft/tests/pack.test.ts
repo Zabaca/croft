@@ -72,7 +72,7 @@ test.skipIf(!NPM)("npm pack from a clean checkout ships bin, the schema and the 
   expect(report[0]!.size).toBeLessThan(2_000_000);
   expect(report[0]!.unpackedSize).toBeLessThan(6_000_000);
 
-  for (const f of ["package.json", "bin/croft.mjs", "croft.schema.json", "dist/read.js", "dist/read.d.ts", "src/index.ts", "src/cli/main.ts",
+  for (const f of ["package.json", "bin/croft.mjs", "croft.schema.json", "croft.server.schema.json", "dist/read.js", "dist/read.d.ts", "src/index.ts", "src/cli/main.ts",
     "src/cli/schemas.ts", "schemas/envelope.schema.json", "schemas/run.schema.json", "schemas/status.schema.json"]) {
     expect(files, f).toContain(f);
   }
