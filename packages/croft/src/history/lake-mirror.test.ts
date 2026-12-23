@@ -3,7 +3,7 @@
 // (its own .croft) naming the same lake, with its own CROFT_MACHINE_ID, against a real Postgres and a test bucket.
 import { Database } from "bun:sqlite";
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
-import { cpSync, existsSync, rmSync } from "node:fs";
+import { cpSync, existsSync, readFileSync, rmSync } from "node:fs";
 import { join } from "node:path";
 import { cli, cleanup, makeProject, type CliResult, writeFiles } from "../cli/commands/inspect-testkit.ts";
 import { delayProxy } from "../db/delay-proxy-testkit.ts";
@@ -308,6 +308,26 @@ describe("a lake project on a machine that starts empty", () => {
     });
     expect(told.map((f) => f.failed.map((x) => [x.asset, x.error?.code]))).toEqual([[["items", "LAKE_ATTACH_FAILED"]]]);
   }, 180_000);
+
+  maybe("an unattended run that cannot read the lake alerts once, with the reason", async () => {
+    const posts: string[] = [];
+    const hook = Bun.serve({ port: 0, hostname: "127.0.0.1", fetch: async (req) => (posts.push(await req.text()), new Response("ok")) });
+    const proxy = delayProxy(rig.pg.port);
+    try {
+      const a = machine(through(await rig.lake(), proxy.port), "machine-a");
+      proxy.stop();
+      const config = JSON.parse(readFileSync(join(a.root, "croft.json"), "utf8"));
+      writeFiles(a.root, { "croft.json": JSON.stringify({ ...config, notify: { webhookSecret: "WEBHOOK_URL" } }) });
+      const r = await croft({ ...a, env: { ...a.env, WEBHOOK_URL: `http://127.0.0.1:${hook.port}/hook` } }, "run", "--unattended");
+      expect(r.exit, r.stdout).toBe(2);
+      expect(r.json.problems.map((p: any) => p.code)).toEqual(["LAKE_ATTACH_FAILED", "LAKE_UNREAD"]);
+      expect(posts.length).toBe(1);
+      expect(posts[0]).toContain("LAKE_ATTACH_FAILED");
+    } finally {
+      proxy.stop();
+      hook.stop(true);
+    }
+  }, 120_000);
 
   maybe("a lake that is back within the run's retries is read before the run plans", async () => {
     const lake = await rig.lake();

@@ -95,7 +95,7 @@ export interface TickInput {
   /** Called once the singleton is held (tests: another tick tries meanwhile). */
   onClaimed?: () => Promise<void> | void;
   /** A scheduled run found crashed (schedule/notify.ts by default). */
-  notify?: (root: string, failure: ScheduledFailure) => Promise<void>;
+  notify?: (root: string, failure: ScheduledFailure) => Promise<unknown>;
 }
 
 export interface TickOutcome {

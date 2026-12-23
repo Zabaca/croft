@@ -5,6 +5,7 @@
 // - `croft logs x` shows the last step of asset x; `croft logs r_…` every step of that run; bare `croft logs`
 //   the latest run. --failed narrows each to failed, crashed and interrupted steps.
 // - Logs are cut to their last 200 lines (--lines N shows more) and every .env value is redacted (§9).
+// - A run's after command (croft run --unattended, D213) is shown after its steps, from <state>/logs/<run>/_after.log.
 // - --runs lists runs and their steps instead of log text.
 // - --follow keeps printing a running step's new lines (and, for a run, each step it starts) until it ends.
 import { existsSync } from "node:fs";
@@ -12,10 +13,11 @@ import { isAbsolute, join, relative } from "node:path";
 import { CroftError } from "../../core/errors.ts";
 import { spanText } from "../../core/time.ts";
 import type { Problem, UsingLastGood } from "../../core/types.ts";
-import { DEFAULT_TAIL_LINES, follow, logPath, tail } from "../../history/logs.ts";
+import { DEFAULT_TAIL_LINES, follow, logDir, logPath, tail } from "../../history/logs.ts";
 import { FAILED_STATUSES, isRunId, type RunRecord, type RunsDb, type StepRecord } from "../../history/runs-db.ts";
 import { NAME_PATTERN } from "../../project/discover.ts";
 import type { Project } from "../../project/root.ts";
+import { AFTER_LOG_FILE, afterProblem } from "../../run/after.ts";
 import { usingLastGoodOf } from "../../run/last-good.ts";
 import type { CommandImpl, Ctx } from "../command.ts";
 import { formatCount, formatDuration, formatProblem } from "../render.ts";
@@ -33,6 +35,15 @@ export interface StepLog {
   lines: string[];
   truncated: boolean;               // earlier lines exist
   error: Problem | null;
+}
+
+/** The after command of an unattended run. */
+export interface AfterLog {
+  runId: string;
+  log: string | null;
+  lines: string[];
+  truncated: boolean;
+  error: Problem | null;            // why it failed; null when it did not
 }
 
 export interface RunEntry {
@@ -54,7 +65,7 @@ export interface RunEntry {
 }
 
 export type LogsData =
-  | { mode: "logs"; target: { kind: "asset" | "run" | "latest"; value: string | null }; steps: StepLog[]; followed: boolean; note?: string }
+  | { mode: "logs"; target: { kind: "asset" | "run" | "latest"; value: string | null }; steps: StepLog[]; followed: boolean; after?: AfterLog; note?: string }
   | { mode: "runs"; target: { kind: "asset" | "run" | "latest"; value: string | null }; runs: RunEntry[]; limit: number; note?: string };
 
 export const RUNS_LIMIT = 20;
@@ -149,6 +160,16 @@ function stepLog(ctx: Ctx, project: Project, s: StepRecord, dead: Set<string>, l
   };
 }
 
+/** What the run's after command said, when it ran one; with --failed, only when it failed. */
+function afterLog(ctx: Ctx, project: Project, run: RunRecord | null, failed: boolean, lines: number): AfterLog | null {
+  if (!run) return null;
+  const error = afterProblem(run.summary);
+  const path = join(logDir(project.paths.stateDir, run.id), AFTER_LOG_FILE);
+  const t = tail(path, lines, { redact: (x) => ctx.env.redact(x) });
+  if (!error && (failed || !t.exists)) return null;
+  return { runId: run.id, log: t.exists ? shown(project, path) : null, lines: t.lines, truncated: t.truncated, error: error ? ctx.env.redactDeep(error) : null };
+}
+
 function strip(s: StepLog & { size?: number; path?: string }): StepLog {
   const { size: _size, path: _path, ...rest } = s;
   return rest;
@@ -183,7 +204,9 @@ export const logs: CommandImpl<LogsData> = {
         return { data: data.mode === "runs" && data.runs.length === 0 ? { ...data, ...elsewhereNote(project) } : data, problems: [], next: [] };
       }
 
-      const { steps } = stepsFor(db, target, failed, dead);
+      const { steps, run } = stepsFor(db, target, failed, dead);
+      // An asset's log is that asset's: the after command is the run's.
+      const after = target.kind === "asset" ? null : afterLog(ctx, project, run, failed, lines);
       const logsOut = steps.map((s) => stepLog(ctx, project, s, dead, lines));
       const next: { command: string; reason: string }[] = [];
       if (steps.length === 0 && target.kind === "asset") {
@@ -192,14 +215,15 @@ export const logs: CommandImpl<LogsData> = {
           : project.config.lake ? { command: "croft status", reason: `no run of ${target.value} on this machine; status shows when its table was last written` }
             : { command: `croft run ${target.value}`, reason: `${target.value} has not run yet` });
       }
-      if (logsOut.some((l) => l.truncated) && lines === DEFAULT_TAIL_LINES) {
+      if ([...logsOut, ...(after ? [after] : [])].some((l) => l.truncated) && lines === DEFAULT_TAIL_LINES) {
         next.push({ command: `croft logs ${[ctx.positionals[0], failed ? "--failed" : ""].filter(Boolean).join(" ")} --lines 1000`.replace(/\s+/g, " "), reason: "earlier log lines were cut" });
       }
       if (ctx.values.follow === true) {
         await followSteps(ctx, db, project, target, failed, logsOut, lines);
-        return { data: { mode: "logs", target, steps: logsOut.map(strip), followed: true }, problems: [], next };
+        if (after) ctx.render.out(formatAfter(after));
+        return { data: { mode: "logs", target, steps: logsOut.map(strip), followed: true, ...(after ? { after } : {}) }, problems: [], next };
       }
-      return { data: { mode: "logs", target, steps: logsOut.map(strip), followed: false, ...(logsOut.length === 0 ? elsewhereNote(project) : {}) }, problems: [], next };
+      return { data: { mode: "logs", target, steps: logsOut.map(strip), followed: false, ...(after ? { after } : {}), ...(logsOut.length === 0 && !after ? elsewhereNote(project) : {}) }, problems: [], next };
     } finally {
       db.close();
     }
@@ -315,12 +339,20 @@ function formatStep(s: StepLog): string {
   return lines.join("\n");
 }
 
+function formatAfter(a: AfterLog): string {
+  const lines = [`── after · ${a.runId}${a.error ? ` · failed (${a.error.code})` : ""}`];
+  if (a.truncated) lines.push(`(earlier lines not shown; --lines N shows more)`);
+  lines.push(...(a.lines.length ? a.lines : ["(no log output)"]));
+  if (a.error) lines.push(formatProblem(a.error));
+  return lines.join("\n");
+}
+
 export function formatLogs(d: Extract<LogsData, { mode: "logs" }>): string {
-  if (d.steps.length === 0) {
+  if (d.steps.length === 0 && !d.after) {
     if (d.target.kind === "asset") return `${d.target.value} has no step to show yet`;
     return "no runs to show yet";
   }
-  return d.steps.map(formatStep).join("\n\n");
+  return [...d.steps.map(formatStep), ...(d.after ? [formatAfter(d.after)] : [])].join("\n\n");
 }
 
 export function formatRuns(runs: RunEntry[]): string {

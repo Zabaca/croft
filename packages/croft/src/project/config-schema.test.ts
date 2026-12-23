@@ -11,14 +11,14 @@ type Schema = {
   type?: string | string[]; properties?: Record<string, Schema>; additionalProperties?: boolean | Schema; required?: string[];
   propertyNames?: Schema; minProperties?: number;
   minimum?: number; maximum?: number; minLength?: number; minItems?: number; pattern?: string; items?: Schema; default?: unknown;
-  description?: string; $schema?: string; $id?: string; title?: string; enum?: unknown[];
+  description?: string; $schema?: string; $id?: string; title?: string; enum?: unknown[]; not?: Schema;
 };
 
 const SCHEMA_PATH = fileURLToPath(new URL("../../croft.schema.json", import.meta.url));
 const schema = JSON.parse(readFileSync(SCHEMA_PATH, "utf8")) as Schema;
 
 const SUPPORTED = new Set(["type", "properties", "additionalProperties", "required", "minimum", "maximum", "minLength", "minItems", "pattern",
-  "items", "default", "description", "$schema", "$id", "title", "markdownDescription", "propertyNames", "minProperties", "enum"]);
+  "items", "default", "description", "$schema", "$id", "title", "markdownDescription", "propertyNames", "minProperties", "enum", "not"]);
 
 function typeOf(v: unknown): string[] {
   if (v === null) return ["null"];
@@ -35,6 +35,7 @@ function valid(s: Schema, v: unknown): boolean {
     if (!typeOf(v).some((t) => types.includes(t))) return false;
   }
   if (s.enum !== undefined && !s.enum.includes(v)) return false;
+  if (s.not !== undefined && valid(s.not, v)) return false;
   if (typeof v === "number") {
     if (s.minimum !== undefined && v < s.minimum) return false;
     if (s.maximum !== undefined && v > s.maximum) return false;
@@ -76,6 +77,9 @@ const VALID: unknown[] = [
   { ...tz, lake: sharedLake(), serverMode: { enabled: true } }, { ...tz, lake: localLake(), serverMode: { enabled: true, quackPort: 0 } }, // server mode over a lake (D183)
   { ...tz, lake: sharedLake({ bucket: { name: "b-1", folder: "a", writer: { keyIdSecret: "A1", secretKeySecret: "B1" }, reader: { keyIdSecret: "A2", secretKeySecret: "B2" } } }) },
   { database: "warehouse.duckdb", timezone: "UTC" },
+  { ...tz, notify: { webhookSecret: "ALERT_URL", webhookFormat: "text", pingSecret: "PING_URL" } },
+  { ...tz, after: null, jobs: {} }, { ...tz, after: false }, { ...tz, after: { command: ["bun", "publish.ts"], timeout: "10m", secrets: ["A"] } },
+  { ...tz, jobs: { nightly: {}, hourly: { after: false }, "a_1-b": { after: { command: ["x"] } } } },
   { $schema: "./node_modules/@zabaca/croft/croft.schema.json", database: "warehouse.duckdb", timezone: "America/Los_Angeles" },
   { timezone: "Asia/Tokyo" },
   { ...tz, database: "/Users/ada/.local/share/croft/sales-1a2b3c4d/warehouse.duckdb", stateDir: "~/.local/share/croft/sales-1a2b3c4d/.croft" },
@@ -152,6 +156,11 @@ const INVALID: unknown[] = [
   { ...tz, serve: { sharedTables: ["_croft"] } }, { ...tz, serve: { sharedTables: ["main.orders"] } }, { ...tz, serve: { sharedTables: [""] } },
   { ...tz, serve: { tls: true } },
   { ...tz, stateDir: "" }, { ...tz, stateDir: 5 },
+  { ...tz, notify: { webhookSecret: "https://x.example.com" } }, { ...tz, notify: { pingSecret: 5 } }, { ...tz, notify: { webhookFormat: "xml" } },
+  { ...tz, after: "bun publish.ts" }, { ...tz, after: {} }, { ...tz, after: { command: [] } }, { ...tz, after: { command: ["x"], timeout: 5 } },
+  { ...tz, after: { command: ["x"], secrets: ["has space"] } }, { ...tz, after: { command: ["x"], retries: 1 } },
+  { ...tz, jobs: [] }, { ...tz, jobs: { "a b": {} } }, { ...tz, jobs: { n: null } }, { ...tz, jobs: { n: { command: ["x"] } } },
+  { ...tz, after: true }, { ...tz, jobs: { n: { after: true } } }, { ...tz, jobs: { n: { after: null } } },
   { ...tz, secretsFrom: "sops -d secrets.yaml" }, { ...tz, secretsFrom: {} }, { ...tz, secretsFrom: { command: [] } },
   { ...tz, secretsFrom: { command: "sops" } }, { ...tz, secretsFrom: { command: ["sops", ""] } }, { ...tz, secretsFrom: { command: ["sops", 1] } },
   { ...tz, secretsFrom: { command: ["sops"], format: "json" } },
@@ -248,7 +257,7 @@ describe("croft.schema.json", () => {
 });
 
 /** croft.server.schema.json is croft.schema.json for a file that holds only what differs: nothing required, anything may be
- *  null (which removes the key), and no timezone (D214). */
+ *  null (which removes the key), and no timezone (D214). One key refuses null there too, a job's "after" (D213). */
 function overlayOf(s: Schema): Schema {
   const { required: _required, minProperties: _min, type, enum: values, properties, additionalProperties, ...rest } = s;
   return {
@@ -266,6 +275,9 @@ describe("croft.server.schema.json", () => {
 
   test("is croft.schema.json for a partial file, without a timezone (change it with croft.schema.json)", () => {
     const { timezone: _timezone, ...properties } = overlayOf(schema).properties!;
+    properties.jobs!.additionalProperties = { ...(properties.jobs!.additionalProperties as Schema), properties: {
+      after: { ...(properties.jobs!.additionalProperties as Schema).properties!.after!, type: ["object", "boolean"] },
+    } };
     const { title: _title, description: _description, properties: own, ...rest } = over;
     const { title: _t, description: _d, properties: _p, type: _type, ...expected } = overlayOf(schema);
     expect(rest).toEqual({ ...expected, type: "object" });

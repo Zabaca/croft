@@ -26,6 +26,7 @@ export class CliContext implements Ctx {
   readonly isTTY: { readonly stdin: boolean; readonly stdout: boolean };
   readonly commands: readonly Command[];
   readonly startedAt: number;
+  stop?: AbortSignal;
   #root: string | null | undefined;
   #project: { value: Project | null } | { error: unknown } | undefined;
   #env: ProjectEnv | undefined;

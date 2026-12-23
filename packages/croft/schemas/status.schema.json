@@ -49,6 +49,30 @@
             "scheduling": {
               "$ref": "#/$defs/Scheduling"
             },
+            "afterFailed": {
+              "type": "object",
+              "properties": {
+                "runId": {
+                  "type": "string"
+                },
+                "at": {
+                  "type": "string"
+                },
+                "code": {
+                  "type": "string"
+                },
+                "message": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "runId",
+                "at",
+                "code",
+                "message"
+              ],
+              "additionalProperties": false
+            },
             "serve": {
               "type": "object",
               "properties": {

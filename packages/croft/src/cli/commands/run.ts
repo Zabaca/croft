@@ -16,6 +16,9 @@
 // (human false): it never asks, never approves code, and its plan holds what the scheduler must not run
 // (schedule/due.ts duePlanning, run/plan.ts). It goes with no other run flag.
 //
+// --unattended (§8 "Unattended runs", D213) is for cron and containers: always this process, nobody asked, nothing
+// approved (human false), and run/unattended.ts decides what follows: the after command, the alert, the ping.
+//
 // No flag carries a confirmation (§6): a destructive action runs only through `croft confirm <token>`, the one
 // prefix the Claude Code "ask" rule gates. confirm runs this command in its own process and hands it the token
 // through the CLI's Dispatch; when the run detaches, the child gets it through a one-time grant
@@ -198,8 +201,24 @@ function croftFrom(p: Problem): CroftError {
   return new CroftError(isCode(code) ? code : "INTERNAL_ERROR", init);
 }
 
+/** The unattended runs under way: the signal each run's own body stops on (run/unattended.ts). */
+const stops = new WeakMap<Ctx, AbortSignal>();
+
 export const run: CommandImpl<RunData | DryRunData> = {
   async run(ctx): Promise<CommandResult<RunData | DryRunData>> {
+    // The signal of run/unattended.ts, which handles the process signals itself; undefined for every other run.
+    const unattended = stops.get(ctx);
+    if (unattended === undefined && ctx.values.unattended === true) {
+      const { runUnattended } = await import("../../run/unattended.ts");
+      return runUnattended(ctx, (signal) => {
+        stops.set(ctx, signal);
+        return run.run(ctx) as Promise<CommandResult<RunData>>;
+      });
+    }
+    const lone = ["job", "no-after"].find((f) => ctx.values[f] !== undefined && ctx.values[f] !== false);
+    if (!unattended && lone) {
+      throw new CroftError("USAGE_ERROR", { message: `--${lone} goes with --unattended`, hint: `croft run --unattended --${lone}${lone === "job" ? " <name>" : ""}` });
+    }
     const v = ctx.values;
     const project = ctx.project;
     const selectors = [...ctx.positionals];
@@ -227,15 +246,15 @@ export const run: CommandImpl<RunData | DryRunData> = {
     // The confirmation being carried out, if any: from croft confirm in this process, or, in the detached child
     // of a confirmed run, from the grant croft confirm wrote for this run id. Never from argv; the grant
     // variable means nothing to any other run and is never passed on. A scheduled run carries none.
-    let confirmToken = due ? undefined : dispatchOf(ctx)?.confirmToken;
+    let confirmToken = due || unattended ? undefined : dispatchOf(ctx)?.confirmToken;
     const grantSecret = ctx.processEnv[CONFIRM_GRANT_ENV];
     if (!due && detachedChild && runIdFlag !== undefined && grantSecret !== undefined) {
       confirmToken = redeemGrant(project.paths.stateDir, runIdFlag, grantSecret);
     }
     const followMs = str(v.follow) !== undefined ? parseWait(str(v.follow)!, "--follow") : DEFAULT_FOLLOW_MS;
     // A scheduled run never asks: it holds what needs a person instead.
-    const interactive = ctx.isTTY.stdin && ctx.isTTY.stdout && !detachedChild && !due;
-    const foreground = v.foreground === true || interactive || detachedChild;
+    const interactive = ctx.isTTY.stdin && ctx.isTTY.stdout && !detachedChild && !due && !unattended;
+    const foreground = v.foreground === true || interactive || detachedChild || unattended !== undefined;
     const args = userArgs(ctx.argv);
     const argv = ["run", ...args];
 
@@ -301,16 +320,19 @@ export const run: CommandImpl<RunData | DryRunData> = {
         hint: "steps that had not committed saved nothing and their cursors did not move; run again to finish",
       }));
     };
-    process.on("SIGINT", onSignal);
-    process.on("SIGTERM", onSignal);
+    if (!unattended) {
+      process.on("SIGINT", onSignal);
+      process.on("SIGTERM", onSignal);
+    }
     try {
       const delays = retryDelays(ctx.processEnv);
       const out = await executeRun({
-        project, env: ctx.env, selectors, argv, trigger: due ? "schedule" : confirmToken !== undefined ? "confirm" : "manual", human: !due, interactive, planner,
+        project, env: ctx.env, selectors, argv, trigger: due ? "schedule" : unattended ? "unattended" : confirmToken !== undefined ? "confirm" : "manual",
+        human: !due && !unattended, interactive, planner, ...(unattended ? { unattended: true } : {}),
         ...(runIdFlag ? { runId: runIdFlag } : {}), ...(from !== undefined ? { from } : {}), allowShrink, ...(rebuild ? { rebuild } : {}),
         ...(confirmToken !== undefined ? { confirmToken } : {}),
         ...(interactive && !ctx.json ? { prompt: askYesNo } : {}),
-        noWait: v["no-wait"] === true, signal: ac.signal,
+        noWait: v["no-wait"] === true, signal: unattended ?? ac.signal,
         // --events: every event as its line; on a terminal, progress in words; otherwise only who holds the file the
         // run waits for (§5 "Lock conflicts").
         onEvent: events ? (line: string) => ctx.render.progress(line) : (_line: string, e: RunEvent) => {
