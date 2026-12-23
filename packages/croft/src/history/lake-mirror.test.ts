@@ -309,25 +309,44 @@ describe("a lake project on a machine that starts empty", () => {
     expect(told.map((f) => f.failed.map((x) => [x.asset, x.error?.code]))).toEqual([[["items", "LAKE_ATTACH_FAILED"]]]);
   }, 180_000);
 
-  maybe("an unattended run that cannot read the lake alerts once, with the reason", async () => {
-    const posts: string[] = [];
-    const hook = Bun.serve({ port: 0, hostname: "127.0.0.1", fetch: async (req) => (posts.push(await req.text()), new Response("ok")) });
-    const proxy = delayProxy(rig.pg.port);
+  maybe("an unattended run that cannot read the lake fails, alerts once, and runs no after command", async () => {
+    const posts: { path: string; body: string }[] = [];
+    const hook = Bun.serve({
+      port: 0, hostname: "127.0.0.1",
+      fetch: async (req) => (posts.push({ path: new URL(req.url).pathname, body: await req.text() }), new Response("ok")),
+    });
+    let proxy = delayProxy(rig.pg.port);
+    const port = proxy.port;
     try {
-      const a = machine(through(await rig.lake(), proxy.port), "machine-a");
+      const a = machine(through(await rig.lake(), port), "machine-a");
       proxy.stop();
       const config = JSON.parse(readFileSync(join(a.root, "croft.json"), "utf8"));
-      writeFiles(a.root, { "croft.json": JSON.stringify({ ...config, notify: { webhookSecret: "WEBHOOK_URL" } }) });
-      const r = await croft({ ...a, env: { ...a.env, WEBHOOK_URL: `http://127.0.0.1:${hook.port}/hook` } }, "run", "--unattended");
-      expect(r.exit, r.stdout).toBe(2);
+      writeFiles(a.root, {
+        "scripts/publish.ts": 'await Bun.write("published", "yes");\n',
+        "croft.json": JSON.stringify({
+          ...config, notify: { webhookSecret: "WEBHOOK_URL", pingSecret: "PING_URL" },
+          after: { command: ["bun", "--no-env-file", "scripts/publish.ts"] },
+        }),
+      });
+      const url = `http://127.0.0.1:${hook.port}`;
+      const unattended = () => croft({ ...a, env: { ...a.env, PATH: process.env.PATH!, WEBHOOK_URL: `${url}/hook`, PING_URL: `${url}/ping` } }, "run", "--unattended");
+      const r = await unattended();
+      expect([r.exit, r.json.data.status], r.stdout).toEqual([2, "failed"]);
       expect(r.json.problems.map((p: any) => p.code)).toEqual(["LAKE_ATTACH_FAILED", "LAKE_UNREAD"]);
-      expect(posts.length).toBe(1);
-      expect(posts[0]).toContain("LAKE_ATTACH_FAILED");
+      expect(posts.map((p) => p.path)).toEqual(["/hook"]);
+      expect(posts[0]!.body).toContain("LAKE_ATTACH_FAILED");
+      expect(existsSync(join(a.root, "published"))).toBe(false);
+      // The same run with the lake there: the command and the ping are this project's.
+      proxy = delayProxy(rig.pg.port, 0, port);
+      posts.length = 0;
+      const good = await unattended();
+      expect(good.exit, good.stdout).toBe(0);
+      expect([existsSync(join(a.root, "published")), posts.map((p) => p.path)]).toEqual([true, ["/ping"]]);
     } finally {
       proxy.stop();
       hook.stop(true);
     }
-  }, 120_000);
+  }, 180_000);
 
   maybe("a lake that is back within the run's retries is read before the run plans", async () => {
     const lake = await rig.lake();
