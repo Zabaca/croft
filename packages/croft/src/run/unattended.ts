@@ -25,7 +25,7 @@ import { type AfterConfig, afterSecretNames, alertSecretNames, findRoot, looseAl
 import { didYouMean } from "../project/suggest.ts";
 import { TICK_PASS_ENV } from "../schedule/user-tick.ts";
 import { type Delivery, failuresOf, type NotifyOptions, notifyScheduledFailure, type OldSource, sendPing } from "../schedule/notify.ts";
-import { AFTER_LOG_FILE, type AfterOutcome, markAfterStarted, runAfter } from "./after.ts";
+import { AFTER_LOG_FILE, afterFor, type AfterOutcome, markAfterStarted, runAfter } from "./after.ts";
 import { redactValue } from "./redact.ts";
 import type { RunData, RunSummary } from "./runner.ts";
 
@@ -76,9 +76,7 @@ async function finish(ctx: Ctx, project: Project, result: CommandResult<RunData>
   let out: RunSummary = { ...result, exit: result.exit ?? exitCodeFor(result.problems), ok: result.ok !== false };
   const good = () => out.exit === 0 && !out.confirmation;
 
-  const jobs = project.config.jobs;
-  const own = o.job === null ? undefined : jobs[o.job]!.after;
-  const after = o.noAfter ? null : own !== undefined ? own : project.config.after;
+  const after = o.noAfter ? null : afterFor(project.config, o.job);
   let ranAfter = false;
   if (good() && after) {
     out = await afterCommand(ctx, project, out, after, { job: o.job, signal: o.signal, say });
@@ -130,7 +128,7 @@ async function afterCommand(ctx: Ctx, project: Project, run: RunSummary, after: 
 
   o.say(`running the after command: ${shown}`);
   const started = Date.now();
-  const mark = markAfterStarted(dir, after.command.map((a) => env.redact(a)));
+  const mark = markAfterStarted(dir, { command: after.command.map((a) => env.redact(a)), job: o.job, timeoutMs: after.timeoutMs });
   const made = afterEnv(env, ctx.processEnv, after);
   let outcome: AfterOutcome;
   if (typeof made === "string") {
@@ -160,7 +158,11 @@ async function afterCommand(ctx: Ctx, project: Project, run: RunSummary, after: 
   const where = relative(project.root, log);
   // Names only. By hand the command has all of them, so this is what says why it works there and not here.
   const withheld = typeof made === "string" ? [] : withheldNames(env, ctx.processEnv, made);
-  if (withheld.length) write(env.redact(`croft: not handed to the command (after.secrets lists what it needs): ${withheld.join(", ")}`));
+  if (withheld.length) {
+    const more = withheld.length - WITHHELD_SHOWN;
+    const names = `${withheld.slice(0, WITHHELD_SHOWN).join(", ")}${more > 0 ? `, and ${more} more` : ""}`;
+    write(env.redact(`croft: not handed to the command (after.secrets lists what it needs): ${names}`));
+  }
   write(`croft: the after command ${outcome.what}`);
   const stopped = outcome.reason === "stopped" || o.signal.aborted;
   const p: Problem = problem(stopped ? "INTERRUPTED" : "AFTER_FAILED", {
@@ -168,7 +170,7 @@ async function afterCommand(ctx: Ctx, project: Project, run: RunSummary, after: 
     hint: `the run's data is committed and stays; croft does not retry the command. Its output is on stderr and in ${where}. It is not given your shell's environment, so it can work by hand and fail here: a variable it lacks goes in after.secrets${withheld.length ? ` (the log names what was left out)` : ""}. Fix it, then run the job again`,
     runId,
     fix: { kind: "manual", description: `fix the after command (croft.json "after"), then run it again` },
-    details: { command: [...after.command], reason: outcome.reason, ...("status" in outcome ? { status: outcome.status } : {}), log: where },
+    details: { command: [...after.command], reason: outcome.reason, ...("status" in outcome ? { status: outcome.status } : {}), log: where, ...(o.job !== null ? { job: o.job } : {}) },
   });
   const problems = [...run.problems, p];
   const failed: RunSummary = {
@@ -189,10 +191,18 @@ async function afterCommand(ctx: Ctx, project: Project, run: RunSummary, after: 
   return failed;
 }
 
-/** The names of croft's environment, .env's included, that `made` does not hold. */
+/** A CI job has a hundred variables and more: the log line names this many. */
+const WITHHELD_SHOWN = 20;
+/** Easy to miss and often what is missing (croft docs unattended), so they come early enough to be named. */
+const OFTEN_MISSED = ["SSH_AUTH_SOCK", "GIT_SSH_COMMAND", "GIT_SSL_CAINFO", "HTTPS_PROXY", "HTTP_PROXY", "NO_PROXY"];
+
+/** The names of croft's environment, .env's included, that `made` does not hold: .env's first, then the often missed. */
 function withheldNames(env: ProjectEnv, processEnv: Record<string, string | undefined>, made: Record<string, string>): string[] {
   const own: readonly string[] = Object.values(LAUNCH_ENV);
-  return [...new Set([...Object.keys(processEnv), ...env.toJSON().names])].filter((n) => !Object.hasOwn(made, n) && !own.includes(n)).sort();
+  const file = env.toJSON().names;
+  const rank = (n: string) => (file.includes(n) ? 0 : OFTEN_MISSED.includes(n.toUpperCase()) ? 1 : 2);
+  return [...new Set([...Object.keys(processEnv), ...file])].filter((n) => !Object.hasOwn(made, n) && !own.includes(n))
+    .sort((a, b) => rank(a) - rank(b) || (a < b ? -1 : 1));
 }
 
 /** What the run went on without updating, and how old the data in its place is (CROFT_OLD_SOURCES): the sources that

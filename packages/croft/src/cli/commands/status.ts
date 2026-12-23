@@ -71,7 +71,7 @@ import type { ResolvedAsset, ResolvedProject } from "../../project/resolve.ts";
 import { type Project, settingsWords, stateDirProblem, warehouseExists } from "../../project/root.ts";
 import { readServeRecord } from "../../read/locate.ts";
 import { deletedByCroft } from "../../safety/trash.ts";
-import { afterRecord } from "../../run/after.ts";
+import { afterFor, afterRecord } from "../../run/after.ts";
 import { type EngineChange, engineWords } from "../../run/engine-change.ts";
 import { lastGoodAt, sourceFailed, usingLastGoodOf } from "../../run/last-good.ts";
 import { editedProblem, engineChangeOf, staleReasons, type StaleView } from "../../run/staleness.ts";
@@ -716,7 +716,7 @@ export async function collectStatus(project: Project, now: Date, o: { resolved?:
       return out;
     });
     const renamed = await renamedProblems(project, discovery.assets, catalog, resolved ? definitions : null);
-    const after = db ? lastAfterFailure(db, project.paths.stateDir) : null;
+    const after = db ? lastAfterFailure(db, project, now) : null;
     const healthy = !missing && !rec.stale && !after && !assets.some((a) => FAILED.has(a.status) || a.held || a.stale);
     const recentSteps = db
       ? db.listRuns({ since: new Date(now.getTime() - 7 * DAY_MS), limit: 200 }).flatMap((r) => db.stepsFor(r.id))
@@ -935,12 +935,13 @@ export async function runStatus(ctx: Ctx, deps: StatusDeps = {}): Promise<Comman
 }
 
 /** The latest run whose after command is over, when it failed or croft never saw it finish; null when it went well, or
- *  none has run. */
-function lastAfterFailure(db: RunsDb, stateDir: string): { runId: string; at: string; code: string; message: string } | null {
+ *  none has run. A failure of a command the settings no longer have is passed over. */
+function lastAfterFailure(db: RunsDb, project: Project, now: Date): { runId: string; at: string; code: string; message: string } | null {
   for (const r of db.listRuns({ limit: 500 })) {
-    const after = afterRecord(logDir(stateDir, r.id), r.id, r.summary);
+    const after = afterRecord(logDir(project.paths.stateDir, r.id), r.id, r.summary, now);
     if (!after || after.running) continue;
     const p = after.error;
+    if (p && !afterFor(project.config, typeof p.details?.job === "string" ? p.details.job : null)) continue;
     return p ? { runId: r.id, at: r.finishedAt ?? r.startedAt, code: p.code, message: p.message } : null;
   }
   return null;

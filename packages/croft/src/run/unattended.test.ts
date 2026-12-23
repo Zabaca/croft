@@ -464,8 +464,8 @@ describe("the after command", () => {
   });
 
   // Killed croft records nothing: the run stays "succeeded", and only the missing ping would tell.
-  test("one croft never saw finish is reported by status and logs, once neither croft nor the command runs", async () => {
-    const root = project();
+  /** A run whose croft is killed with SIGKILL while the after command hangs: its id, and the command's process. */
+  async function killedDuringAfter(root: string): Promise<{ runId: string; command: number; sleeper: number; record: string }> {
     writeFileSync(join(root, "publish.hangs"), "");
     const { proc, done } = startCli(root, ["run", "--unattended", "--json"], env());
     const sleeper = () => (existsSync(join(root, "sleeper.pid")) ? Number(readFileSync(join(root, "sleeper.pid"), "utf8")) : 0);
@@ -473,25 +473,36 @@ describe("the after command", () => {
     const runs = RunsDb.open(join(root, ".croft"));
     const runId = runs.listRuns({ limit: 1 })[0]!.id;
     runs.close();
-    const status = async () => (await cli(root, ["status", "--json"], env())).json!;
-    expect((await status()).data.afterFailed, "croft is at work").toBeUndefined();
+    expect((await cli(root, ["status", "--json"], env())).json!.data.afterFailed, "croft is at work").toBeUndefined();
     proc.kill("SIGKILL");
     await done;
-    const command = (JSON.parse(readFileSync(join(root, ".croft", "logs", runId, "_after.started"), "utf8")) as { child: { pid: number } }).child.pid;
+    const record = join(root, ".croft", "logs", runId, "_after.started");
+    const command = (JSON.parse(readFileSync(record, "utf8")) as { child: { pid: number } }).child.pid;
+    return { runId, command, sleeper: sleeper(), record };
+  }
+  /** The command ends by itself, with nobody left to see it. */
+  async function end(k: { command: number; sleeper: number }): Promise<void> {
+    process.kill(k.sleeper, "SIGKILL");
+    await until(() => !alive(k.command));
+  }
+
+  test("one croft never saw finish is reported by status and logs, once neither croft nor the command runs", async () => {
+    const root = project();
+    const k = await killedDuringAfter(root);
+    const status = async () => (await cli(root, ["status", "--json"], env())).json!;
     try {
-      expect(alive(command)).toBe(true);
+      expect(alive(k.command)).toBe(true);
       expect((await status()).data.afterFailed, "the command is at work").toBeUndefined();
-      expect((await cli(root, ["logs", runId], env())).stdout).not.toContain("failed (AFTER_FAILED)");
+      expect((await cli(root, ["logs", k.runId], env())).stdout).not.toContain("failed (AFTER_FAILED)");
     } finally {
-      process.kill(sleeper(), "SIGKILL");
+      await end(k);
     }
-    await until(() => !alive(command));
     const after = await status();
-    expect(after.data).toMatchObject({ healthy: false, afterFailed: { runId, code: "AFTER_FAILED" } });
+    expect(after.data).toMatchObject({ healthy: false, afterFailed: { runId: k.runId, code: "AFTER_FAILED" } });
     expect(after.data.afterFailed.message).toContain("never finished as far as croft saw");
-    expect(after.next).toContainEqual({ command: `croft logs ${runId}`, reason: "the after command failed" });
-    const logs = await cli(root, ["logs", runId], env());
-    expect(logs.stdout).toContain(`── after · ${runId} · failed (AFTER_FAILED)`);
+    expect(after.next).toContainEqual({ command: `croft logs ${k.runId}`, reason: "the after command failed" });
+    const logs = await cli(root, ["logs", k.runId], env());
+    expect(logs.stdout).toContain(`── after · ${k.runId} · failed (AFTER_FAILED)`);
     expect(logs.stdout).toContain("publishing with [redacted:DEPLOY_TOKEN]");
     noSecrets(root, logs);
     // The next one that finishes clears it.
@@ -499,6 +510,65 @@ describe("the after command", () => {
     expect((await unattended(root)).code).toBe(0);
     expect((await status()).data.afterFailed).toBeUndefined();
   }, 30_000);
+
+  // A second container on the same state folder: the process ids in the record are another machine's or namespace's.
+  test.each(["another boot", "another pid namespace"])("from %s it stays quiet until the command's time is up", async (where) => {
+    const root = project();
+    const k = await killedDuringAfter(root);
+    await end(k);
+    const record = JSON.parse(readFileSync(k.record, "utf8")) as { at: string; pidNamespace: string | null; croft: { bootId: string } };
+    if (where === "another boot") record.croft.bootId = "00000000-1111-2222-3333-444444444444";
+    else record.pidNamespace = "pid:[1]";
+    writeFileSync(k.record, JSON.stringify(record));
+    const at = async (minutes: number) => {
+      const now = new Date(Date.parse(record.at) + minutes * 60_000).toISOString();
+      const status = (await cli(root, ["status", "--json"], env({ CROFT_NOW: now }))).json!.data.afterFailed;
+      const logs = (await cli(root, ["logs", k.runId], env({ CROFT_NOW: now }))).stdout;
+      expect(logs.includes("failed (AFTER_FAILED)")).toBe(status !== undefined);
+      return status;
+    };
+    // The default limit is 30 minutes, and 5 more for clocks that differ.
+    expect(await at(1)).toBeUndefined();
+    expect(await at(34)).toBeUndefined();
+    expect(await at(36)).toMatchObject({ runId: k.runId, code: "AFTER_FAILED" });
+  }, 30_000);
+
+  test("a failure of a command the settings no longer have does not keep status red", async () => {
+    const command = { command: PUBLISH_COMMAND };
+    const root = project({ after: command, jobs: { own: { after: command }, plain: {} } });
+    writeFileSync(join(root, "publish.fails"), "");
+    const settings = (change: (c: Record<string, any>) => void) => {
+      const config = JSON.parse(readFileSync(join(root, "croft.json"), "utf8")) as Record<string, any>;
+      change(config);
+      writeFileSync(join(root, "croft.json"), JSON.stringify(config));
+    };
+    const red = async () => (await cli(root, ["status", "--json"], env())).json!.data.afterFailed?.runId ?? null;
+    const before = readFileSync(join(root, "croft.json"), "utf8");
+    const restore = () => writeFileSync(join(root, "croft.json"), before);
+    const fail = async (args: string[]) => (await unattended(root, args)).json!.data.runId as string;
+
+    const top = await fail([]);
+    expect(await red()).toBe(top);
+    settings((c) => delete c.after);
+    expect(await red()).toBeNull();
+    expect((await cli(root, ["logs", top], env())).stdout).toContain("failed (AFTER_FAILED)");
+    restore();
+
+    const own = await fail(["--job", "own"]);
+    settings((c) => (c.jobs.own.after = false));
+    // Its job runs nothing now; the older failure of the top-level command still stands.
+    expect(await red()).toBe(top);
+    settings((c) => delete c.after);
+    expect(await red()).toBeNull();
+    restore();
+    expect(await red()).toBe(own);
+
+    // A job with no "after" of its own has the top-level one.
+    const plain = await fail(["--job", "plain"]);
+    expect(await red()).toBe(plain);
+    settings((c) => delete c.jobs.plain);
+    expect(await red()).toBe(own);
+  }, 60_000);
 
   // By hand it runs with the shell's variables and works; the failure has to say what it did not get.
   test("a failure names what was withheld, never a value, and points to after.secrets", async () => {
@@ -520,6 +590,22 @@ describe("the after command", () => {
     rmSync(join(root, "publish.fails"));
     const good = await unattended(root);
     expect(readFileSync(join(root, ".croft", "logs", good.json!.data.runId, "_after.log"), "utf8")).not.toContain("not handed to the command");
+  });
+
+  test("the line of withheld names is cut, with the likely ones kept and the rest counted", async () => {
+    const root = project();
+    writeFileSync(join(root, ".env"), "FROM_FILE=value-in-the-file\n");
+    writeFileSync(join(root, "publish.fails"), "");
+    const ci = Object.fromEntries(Array.from({ length: 150 }, (_, i) => [`CI_VARIABLE_${String(i).padStart(3, "0")}`, "x"]));
+    const r = await unattended(root, [], { ...ci, SSH_AUTH_SOCK: "/tmp/agent", https_proxy: "" });
+    const log = readFileSync(join(root, r.json!.problems.find((x: { code: string }) => x.code === "AFTER_FAILED").details.log), "utf8");
+    const line = log.split("\n").find((l) => l.startsWith("croft: not handed to the command"))!;
+    const [, listed, more] = /needs\): (.*), and (\d+) more$/.exec(line)!;
+    const names = listed!.split(", ");
+    expect(names).toHaveLength(20);
+    expect(names.slice(0, 3)).toEqual(["FROM_FILE", "SSH_AUTH_SOCK", "https_proxy"]);
+    expect(Number(more)).toBeGreaterThanOrEqual(133);
+    expect(line.length).toBeLessThan(600);
   });
 
   test("a flood of output is cut to its start and its end, and the time limit still holds", async () => {
