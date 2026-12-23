@@ -13,14 +13,14 @@ import { cleanupProjects, cli, cliEnv, type CliResult, makeProject, runIn, start
 interface Post { path: string; type: string; body: string }
 
 const posts: Post[] = [];
-const world = { down: 0, slowMs: 0, webhookStatus: 200, pingStatus: 200, requests: 0 };
+const world = { down: 0, gate: null as Promise<void> | null, webhookStatus: 200, pingStatus: 200, requests: 0 };
 const server: Server<undefined> = Bun.serve({
   port: 0, hostname: "127.0.0.1",
   async fetch(req) {
     const path = new URL(req.url).pathname;
     if (path === "/items") {
       world.requests++;
-      if (world.slowMs) await Bun.sleep(world.slowMs);
+      if (world.gate) await world.gate;
       if (world.down) return new Response("upstream exploded", { status: world.down });
       return Response.json([{ id: 1, name: "a" }, { id: 2, name: "b" }]);
     }
@@ -37,7 +37,7 @@ afterAll(async () => {
 });
 beforeEach(() => {
   posts.length = 0;
-  Object.assign(world, { down: 0, slowMs: 0, webhookStatus: 200, pingStatus: 200, requests: 0 });
+  Object.assign(world, { down: 0, gate: null, webhookStatus: 200, pingStatus: 200, requests: 0 });
 });
 afterEach(async () => closeAllWarehouses());
 
@@ -317,11 +317,13 @@ describe("the after command", () => {
 
   test("SIGTERM during the run: after does not start, one alert", async () => {
     const root = project();
-    world.slowMs = 20_000;
+    const held = Promise.withResolvers<void>();
+    world.gate = held.promise;
     const { proc, done } = startCli(root, ["run", "--unattended", "--json"], env());
     await until(() => world.requests > 0);
     proc.kill("SIGTERM");
     const r = await done;
+    held.resolve();
     expect(r.code, r.stderr + r.stdout).toBe(130);
     expect(alerts()).toHaveLength(1);
     expect(alert()).toMatchObject({ exit: 130, data: { status: "interrupted" } });
