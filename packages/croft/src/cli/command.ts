@@ -39,6 +39,8 @@ export interface CommandSpec {
   usage: string;                     // e.g. "croft docs [topic|ERROR_CODE] | croft docs --list"
   options: Record<string, OptionSpec>;
   maxPositionals?: number;           // default: unlimited
+  /** A positional is SQL, which may open with a `--` comment: such an argument is not read as an option (main.ts). */
+  sqlPositionals?: boolean;
   /** human() prints every problem itself, next to what it is about (doctor puts each under its section,
    *  §2), so main.ts does not append the standard problem blocks. Next lines are still appended. */
   humanShowsProblems?: boolean;

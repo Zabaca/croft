@@ -71,6 +71,28 @@ describe("croft query: the JSON contract", () => {
   });
 });
 
+describe("croft query: SQL that opens with a -- comment", () => {
+  test("is read as the SQL, not as an option, and the flags after it still work", async () => {
+    const p = await issues();
+    for (const comment of ["-- open issues", "--open issues", "--limit", "-- state = 'open'"]) {
+      const r = await cli(["query", `${comment}\n-- as a saved file holds it\nselect id from github_issues order by id`, "--limit", "1", "--json"], { cwd: p.root });
+      expect(r.json.problems).toEqual([]);
+      expect(r.json.data).toMatchObject({ rows: [{ id: 1 }], rowCount: 3, truncatedRows: 2 });
+    }
+  });
+
+  test("a real unknown option is still refused", async () => {
+    const p = await issues();
+    for (const [argv, option] of [[["--limt", "1"], "--limt"], [["--limt=1"], "--limt"], [["--nope"], "--nope"]] as const) {
+      const r = await cli(["query", "-- a note\nselect 1", ...argv, "--json"], { cwd: p.root });
+      expect(r.exit).toBe(2);
+      expect(r.json.problems[0]).toMatchObject({ code: "USAGE_ERROR", details: { option } });
+    }
+    const two = await cli(["query", "-- a note\nselect 1", "-- another\nselect 2", "--json"], { cwd: p.root });
+    expect(two.json.problems[0].message).toStartWith("croft query takes at most 1 argument");
+  });
+});
+
 describe("croft query: truncation", () => {
   test("50 rows by default; the rest are counted, not returned", async () => {
     const p = await issues();

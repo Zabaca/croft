@@ -17,7 +17,7 @@ import { currentIdentity, type ProcessIdentity, recordAlive } from "../core/proc
 import type { LockHolder, Problem } from "../core/types.ts";
 import { RunsDb } from "../history/runs-db.ts";
 import type { ProjectEnv } from "../project/env.ts";
-import type { Project } from "../project/root.ts";
+import { type Project, runResources } from "../project/root.ts";
 import { pinnedSnapshots, pruneTrash } from "../safety/trash.ts";
 import { backupRunning, lakeOption, MAINTENANCE_LOCK_LABEL } from "./lake.ts";
 import {
@@ -107,7 +107,7 @@ export async function maintainProject(project: Project, env: ProjectEnv, o: Main
     let attempted = true;
     const warehouse = openWarehouse({
       path: project.paths.database, mode: "read_write", timezone: project.timezone, root: project.root, stateDir, ...lakeOption(project, env),
-      isTTY: o.isTTY, register: false, ...(o.onWait ? { onWait: o.onWait } : {}),
+      ...runResources(project.config), isTTY: o.isTTY, register: false, ...(o.onWait ? { onWait: o.onWait } : {}),
     });
     try {
       // Pruned first, and the pins asked for after: a version the trash lets go no longer holds a snapshot.
@@ -318,7 +318,7 @@ export async function deleteOrphansOf(project: Project, env: ProjectEnv, shown: 
   const busy = () => new CroftError("DB_BUSY", { message: "a backup of the lake is copying its bucket now", hint: "run croft maintain --orphans again when it has finished", retryable: true });
   if (backupRunning(stateDir)) throw busy();
   const warehouse = openWarehouse({
-    path: project.paths.database, mode: "read_write", timezone: project.timezone, root: project.root, stateDir, ...lakeOption(project, env, { listsBucket: true }), isTTY: o.isTTY, register: false,
+    path: project.paths.database, mode: "read_write", timezone: project.timezone, root: project.root, stateDir, ...lakeOption(project, env, { listsBucket: true }), ...runResources(project.config), isTTY: o.isTTY, register: false,
   });
   try {
     const done = await warehouse.write(MAINTENANCE_LOCK_LABEL, async (sql) => {

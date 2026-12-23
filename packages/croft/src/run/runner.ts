@@ -98,7 +98,7 @@ import { discoverAssets } from "../project/discover.ts";
 import { tsFingerprint } from "../project/ts-asset.ts";
 import { generateInputTypes } from "../project/types-gen.ts";
 import { ProjectEnv, secretsCommandHash } from "../project/env.ts";
-import { loadProject, type Project } from "../project/root.ts";
+import { loadProject, type Project, runResources } from "../project/root.ts";
 import {
   croftError, type FreshStart, fromSince, isRetryable, type ProgressSnapshot, runIngest, savedCursors, SHRINK_ACTION, shrinkCommand, StepProgress,
 } from "./ingest.ts";
@@ -676,7 +676,7 @@ async function runSteps(o: RunnerOptions): Promise<RunOutcome> {
       // the write reads only those snapshots (a `file: "*.csv"` ingest would otherwise open the whole root).
       warehouse = openWarehouse({
         path: paths.database, mode: "read_write", timezone: project.timezone, root: project.root, stateDir: paths.stateDir,
-        ...lakeOption(project, env), isTTY: interactive, ...(o.runId ? { runId: o.runId } : {}),
+        ...lakeOption(project, env), ...runResources(project.config), isTTY: interactive, ...(o.runId ? { runId: o.runId } : {}),
         // --no-wait: a held database file is exit 4 at once, like a held asset. A scheduled run waits 30 min.
         ...(o.noWait ? { waits: { offTtyMs: 0, ttyReadMs: 0, ttyWriteMs: 0 } }
           : scheduled ? { waits: { offTtyMs: SCHEDULED_LOCK_WAIT_MS, ttyReadMs: SCHEDULED_LOCK_WAIT_MS, ttyWriteMs: SCHEDULED_LOCK_WAIT_MS } } : {}),

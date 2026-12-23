@@ -233,12 +233,14 @@ function parseFlags(cmd: Command, args: string[]): { values: Record<string, stri
   for (const [key, o] of Object.entries(all)) {
     options[key] = { type: o.type, ...(o.short ? { short: o.short } : {}), ...(o.multiple ? { multiple: true } : {}) };
   }
+  const sql = cmd.sqlPositionals ? setAsideSql(args, all) : { args, restore: (a: string) => a };
   let parsed;
   try {
-    parsed = parseArgs({ args: attachDashValues(args, all), options, allowPositionals: true, strict: true });
+    parsed = parseArgs({ args: attachDashValues(sql.args, all), options, allowPositionals: true, strict: true });
   } catch (e) {
     throw flagError(cmd, all, args, e as Error & { code?: string });
   }
+  parsed.positionals = parsed.positionals.map(sql.restore);
   if (cmd.maxPositionals !== undefined && parsed.positionals.length > cmd.maxPositionals) {
     const extra = parsed.positionals.slice(cmd.maxPositionals);
     throw new CroftError("USAGE_ERROR", {
@@ -250,6 +252,23 @@ function parseFlags(cmd: Command, args: string[]): { values: Record<string, stri
     });
   }
   return { values: parsed.values as Record<string, string | boolean | (string | boolean)[] | undefined>, positionals: parsed.positionals };
+}
+
+/**
+ * SQL that opens with a `--` comment (`croft query "$(cat report.sql)"`) starts like a long option, and parseArgs would
+ * refuse it as an unknown one. No option's name holds white space and no option is written over several lines, so an
+ * argument with either, and not one of the command's options with its value, is SQL: it is swapped for a placeholder
+ * while the flags are parsed, and `restore` puts it back where it was.
+ */
+function setAsideSql(args: readonly string[], options: Record<string, OptionSpec>): { args: string[]; restore: (a: string) => string } {
+  const held = new Map<string, string>();
+  const out = args.map((a, i) => {
+    if (!a.startsWith("--") || !(/^--[^=]*\s/.test(a) || a.includes("\n")) || Object.hasOwn(options, a.slice(2).split("=")[0]!)) return a;
+    const mark = `\0sql${i}`;
+    held.set(mark, a);
+    return mark;
+  });
+  return { args: out, restore: (a) => held.get(a) ?? a };
 }
 
 /**

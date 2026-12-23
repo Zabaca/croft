@@ -86,6 +86,8 @@ export interface TransformInputsOptions {
   stageDir: string;
   stateDir: string;
   timezone: string;
+  /** croft.json's `run` limits, for the private DuckDB the inputs are read in (project/root.ts runResources). */
+  resources?: { memoryLimit?: string; threads?: number };
   signal: AbortSignal;
   /** The declared inputs. */
   inputs: readonly string[];
@@ -345,7 +347,7 @@ export class TransformInputs {
 
   private async database(): Promise<Awaited<ReturnType<typeof openMemory>>> {
     if (this.#db) return this.#db;
-    this.#opening ??= openMemory({ timezone: this.o.timezone, stateDir: this.o.stateDir }).then((db) => {
+    this.#opening ??= openMemory({ timezone: this.o.timezone, stateDir: this.o.stateDir, ...this.o.resources }).then((db) => {
       if (this.#closed) {
         db.close();
         throw this.afterStep(this.o.asset);

@@ -86,6 +86,8 @@ croft status                # failed, stale, held, never run, edited since its l
   check with `croft secrets --json`. Never read .env.
 - Warehouse file missing (DB_NOT_FOUND in status): ask the user where it went before running anything; a run
   builds a new, empty one and refetches from the sources.
+- A run killed for memory (a container): set `"run": {"memoryLimit": "2GB", "threads": 2}` in croft.json, leaving
+  room under the machine's limit for Bun and asset code (croft docs config).
 - Lake (croft docs lake): LAKE_CONNECTION_LOST or LAKE_ATTACH_FAILED are about the catalog or the bucket, not the project: check
   `croft doctor`, tell the user, run again when they are reachable. LAKE_COMMIT_UNCERTAIN: look at `croft status` before running
   again. LAKE_OTHER_WRITER: tell the user; do not run from this machine until they decide which machine writes.

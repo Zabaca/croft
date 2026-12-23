@@ -18,7 +18,7 @@ import { listTrash } from "../safety/trash.ts";
 import { planRun } from "./plan.ts";
 import { Rebuilds } from "./rebuild.ts";
 import { type RunEvent, withProjectChecks } from "./runner.ts";
-import { cleanupProjects, cli, cliEnv, keysetIssues, linkItems, makeProject, mockApi, runIn, simpleGet, slowPages, startCli, until } from "./testkit.ts";
+import { cleanupProjects, cli, cliEnv, keysetIssues, linkItems, makeProject, mockApi, runIn, simpleGet, slowPages, startCli, until, writeFiles } from "./testkit.ts";
 
 const api = mockApi();
 afterAll(async () => {
@@ -2043,5 +2043,185 @@ export default ingest({ key: "id", checks: ["id > 5"], async *rows() { yield [{ 
         db.close();
       }
     }
+  });
+});
+
+describe("declared columns of a load with no rows (D207)", () => {
+  // Each run is a croft of its own, so an edited asset is read again. rows() yields what the env holds: nothing by default.
+  const COLUMNS = `columns: { id: "BIGINT", name: "VARCHAR" },`;
+  const source = (config: string, key = `key: "id",`) => `import { ingest } from "@zabaca/croft";
+export default ingest({
+  ${key}
+  ${config}
+  rows() { return JSON.parse(process.env.EMPTY_ROWS ?? "[]"); },
+});
+`;
+  const model = "select id, name from empty_source\n";
+  const DECLARED = ["id BIGINT", "name VARCHAR", "_loaded_at TIMESTAMP WITH TIME ZONE"];
+  const run = async (root: string, selectors: string[] = ["empty_source"], yields: unknown[] = []) => {
+    const r = await cli(root, ["run", ...selectors, "--json", "--foreground"], cliEnv({ EMPTY_ROWS: JSON.stringify(yields) }));
+    return r.json as { data: { steps: any[] }; problems: { code: string; severity: string }[] };
+  };
+  const statuses = (out: { data: { steps: any[] } }) => out.data.steps.map((s) => [s.asset, s.status]);
+  const columnsOf = async (root: string) =>
+    (await rows(root, "select column_name, data_type from duckdb_columns() where table_name = 'empty_source' order by column_index"))
+      .map((c) => `${c.column_name} ${c.data_type}`);
+  const NONE = ["_loaded_at TIMESTAMP WITH TIME ZONE"];
+  /** A table that had no column gains them after _loaded_at, as ADD COLUMN puts them. */
+  const GAINED = [...NONE, "id BIGINT", "name VARCHAR"];
+
+  test("the table is created with them, and a model that selects them runs and validates", async () => {
+    const root = makeProject({ "assets/empty_source.ts": source(COLUMNS), "assets/named.sql": model });
+    const out = await run(root, []);
+    expect(out.problems.filter((p) => p.severity === "error")).toEqual([]);
+    expect(statuses(out)).toEqual([["empty_source", "ok"], ["named", "ok"]]);
+    expect(out.data.steps[0].created).toEqual({ columns: 2, jsonColumns: 0 });
+    expect(await columnsOf(root)).toEqual(DECLARED);
+    expect((await cli(root, ["validate"])).code).toBe(0);
+  });
+
+  test("a table that an earlier run made with no column gains them on the next run, with rows or without", async () => {
+    for (const next of [[], [{ id: 1 }]]) {
+      // With nothing declared, a load with no rows makes the table croft used to make for the declared one too.
+      const root = makeProject({ "assets/empty_source.ts": source("") });
+      await run(root);
+      expect(await columnsOf(root)).toEqual(NONE);
+
+      writeFiles(root, { "assets/empty_source.ts": source(COLUMNS), "assets/named.sql": model });
+      const out = await run(root, ["empty_source"], next);
+      expect(statuses(out)).toEqual([["empty_source", "ok"], ["named", "ok"]]);
+      expect(await columnsOf(root)).toEqual(GAINED);
+      expect(await rows(root, "select id, name from empty_source")).toEqual(next.length ? [{ id: 1n, name: null }] : []);
+    }
+  });
+
+  test("a column declared by the source's field name is named as that field would be, and takes its rows later", async () => {
+    const root = makeProject({ "assets/empty_source.ts": source(`columns: { "Order ID": "BIGINT", _file: "VARCHAR" },`) });
+    await run(root);
+    expect(await columnsOf(root)).toEqual(["Order_ID BIGINT", ...NONE]);
+    expect(statuses(await run(root, ["empty_source"], [{ id: 1, "Order ID": "7" }]))).toEqual([["empty_source", "ok"]]);
+    expect(await rows(root, "select Order_ID, id from empty_source")).toEqual([{ Order_ID: 7n, id: 1n }]);
+  });
+
+  test("a replace that yields nothing over rows still trips SHRINK_GUARD and changes nothing", async () => {
+    const root = makeProject({ "assets/empty_source.ts": source(COLUMNS, "") });
+    await run(root, ["empty_source"], [{ id: 1, name: "a" }]);
+    writeFiles(root, { "assets/empty_source.ts": source(`columns: { id: "BIGINT", name: "VARCHAR", added: "DATE" },`, "") });
+    const out = await run(root);
+    expect(out.data.steps[0].error.code).toBe("SHRINK_GUARD");
+    expect(await columnsOf(root)).toEqual(DECLARED);
+    expect(await rows(root, "select id from empty_source")).toEqual([{ id: 1n }]);
+  });
+
+  test("a file ingest whose unchanged file made a table with no column reads it again once columns are declared", async () => {
+    const files = (config: string) => `import { ingest } from "@zabaca/croft";
+export default ingest({ file: "files/none.json", ${config} });
+`;
+    const root = makeProject({ "files/none.json": "[]", "assets/empty_source.ts": files("") });
+    await run(root);
+    expect(await columnsOf(root)).toEqual(NONE);
+    writeFiles(root, { "assets/empty_source.ts": files(COLUMNS) });
+    expect(statuses(await run(root))).toEqual([["empty_source", "ok"]]);
+    expect(await columnsOf(root)).toEqual(GAINED);
+    expect(statuses(await run(root))).toEqual([["empty_source", "unchanged"]]);
+  });
+
+  test("a load with no rows adds no column to a table that holds rows", async () => {
+    const MISSPELT = `columns: { id: "BIGINT", name: "VARCHAR", nmae: "VARCHAR" },`;
+    const csv = (config: string) => `import { ingest } from "@zabaca/croft";
+export default ingest({ file: "files/*.csv", incremental: true, key: "id", ${config} });
+`;
+    const APPEND = `write: "append",`;
+    const root = makeProject({ "assets/empty_source.ts": source(COLUMNS, APPEND), "files/a.csv": "id,name\n1,a\n", "assets/from_file.ts": csv(COLUMNS) });
+    await run(root, [], [{ id: 1, name: "a" }]);
+    writeFiles(root, { "assets/empty_source.ts": source(MISSPELT, APPEND), "assets/from_file.ts": csv(MISSPELT), "files/b.csv": "id,name\n" });
+    const out = await run(root, ["empty_source", "from_file"]);
+    expect(statuses(out)).toEqual([["empty_source", "ok"], ["from_file", "ok"]]);
+    expect(await columnsOf(root)).toEqual(DECLARED);
+    expect((await rows(root, "select column_name from duckdb_columns() where table_name = 'from_file' order by column_index"))
+      .map((c) => c.column_name)).toEqual(["id", "name", "_file", "_loaded_at"]);
+  });
+
+  test("a table that still holds no rows gains a column declared later", async () => {
+    const root = makeProject({ "assets/empty_source.ts": source(COLUMNS) });
+    await run(root);
+    writeFiles(root, { "assets/empty_source.ts": source(`columns: { id: "BIGINT", name: "VARCHAR", added: "DATE" },`) });
+    await run(root);
+    expect(await columnsOf(root)).toEqual([...DECLARED, "added DATE"]);
+  });
+
+  test("a first load with rows leaves out a declared column that no row carries", async () => {
+    const root = makeProject({ "assets/empty_source.ts": source(`columns: { id: "BIGINT", nmae: "VARCHAR" },`) });
+    await run(root, ["empty_source"], [{ id: 1, name: "a" }]);
+    expect(await columnsOf(root)).toEqual(DECLARED);
+  });
+
+  test("declaring columns after the file of a table with none was deleted does not fail the run", async () => {
+    const files = (config: string) => `import { ingest } from "@zabaca/croft";
+export default ingest({ file: "files/none.json", incremental: true, ${config} });
+`;
+    const root = makeProject({ "files/none.json": "[]", "assets/empty_source.ts": files("") });
+    await run(root);
+    writeFiles(root, { "assets/empty_source.ts": files(COLUMNS) });
+    rmSync(join(root, "files/none.json"));
+    const out = await run(root);
+    expect(out.problems.filter((p) => p.severity === "error")).toEqual([]);
+    expect(statuses(out)).toEqual([["empty_source", "unchanged"]]);
+  });
+});
+
+describe("croft.json run.memoryLimit and run.threads (D208)", () => {
+  const SETTINGS = "select current_setting('memory_limit') AS memory, current_setting('threads')::INTEGER AS threads";
+  const assets = {
+    // What the warehouse's DuckDB (the model) and a step's private one (ctx.query) run with.
+    "assets/model_settings.sql": `${SETTINGS}\n`,
+    "assets/ctx_settings.ts": `import { ingest } from "@zabaca/croft";
+export default ingest({
+  async *rows(ctx) { yield await ctx.query("${SETTINGS}"); },
+});
+`,
+  };
+  const set = { memory: "244.1 MiB", threads: 1 };
+
+  test("croft run and croft preview apply them to every DuckDB that builds", async () => {
+    const root = makeProject(assets, { config: { run: { memoryLimit: "256MB", threads: 1 } } });
+    const r = await cli(root, ["run", "--json", "--foreground"]);
+    expect(r.json).toMatchObject({ ok: true });
+    expect(await rows(root, "select memory, threads from model_settings")).toEqual([set]);
+    const ctx = await rows(root, "select memory, threads from ctx_settings");
+    expect(ctx.map((r) => ({ ...r, threads: Number(r.threads) }))).toEqual([set]);
+
+    const preview = await cli(root, ["preview", "model_settings", "--json"]);
+    expect(preview.json!.data.assets[0].sample).toEqual([set]);
+  });
+
+  test("with neither set, DuckDB keeps its own defaults", async () => {
+    const root = makeProject(assets);
+    expect((await cli(root, ["run", "--json", "--foreground"])).json).toMatchObject({ ok: true });
+    const db = await DuckDBInstance.create(":memory:");
+    const c = await db.connect();
+    const own = (await c.runAndReadAll(SETTINGS)).getRowObjectsJS() as Record<string, unknown>[];
+    c.disconnectSync();
+    db.closeSync();
+    expect(await rows(root, "select memory, threads from model_settings")).toEqual(own);
+    const ctx = await rows(root, "select memory, threads from ctx_settings");
+    expect(ctx.map((r): Record<string, unknown> => ({ ...r, threads: Number(r.threads) }))).toEqual(own);
+  });
+
+  // DuckDB sets twice the reader's largest row aside for every thread: asked for the 256 MiB cap each time, no ingest
+  // ran under a limit a container would set.
+  test("an ingest runs under a low limit, also with a row larger than DuckDB's default largest", async () => {
+    const root = makeProject({
+      "assets/wide.ts": `import { ingest } from "@zabaca/croft";
+export default ingest({
+  *rows() {
+    yield Array.from({ length: 2000 }, (_, id) => ({ id, note: "x".repeat(100) }));
+    yield { id: 2000, note: "é".repeat(10 * 1024 * 1024) };
+  },
+});
+`,
+    }, { config: { run: { memoryLimit: "600MB", threads: 4 } } });
+    expect((await cli(root, ["run", "--json", "--foreground"])).json).toMatchObject({ ok: true });
+    expect(await rows(root, "select count(*) AS n, max(strlen(note))::BIGINT AS longest from wide")).toEqual([{ n: 2001n, longest: 20971520n }]);
   });
 });

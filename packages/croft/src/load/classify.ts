@@ -16,6 +16,18 @@ import { type CsvKind, type CsvStats, type KindCounts, RE, VALUE_KINDS } from ".
 
 /** A JSON row can be large (a document with nested arrays); DuckDB's default cap is 16 MB. */
 export const MAX_OBJECT_BYTES = 256 * 1024 * 1024;
+/** The smallest cap stageRaw asks for: DuckDB's own default. */
+export const MIN_OBJECT_BYTES = 16 * 1024 * 1024;
+
+/**
+ * The maximum_object_size for reading staged parts whose longest row is `maxRowBytes` (absent: not measured, so the
+ * cap). DuckDB sets a buffer of twice this aside for every thread that reads, so asking for the cap every time took
+ * 512 MiB a thread and ran out of any memory limit a container would set (D208).
+ */
+export function maxObjectBytes(maxRowBytes: number | undefined): number {
+  if (maxRowBytes === undefined) return MAX_OBJECT_BYTES;
+  return Math.min(MAX_OBJECT_BYTES, Math.max(MIN_OBJECT_BYTES, maxRowBytes));
+}
 
 export const ident = (name: string): string => `"${name.replaceAll('"', '""')}"`;
 export const sqlString = (s: string): string => `'${s.replaceAll("'", "''")}'`;
@@ -43,7 +55,7 @@ export interface RawBatch {
  */
 export async function stageRaw(
   tx: Sql,
-  manifest: Pick<StageManifest, "asset" | "parts" | "topLevelKeys" | "rows"> & { hasFile?: boolean },
+  manifest: Pick<StageManifest, "asset" | "parts" | "topLevelKeys" | "rows"> & { hasFile?: boolean; maxRowBytes?: number },
   o: { table?: string; materialize?: boolean } = {},
 ): Promise<RawBatch> {
   const table = o.table ?? rawTableName(manifest.asset);
@@ -60,7 +72,7 @@ export async function stageRaw(
   } else {
     const files = `[${parts.map((p) => sqlString(p.path)).join(", ")}]`;
     const struct = `{${decl.map(([n, t]) => `${sqlString(n)}: ${sqlString(t)}`).join(", ")}}`;
-    select = `SELECT * FROM read_json(${files}, columns = ${struct}, format = 'newline_delimited', maximum_object_size = ${MAX_OBJECT_BYTES})`;
+    select = `SELECT * FROM read_json(${files}, columns = ${struct}, format = 'newline_delimited', maximum_object_size = ${maxObjectBytes(manifest.maxRowBytes)})`;
   }
   await tx.exec(`CREATE OR REPLACE TEMP ${kind === "view" ? "VIEW" : "TABLE"} ${ident(table)} AS ${select}`);
   const [{ n } = { n: 0 }] = await tx.all<{ n: number }>(`SELECT count(*)::BIGINT AS n FROM ${ident(table)}`);

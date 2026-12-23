@@ -300,6 +300,24 @@
       "maximum": 64,
       "default": 4
     },
+    "run": {
+      "description": "DuckDB's limits while croft builds: croft run, croft preview, read-copy refreshes and a lake's maintenance. croft serve's queries have their own",
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "memoryLimit": {
+          "description": "DuckDB's memory_limit for each instance a build opens, e.g. \"2GB\" or \"512MiB\"; unset, DuckDB's own default (80% of the machine's memory)",
+          "type": "string",
+          "pattern": "^(?=[0-9.]*[1-9])[0-9]+(\\.[0-9]+)? ?[KkMmGgTt][Ii]?[Bb]$"
+        },
+        "threads": {
+          "description": "DuckDB's threads while croft builds (1-1024); unset, one per core",
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 1024
+        }
+      }
+    },
     "http": {
       "description": "settings for ctx.http, the requests assets make",
       "type": "object",

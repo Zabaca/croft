@@ -43,7 +43,7 @@ import { CroftError } from "../core/errors.ts";
 import { currentIdentity, type ProcessIdentity, recordAlive } from "../core/proc.ts";
 import { formatInstant, now, parseInstant, zonedParts } from "../core/time.ts";
 import { RunsDb } from "../history/runs-db.ts";
-import { loadProject, type Project } from "../project/root.ts";
+import { loadProject, type Project, runResources } from "../project/root.ts";
 import type { DuckWarehouse } from "./warehouse.ts";
 
 /** The runs.sqlite setting that coordinates refreshes and records the last one. */
@@ -529,7 +529,7 @@ async function refreshOnce(project: Project, o: ReadCopyOptions, round: number):
     // DuckDB is imported only here, when a refresh opens the warehouse itself (doctor imports this module).
     const w = o.warehouse ?? (own = (await import("./warehouse.ts")).openWarehouse({
       path: database, mode: "read_write", timezone: project.timezone, root: project.root, stateDir, isTTY: false,
-      ...(o.runId ? { runId: o.runId } : {}),
+      ...runResources(project.config), ...(o.runId ? { runId: o.runId } : {}),
     }));
     // Without a run the intent names none, and croft serve says "a croft write (pid n)".
     const leased = await w.write("refresh the read copy", async (sql) => {

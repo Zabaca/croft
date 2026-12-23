@@ -57,6 +57,7 @@ import { buildTypedBatch } from "../load/cast.ts";
 import { MANIFEST_FILE, readStageManifest, type StageManifestFile, writeStage } from "../load/stage.ts";
 import type { KnownColumn } from "../load/types.ts";
 import { type CheckContext, type InputPosition, writeBatch, type WriteResult } from "../load/write.ts";
+import { runResources } from "../project/root.ts";
 import { readStoredColumns } from "../safety/guards.ts";
 import { bytesTracked, codeError, createdTable, croftError, FAIRNESS_YIELD_MS, fault, jsonKeys, type StepProgress, toKnown } from "./ingest.ts";
 import { stepAborted, TransformInputs } from "./inputs.ts";
@@ -224,6 +225,7 @@ export async function runTransform(i: StepInput): Promise<StepOutcome> {
   const once = onceOf(step);
   const inputs: TransformInputs = new TransformInputs({
     warehouse, asset, file: step.file, root: project.root, stageDir, stateDir, timezone: project.timezone, signal: ctxSignal,
+    resources: runResources(project.config),
     inputs: inputNames, facts: state.facts, saved: new Map(committed), incremental, ...(once ? { once } : {}),
     ...(i.preview ? { limit: i.preview.rows } : {}),
     onRow: () => progress.touch(),

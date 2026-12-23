@@ -121,6 +121,7 @@ const query = lazyCommand({
     preview: { type: "boolean", description: "query the preview database that croft preview built (.croft/preview.duckdb) instead of the warehouse" },
   },
   maxPositionals: 1,
+  sqlPositionals: true,
 }, async () => (await import("./query.ts")).query);
 
 const validate = lazyCommand({
