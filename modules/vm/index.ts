@@ -6,15 +6,15 @@ import { type ExecResult, exec, execStatus } from '../host-exec'
 import { type IncusTarget, guestRef, incusCommand, incusTargetSchema } from '../incus-core'
 import { defineModule } from '../../src/define-module'
 
-// Creates an Incus guest — a system container (cheap, shared kernel) or a full
-// KVM virtual machine (`type: 'virtual-machine'`) — and seeds it with
+// Creates an Incus guest, a system container (cheap, shared kernel) or a full
+// KVM virtual machine (`type: 'virtual-machine'`), and seeds it with
 // cloud-init so it comes up reachable over SSH.
 //
 // This module owns only what is *irreducibly one-shot*: the guest itself and
 // the cloud-init user-data that plants the login user and its authorized_keys.
 // cloud-init runs exactly once, on first boot, so anything placed in it is
 // frozen at creation time. Everything that should re-converge on later applies
-// — toolchains, dotfiles, the full key set — belongs in a vm-provision
+// (toolchains, dotfiles, the full key set) belongs in a vm-provision
 // instance importing this one.
 //
 // Shells out through `host-exec` rather than `execSync`, so a test can stand in
@@ -24,7 +24,7 @@ import { defineModule } from '../../src/define-module'
 // of the real thing would leave guests behind.
 //
 // Which daemon, and whether that invocation carries `sudo`, is decided by the
-// declaration's `target` and rendered by `incus-core` — see the note above
+// declaration's `target` and rendered by `incus-core`; see the note above
 // `daemonFor`. With no target it is `sudo incus`, matching the systemd-unit
 // module's convention on this host (passwordless sudo is set up deliberately),
 // and that is every declaration in this repo.
@@ -35,11 +35,11 @@ import { defineModule } from '../../src/define-module'
 // fed to it, which `host-exec` measured to be equivalent to its `'ignore'`; no
 // call site here has ever passed an input, so the parameter is gone rather than
 // carried over unused.
-const INCUS_MAX_BUFFER = 64 * 1024 * 1024
+export const INCUS_MAX_BUFFER = 64 * 1024 * 1024
 
 // ── Which daemon, and how a guest is named to it ────────────────────────────
 //
-// A declaration may name a `target`, and absent means the local socket — so
+// A declaration may name a `target`, and absent means the local socket, so
 // every declaration in this repo keeps the command line it had.
 //
 // **How a guest is addressed is `incus-core`'s answer, not this module's**, and
@@ -56,15 +56,15 @@ const INCUS_MAX_BUFFER = 64 * 1024 * 1024
 // modules using it read and write daemon config, where a wedged daemon should
 // fail an apply rather than hang it. Guest creation is the opposite: `incus
 // init` pulls an image, which routinely takes longer than that and writes a
-// progress bar to stderr that counts against the buffer — hence no timeout by
+// progress bar to stderr that counts against the buffer; hence no timeout by
 // default here and 64 MB rather than Node's 1 MB. `vm-provision` needs a third
 // set again (a payload on stdin, streamed to the console, minutes long). One
 // runner serving all three would have to be told which of the three it was on
 // every call, which is the same knowledge spread further, not collected.
-interface Daemon {
+export interface Daemon {
   /** Run an incus subcommand; `args` is everything after `incus`. Throws on a non-zero exit. */
   run: (args: string, timeout?: number) => string
-  /** The same, where a non-zero exit is an answer rather than a failure — see `host-exec`. */
+  /** The same, where a non-zero exit is an answer rather than a failure; see `host-exec`. */
   runStatus: (args: string, timeout?: number) => ExecResult
   /** How a guest is named here: bare locally, `remote:name` on a remote. */
   ref: (name: string) => string
@@ -74,11 +74,11 @@ interface Daemon {
    * Every guest this daemon holds, in **every** incus project.
    *
    * A second read rather than a widening of the first, because incus refuses to
-   * answer both questions at once: `--project zabaca list --all-projects` exits
+   * answer both questions at once: `--project tenant list --all-projects` exits
    * non-zero with `Can't specify --project with --all-projects` (measured on
    * this daemon, incus 6.0.0, 2026-08-18). So this one is rendered from a
-   * target with the project stripped, and `incus-core` still decides the `sudo`
-   * — a projectless *local* invocation is still root, and a remote one is still
+   * target with the project stripped, and `incus-core` still decides the `sudo`:
+   * a projectless *local* invocation is still root, and a remote one is still
    * not.
    */
   acrossProjects: () => IncusInstance[]
@@ -89,7 +89,7 @@ interface Daemon {
 // still has to be spelled out per guest, and it has to be: an unqualified name
 // means the default remote, so a forgotten `ref` is a well-formed command that
 // acts locally and reports success.
-const daemonFor = (target?: IncusTarget): Daemon => {
+export const daemonFor = (target?: IncusTarget): Daemon => {
   const invocation = incusCommand(target)
   // The same endpoint asked without a project. `remote` is kept because it
   // decides *which machine*; `project` is dropped because incus refuses it
@@ -127,7 +127,7 @@ export function renderCloudInit(opts: {
   extraUserData?: string
 }): string {
   if (opts.authorizedKeys.length === 0) {
-    throw new Error('authorizedKeys is empty — the guest would come up with no way in')
+    throw new Error('authorizedKeys is empty: the guest would come up with no way in')
   }
 
   const base: Record<string, unknown> = {
@@ -146,7 +146,7 @@ export function renderCloudInit(opts: {
     // /etc/ssh/sshd_config during the config stage, before `packages:` has
     // installed openssh-server, leaving a 26-byte file holding only
     // `PasswordAuthentication no`. Everything else then falls back to
-    // OpenSSH's compiled-in defaults — including `UsePAM no`, under which sshd
+    // OpenSSH's compiled-in defaults, including `UsePAM no`, under which sshd
     // rejects any account whose shadow field is `!`, which is precisely what
     // cloud-init's password locking sets. Net effect: a guest with correct
     // keys that still answers "Permission denied (publickey)".
@@ -235,7 +235,7 @@ export function buildDesiredConfig(config: {
 }
 
 // `incus init` flags, in the order incus documents them: what kind of guest,
-// which pool its root lands on, then the config keys. `-s` is create-only —
+// which pool its root lands on, then the config keys. `-s` is create-only:
 // it writes an *instance-local* root device, which is both why a copy of this
 // guest inherits the pool and why changing it later means delete-and-recreate.
 export function buildInitFlags(opts: {
@@ -255,7 +255,7 @@ export function buildInitFlags(opts: {
 // Applying a root-disk quota takes a different verb depending on where the root
 // device came from. `override` exists to pull a *profile-inherited* device down
 // onto the instance and errors with "The device already exists" if there is
-// already an instance-local one — which `-s <pool>` creates at init time.
+// already an instance-local one, which `-s <pool>` creates at init time.
 export function renderRootSizeArgs(opts: {
   name: string
   disk: string
@@ -303,7 +303,7 @@ export function pickIpv4(instance: unknown): string | null {
   return null
 }
 
-interface IncusInstance {
+export interface IncusInstance {
   name: string
   /** The incus project holding it. Present on every row of an `--all-projects` list. */
   project?: string
@@ -315,9 +315,9 @@ interface IncusInstance {
 
 // `incus list <remote>:` scopes the listing to an endpoint; the scope is empty
 // locally, and dropped rather than emitted so the local command is unchanged.
-// Names come back bare either way — a remote reports `dev-ws`, not
-// `build-host:dev-ws` — which is why the match below is still on config.name.
-function inspect(daemon: Daemon, name: string): IncusInstance | null {
+// Names come back bare either way (a remote reports `dev-box`, not
+// `build-host:dev-box`), which is why the match below is still on config.name.
+export function inspect(daemon: Daemon, name: string): IncusInstance | null {
   const { code, out } = daemon.runStatus(
     ['list', daemon.scope, '--format json'].filter(Boolean).join(' '),
   )
@@ -337,11 +337,11 @@ function inspect(daemon: Daemon, name: string): IncusInstance | null {
 // created, and nothing in the diff or the output says which of the two the
 // service is now talking to.
 //
-// This happened for real on 2026-08-18: `dev-ws` was moved into `zabaca`
+// This happened for real on 2026-08-18: `dev-box` was moved into `tenant`
 // by hand and its declaration still said nothing, so for a few hours any
 // whole-environment apply would have done exactly that to a production surface.
 //
-// The module refuses instead. It does not perform the move — that needs the
+// The module refuses instead. It does not perform the move: that needs the
 // guest stopped, which is downtime on somebody's service in a window this
 // process did not choose, and it is planned as a human act with the
 // commands written down. What it can do is make the trap loud at the one moment
@@ -352,12 +352,12 @@ function inspect(daemon: Daemon, name: string): IncusInstance | null {
 // an incus project is a namespace on one daemon, so a listing across projects
 // still sees every guest whatever holds it. A restricted certificate sees only
 // the projects it is scoped to, so over such an endpoint this guard narrows to
-// what that identity can see rather than failing — untested, because no
+// what that identity can see rather than failing; untested, because no
 // restricted remote is enrolled on this box yet.
 
 /**
  * The incus project holding a guest of this name, when it is not the one just
- * searched — or null when no such guest exists anywhere on the daemon.
+ * searched, or null when no such guest exists anywhere on the daemon.
  *
  * Called **only** after a scoped `inspect` came back empty, which is what makes
  * the answer meaningful without this function knowing what "my project" is: the
@@ -369,7 +369,7 @@ function inspect(daemon: Daemon, name: string): IncusInstance | null {
  *
  * A matching row with no project is a failed read rather than a miss. The check
  * is on the matching row alone and not on every row, because a name that does
- * not match cannot produce a finding either way — and a guard that failed every
+ * not match cannot produce a finding either way, and a guard that failed every
  * create over an unrelated guest's shape is one somebody switches off.
  */
 export function findGuestInAnotherProject(
@@ -380,7 +380,7 @@ export function findGuestInAnotherProject(
     if (row.name !== name) continue
     if (typeof row.project !== 'string' || row.project.trim() === '')
       throw new Error(
-        `incus list --all-projects reported a guest called ${name} with no project — ` +
+        `incus list --all-projects reported a guest called ${name} with no project: ` +
           'the JSON shape has moved, and reading that as "no clash" is how this guard goes quiet',
       )
     return row.project
@@ -394,7 +394,7 @@ export function findGuestInAnotherProject(
  * Both ways out, because either can be the right one: usually the guest is the
  * fact and the file is what is stale, but a guest put somewhere by hand is the
  * other case and this module cannot tell them apart. The move commands are
- * emitted only when the declaration names a project — with none, the
+ * emitted only when the declaration names a project: with none, the
  * destination is "whatever this endpoint defaults to", and spelling a
  * `--target-project` for that would be inventing a command rather than quoting
  * one.
@@ -443,7 +443,7 @@ async function waitForIpv4(
 
 // Blocks until the guest can actually run commands and cloud-init has settled.
 // For VMs `incus exec` only works once incus-agent is up inside, so this polls
-// rather than reading once — and it is the barrier that makes it safe for a
+// rather than reading once, and it is the barrier that makes it safe for a
 // vm-provision instance to start apt work without racing cloud-init's own.
 async function waitForReady(daemon: Daemon, name: string, timeoutMs: number): Promise<void> {
   const deadline = Date.now() + timeoutMs
@@ -456,7 +456,7 @@ async function waitForReady(daemon: Daemon, name: string, timeoutMs: number): Pr
   }
 
   // `--wait` blocks with no timeout of its own, so bound it by whatever is
-  // left of readyTimeoutMs — otherwise a cloud-init that never settles hangs
+  // left of readyTimeoutMs; otherwise a cloud-init that never settles hangs
   // the whole apply indefinitely.
   const remaining = Math.max(deadline - Date.now(), 10_000)
   const { code, out } = daemon.runStatus(
@@ -464,7 +464,7 @@ async function waitForReady(daemon: Daemon, name: string, timeoutMs: number): Pr
     remaining,
   )
   // 0 = done, 2 = done with recoverable warnings. Anything else means the seed
-  // failed, which usually means no SSH access — surface it rather than let a
+  // failed, which usually means no SSH access; surface it rather than let a
   // provision step fail later with a confusing error.
   if (code !== 0 && code !== 2) {
     throw new Error(`${name}: cloud-init did not complete cleanly (exit ${code})\n${out}`)
@@ -489,7 +489,7 @@ export const vmModule = defineModule({
       // **Absent means the local socket**, which is what every declaration in
       // this repo says and what the module keeps saying for
       // agent-vm, ci-runner and agent-base. A guest owned by another repo names
-      // one, and the commands become `incus --project zabaca … build-host:<name>`
+      // one, and the commands become `incus --project tenant … build-host:<name>`
       // with `sudo` substituted away rather than added to.
       target: incusTargetSchema.optional(),
       // No default: this names a real user created on every guest this module
@@ -520,7 +520,7 @@ export const vmModule = defineModule({
     sshUser: z.string(),
     // Stated once per Guest. A vm-provision instance importing this one reads
     // the target off here rather than re-declaring it, exactly as it already
-    // reads sshUser — two declarations of the same endpoint could disagree, and
+    // reads sshUser: two declarations of the same endpoint could disagree, and
     // the one that disagreed would provision a guest on the wrong machine.
     target: incusTargetSchema.optional(),
     ipv4: z.string().nullable(),
@@ -544,7 +544,7 @@ export const vmModule = defineModule({
      * guest had been RUNNING for days and the apply died with
      * `ENOENT: ~/.ssh/authorized_keys`, on a file whose contents would have gone
      * nowhere even if it had existed. A missing file on the CREATE path is still
-     * a broken declaration and still throws — that is the only path where a key
+     * a broken declaration and still throws: that is the only path where a key
      * reaches the guest at all.
      */
     const seed = (): string =>
@@ -572,7 +572,7 @@ export const vmModule = defineModule({
     if (!existing) {
       // Before creating anything: the guest may already exist in another incus
       // project on this same daemon, where the scoped read above could not see
-      // it. See the note above `findGuestInAnotherProject` — this is the one
+      // it. See the note above `findGuestInAnotherProject`: this is the one
       // moment the trap is silent.
       const elsewhere = findGuestInAnotherProject(daemon.acrossProjects(), config.name)
       if (elsewhere !== null)
@@ -592,16 +592,16 @@ export const vmModule = defineModule({
       })
       daemon.run(`init ${config.image} ${daemon.ref(config.name)} ${flags}`)
 
-      // user-data is multi-KB YAML — hand it over through a temp file and
+      // user-data is multi-KB YAML; hand it over through a temp file and
       // quoted command substitution rather than escaping it into argv.
       // The substitution is performed by the shell running `incus`, which is
-      // this machine whether or not the guest is remote — so the file is local
+      // this machine whether or not the guest is remote, so the file is local
       // and the YAML travels as an argument. Nothing has to reach the far side.
       //
       // `<key>=<value>`, which is the only form `incus config set --help` puts
       // under `Usage:`. The `<key> <value>` this used to render is the one the
       // same help calls "backward compatibility", and that is the category
-      // upstream removes — on the local socket a removal would be three years
+      // upstream removes; on the local socket a removal would be three years
       // of history breaking at once, but `target` carries this call to daemons
       // this repo neither installs nor pins, where it would land as a runtime
       // failure on the one path with nothing behind it. Measured against incus
@@ -670,7 +670,7 @@ export const vmModule = defineModule({
     const ipv4 = await waitForIpv4(daemon, config.name, 60_000)
 
     console.log(
-      `  ${config.name} ready — ${config.sshUser}@${ipv4 ?? '(no ipv4 yet)'} ${changed ? '' : '(unchanged)'}`,
+      `  ${config.name} ready: ${config.sshUser}@${ipv4 ?? '(no ipv4 yet)'} ${changed ? '' : '(unchanged)'}`,
     )
     return {
       name: config.name,

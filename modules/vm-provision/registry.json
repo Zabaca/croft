@@ -5,7 +5,7 @@
     "incus-core",
     "provision-core"
   ],
-  "description": "The inside of an incus guest, converged repeatedly over `incus exec` — packages, files, units — with a digest so a second apply changes nothing",
+  "description": "The inside of an incus guest, converged repeatedly over `incus exec` (packages, files, units) with a digest so a second apply changes nothing",
   "files": [{ "path": "index.ts" }],
   "dependencies": {
     "zod": "^3.24.0"

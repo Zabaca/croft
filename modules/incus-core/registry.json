@@ -2,7 +2,7 @@
   "name": "incus-core",
   "kind": "library",
   "modules": ["host-exec"],
-  "description": "The `sudo incus` invocation and the JSON read every incus-touching module shares — one place where the decision to reach the daemon as root lives, plus the transcript of `incus config set --help` two renderers are anchored to",
+  "description": "The `sudo incus` invocation and the JSON read every incus-touching module shares: one place where the decision to reach the daemon as root lives, plus the transcript of `incus config set --help` two renderers are anchored to",
   "files": [
     {
       "path": "index.ts"

@@ -2,9 +2,9 @@ import { z } from 'zod'
 import { execSync } from 'node:child_process'
 import { defineModule } from '../../src/define-module'
 
-// Creates an Incus storage pool. Exists so the `dir` default — which has no
+// Creates an Incus storage pool. Exists so the `dir` default (which has no
 // reflinks, so every `incus copy` rewrites the whole rootfs, and no quotas, so
-// a runaway guest eats the host's disk — is a choice rather than an accident.
+// a runaway guest eats the host's disk) is a choice rather than an accident.
 //
 // The subtlety this module owns: incus only advertises a storage driver whose
 // *userland tools* it can find, and it probes for them once, at daemon start.
@@ -20,6 +20,9 @@ import { defineModule } from '../../src/define-module'
 const run = (cmd: string, timeout?: number) =>
   execSync(cmd, {
     stdio: ['pipe', 'pipe', 'pipe'],
+    // Passed, not inherited: under Bun an inherited one is the environment the
+    // process started with, and a test's stand-in `sudo` would be skipped.
+    env: process.env,
     timeout,
     maxBuffer: 16 * 1024 * 1024,
   }).toString()
@@ -38,7 +41,7 @@ function runStatus(cmd: string, timeout?: number): { code: number; out: string }
 
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms))
 
-/** Drivers the daemon says it can use. `incus info` is YAML — it has no --format flag. */
+/** Drivers the daemon says it can use. `incus info` is YAML: it has no --format flag. */
 export function parseDrivers(infoYaml: string): string[] {
   const parsed = (Bun.YAML.parse(infoYaml) ?? {}) as {
     environment?: { storage_supported_drivers?: Array<{ name?: string }> }
@@ -127,7 +130,7 @@ export const incusStoragePoolModule = defineModule({
       if (!drivers().includes(config.driver)) {
         throw new Error(`incus still does not support ${config.driver} after installing ${pkg}`)
       }
-      console.log(`  incus restarted — ${config.driver} driver available`)
+      console.log(`  incus restarted: ${config.driver} driver available`)
     }
 
     const { code, out } = runStatus('sudo incus storage list --format json')
@@ -149,7 +152,19 @@ export const incusStoragePoolModule = defineModule({
   },
   destroy: async (config) => {
     const { code, out } = runStatus('sudo incus storage list --format json')
-    if (code !== 0 || !poolExists(out, config.name)) return
+    if (code !== 0) {
+      // A listing that failed says nothing about whether the pool is there.
+      throw Object.assign(
+        new Error(
+          `Pool "${config.name}" was not deleted: incus storage list failed: ${out.trim()}`,
+        ),
+        { [Symbol.for('zbc.destroy.leftStanding')]: true },
+      )
+    }
+    if (!poolExists(out, config.name)) {
+      console.log(`  pool ${config.name} is already gone`)
+      return
+    }
     run(`sudo incus storage delete ${config.name}`)
     console.log(`  pool ${config.name} deleted`)
   },

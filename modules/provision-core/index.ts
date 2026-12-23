@@ -5,12 +5,18 @@ import { resolveOutput } from '../../src/context'
 // work is delivered: what to run, whether to run it, and how to decide that
 // cheaply on a no-op apply.
 //
-// Two transports use this. vm-provision reaches Incus guests over `incus exec`
-// — no IP, no keys, no waiting for sshd. remote-provision reaches machines we
-// do not host (the vultr exit node) over SSH. Everything below is identical
+// Two transports use this. vm-provision reaches Incus guests over `incus exec`:
+// no IP, no keys, no waiting for sshd. remote-provision reaches machines we
+// do not host (an exit node) over SSH. Everything below is identical
 // for both, and duplicating it would mean two digests that drift.
 
 export const MARKER_DIR = '/var/lib/zbc-provision'
+
+/** A lower-case hex SHA-256: an image checksum, a schematic id. */
+export const SHA256_HEX = /^[0-9a-f]{64}$/
+
+/** Waits. Written once for the modules that poll. */
+export const sleep = (ms: number) => new Promise<void>((r) => setTimeout(r, ms))
 
 /** POSIX single-quote escaping: close, escape, reopen. */
 export const sq = (v: string) => `'${v.replace(/'/g, `'\\''`)}'`
@@ -22,7 +28,7 @@ export const sq = (v: string) => `'${v.replace(/'/g, `'\\''`)}'`
  * it is never read. A freshly minted auth key changes on every apply, and
  * hashing it would re-run apt-get and the whole toolchain install every time.
  * The digest answers "what should this machine be", and a credential is not
- * part of that answer — see shouldProvision for how a pending join still
+ * part of that answer; see shouldProvision for how a pending join still
  * forces a run.
  */
 export function provisionDigest(input: {
@@ -32,7 +38,7 @@ export function provisionDigest(input: {
   volatileEnv?: Record<string, string>
 }): string {
   // Canonicalized so incidental reordering doesn't churn the digest, but any
-  // real change — including a rotated secret value — does.
+  // real change, including a rotated secret value, does.
   const canonical = JSON.stringify({
     packages: [...input.packages].sort(),
     script: input.script,
@@ -71,7 +77,7 @@ export function renderProvisionScript(input: {
   //
   // Consumers append a marker write after this string (see `markerWrite`) and
   // rely on `set -e` to skip it when the script fails. The comment at those call
-  // sites — "only reached if everything above succeeded" — anticipates failure
+  // sites ("only reached if everything above succeeded") anticipates failure
   // and not a success path that exits. A readiness poll ending in `exit 0` is a
   // natural thing to write and it took the marker with it: on one consumer the
   // provision re-ran on every apply for eight days, restarting a live service
@@ -80,7 +86,7 @@ export function renderProvisionScript(input: {
   //
   // `set -e` still aborts on a non-zero subshell, so a failing script records
   // nothing exactly as before. What the subshell costs is that the script can no
-  // longer alter the payload's own environment — nothing follows it but the
+  // longer alter the payload's own environment: nothing follows it but the
   // marker write, which needs nothing from it.
   //
   // An empty script is left unwrapped: `(` followed by `)` with nothing between
@@ -95,13 +101,13 @@ export function renderProvisionScript(input: {
  * outputs. Outputs only exist during an apply, so this is the only way a
  * just-minted credential can reach a script without being written down.
  *
- * Only the dotted spelling is this function's own — `instance.field` is a
+ * Only the dotted spelling is this function's own: `instance.field` is a
  * flatter form than the `{ from, output }` every other module takes, and it is
  * kept because it is what instance files already say. Once split, the lookup
  * is the engine's `resolveOutput`, the same one behind `ctx.output`.
  *
  * `allowBlank`: an empty value is a real answer here. The authkey module mints
- * only when there is a join to perform, and reports `''` otherwise —
+ * only when there is a join to perform, and reports `''` otherwise;
  * `shouldProvision` reads exactly that to decide whether an unchanged digest
  * still has work.
  *

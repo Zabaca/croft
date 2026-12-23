@@ -1,5 +1,5 @@
 import { z } from 'zod'
-import { execFileSync } from 'node:child_process'
+import { execFileSync, execSync } from 'node:child_process'
 import { defineModule } from '../../src/define-module'
 import {
   MARKER_DIR,
@@ -10,15 +10,21 @@ import {
   shouldProvision,
 } from '../provision-core'
 
-// remote-provision — vm-provision's discipline for machines we do not host.
+// remote-provision: vm-provision's discipline for machines we do not host.
 //
 // Same digest, same marker file, same stdin delivery; the transport is SSH
 // instead of `incus exec`. That swap brings the one problem Incus does not
 // have: the target can be unreachable, and unreachable is not the same as
-// broken. The vultr exit node is reachable over the tailnet normally and over
-// its public IP when the tailnet is precisely what failed — which is the case
+// broken. An exit node is reachable over the tailnet normally and over
+// its public IP when the tailnet is precisely what failed, which is the case
 // this module is most needed in. So `hosts` is an ordered list, tried in turn,
 // and the apply log says which one answered.
+//
+// `localCheck` is a command run on THIS machine, from the project root, before
+// the host is contacted. A non-zero exit stops the apply with nothing sent. It
+// is for a precondition only the checkout can see (two copies of one value that
+// must agree before either is shipped), and it runs on every apply, including
+// the ones where the digest says nothing changed on the box.
 //
 // Deliberately not here: bootstrapping the machine's existence. This converges
 // the inside of a box that already boots and accepts our SSH key. Creating the
@@ -61,6 +67,18 @@ export async function pickHost(
   throw new Error(`remote-provision: no configured host answered (tried ${hosts.join(', ')})`)
 }
 
+/** Runs an instance's `localCheck` here. Its output streams (the check is trusted not to print a secret); a failure stops the apply before any ssh. */
+export function runLocalCheck(command: string, cwd: string): void {
+  console.log(`  Checking: ${command}`)
+  try {
+    execSync(command, { cwd, stdio: 'inherit', env: process.env })
+  } catch {
+    throw new Error(
+      `remote-provision: the local check failed (${command}); nothing was sent to the host`,
+    )
+  }
+}
+
 export const remoteProvisionModule = defineModule({
   name: 'remote-provision',
   configSchema: z.object({
@@ -75,6 +93,8 @@ export const remoteProvisionModule = defineModule({
     volatileEnvFrom: z.record(z.string()).default({}), // envVarName -> "instance.field"
     marker: z.string().default('default'),
     force: z.boolean().default(false),
+    /** A command run locally, from the project root, before the host is contacted; a non-zero exit stops the apply. */
+    localCheck: z.string().optional(),
   }),
   outputs: z.object({
     host: z.string(),
@@ -83,6 +103,7 @@ export const remoteProvisionModule = defineModule({
     changed: z.boolean(),
   }),
   apply: async (config, ctx) => {
+    if (config.localCheck) runLocalCheck(config.localCheck, ctx.projectRoot)
     const env: Record<string, string> = { ...config.env }
     for (const [key, secretKey] of Object.entries(config.envSecrets)) {
       env[key] = ctx.secret(secretKey, { allowBlank: true, field: `envSecrets.${key}` })

@@ -1,11 +1,11 @@
 import { execSync } from 'node:child_process'
 
-// host-exec — the one place a module reaches the machine by running a command,
+// host-exec: the one place a module reaches the machine by running a command,
 // and the only place a test can stand in front of it.
 //
 // **Why this exists.** A module's `apply` runs commands against the machine,
 // and a command against global machine state has no equivalent of a temp
-// directory — there is only one machine. Without a seam, gutting an `apply` to
+// directory: there is only one machine. Without a seam, gutting an `apply` to
 // a no-op leaves the suite byte-identical: the tests exercise the schema and
 // nothing else. The Cloudflare modules avoid that by replacing
 // `globalThis.fetch` and running the real `apply` against an in-memory
@@ -14,7 +14,7 @@ import { execSync } from 'node:child_process'
 // has to be substitutable instead.
 //
 // Modules that only touch the filesystem (`host-symlink`, `host-dir`) need no
-// seam — a filesystem does have temp directories, so those run for real in
+// seam: a filesystem does have temp directories, so those run for real in
 // tests. Modules that reach an API over `fetch` convert the Cloudflare way.
 // This is for the rest: `incus`, `systemctl`, package managers, anything whose
 // effect is the machine itself.
@@ -22,7 +22,7 @@ import { execSync } from 'node:child_process'
 // **Why a mutable binding rather than a parameter.** The obvious home for this
 // is `ApplyContext`, which the engine already threads into every `apply`.
 // Widening the engine's own contract to carry a property only tests observe
-// makes every consumer pay for one consumer's test strategy — the seam is a
+// makes every consumer pay for one consumer's test strategy; the seam is a
 // module-layer concern and `src/types.ts` is the wrong place to express it.
 
 //
@@ -42,7 +42,7 @@ import { execSync } from 'node:child_process'
 // silently in the conversion, and every one has a test that fails without it.
 // `cwd` is still absent, because nothing has needed it yet.
 //
-// `execStatus` is the fourth of those arrivals — the non-throwing exit-code
+// `execStatus` is the fourth of those arrivals: the non-throwing exit-code
 // variant the ADR describes as "the one four modules spell `runStatus`". `vm`
 // needs it at four call sites where a non-zero exit is the expected answer
 // rather than a failure, and unwrapping `execSync`'s error object is precisely
@@ -70,8 +70,8 @@ export interface ExecOptions {
   /**
    * Send stdout and stderr to this process's own streams instead of capturing.
    *
-   * For the one command here that takes minutes — `vm-provision` running apt
-   * and a toolchain script inside a guest — where an operator watching an apply
+   * For the one command here that takes minutes (`vm-provision` running apt
+   * and a toolchain script inside a guest) where an operator watching an apply
    * needs to see it happening. Nothing is captured, so `exec` returns `''` and
    * a failure's `stderr` is null; the diagnosis was on the console as it ran.
    */
@@ -86,8 +86,8 @@ export type Exec = (command: string, options?: ExecOptions) => string
  *
  * stdin is not the caller's, so a command that unexpectedly reads it sees EOF
  * instead of stopping an interactive `bun run apply` dead at a terminal. Measured,
- * because it is not obvious: `'pipe'` with no `input` is equivalent — `execSync`
- * closes the write end at once — so the choice that carries weight is against
+ * because it is not obvious: `'pipe'` with no `input` is equivalent (`execSync`
+ * closes the write end at once) so the choice that carries weight is against
  * `'inherit'`, and `'ignore'` says that without implying a pipe nobody feeds.
  * With an `input` it has to be `'pipe'`, which is the same closed-afterwards
  * stdin with something in it first.
@@ -97,7 +97,7 @@ export type Exec = (command: string, options?: ExecOptions) => string
  *
  * **`maxBuffer` is spread in only when asked for, and that is not a style
  * choice.** Measured on bun 1.3.14: `maxBuffer: undefined` is not the same as
- * omitting the key — an omitted one gets Node's 1 MB default and an explicit
+ * omitting the key: an omitted one gets Node's 1 MB default and an explicit
  * `undefined` is *unbounded*. Written the obvious way, every caller that never
  * mentions `maxBuffer` would have had its cap silently removed by this option
  * arriving, which is the opposite of what adding an option should do. `timeout`
@@ -114,6 +114,11 @@ const executeOnThisMachine: Exec = (command, options) =>
       ],
       input: options?.input,
       timeout: options?.timeout,
+      // Passed explicitly because Bun's `execSync` runs the child with the
+      // environment the process STARTED with: a variable an instance file set
+      // on `process.env` afterwards (pointing a CLI at a config directory)
+      // never reached the command. Measured on Bun 1.3.14.
+      env: process.env,
       ...(options?.maxBuffer === undefined ? {} : { maxBuffer: options.maxBuffer }),
     }) ?? ''
   ).toString()
@@ -136,7 +141,7 @@ export const exec: Exec = (command, options) => installed(command, options)
  * the body's promise settles. Both halves matter: a set/restore pair leaks the
  * fake into every later test in the file when the body throws, and a restore
  * that does not await hands the real machine back in the middle of an
- * in-flight `apply` — which for these modules means a real `incus` call or
+ * in-flight `apply`, which for these modules means a real `incus` call or
  * `incus` call from a unit test.
  */
 export async function withExec<T>(fake: Exec, body: () => Promise<T>): Promise<T> {
@@ -164,11 +169,11 @@ export interface ExecResult {
  * `incus list` about a machine that may not exist yet. In both, failure is the
  * expected first answer, so a throw would be control flow. Written at each call
  * site this would be four copies of the same unwrapping of `execSync`'s error
- * — `status`, and two Buffers — which is the Node detail the seam exists to
+ * (`status`, and two Buffers), which is the Node detail the seam exists to
  * hold in one place.
  *
- * When neither stream carried a word — a command that fails silently, or a fake
- * that refuses by throwing a plain `Error` and so has no `status` to offer —
+ * When neither stream carried a word (a command that fails silently, or a fake
+ * that refuses by throwing a plain `Error` and so has no `status` to offer),
  * the error's own message becomes the output and the code falls back to 1.
  * Reporting 0 would read as success, and an empty `out` would strip the only
  * diagnosis there was: `vm` puts this string straight into the error it raises.

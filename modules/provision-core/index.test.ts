@@ -4,13 +4,13 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { MARKER_DIR, markerWrite, renderProvisionScript } from './index'
 
-// One root per file, removed in `afterAll` — the convention the other module
+// One root per file, removed in `afterAll`, the convention the other module
 // suites here use.
 const ROOT = mkdtempSync(join(tmpdir(), 'provision-core-'))
 afterAll(() => rmSync(ROOT, { recursive: true, force: true }))
 
 // The payload a consumer actually executes is the rendered script with the
-// marker write appended — `vm-provision` and `remote-provision` both compose it
+// marker write appended: `vm-provision` and `remote-provision` both compose it
 // that way. So these run the composed thing through a real bash rather than
 // matching its text: the property under test is whether the appended lines are
 // REACHED, and no amount of string matching can answer that.
@@ -44,7 +44,7 @@ describe('the declared script cannot swallow the marker write', () => {
   // The defect this suite was written for. Observed on a real consumer
   // (cedarpad's `ws-service`): a readiness poll whose success path was
   // `exit 0`. The shell ended there, the appended marker write never ran, the
-  // module saw exit code 0 and reported "provisioned" — and the provision
+  // module saw exit code 0 and reported "provisioned", and the provision
   // re-ran on every apply for eight days, restarting a live service each time.
   // Nothing failed and nothing noticed, because a missing marker is
   // indistinguishable from a first run.
@@ -56,7 +56,7 @@ describe('the declared script cannot swallow the marker write', () => {
     expect(r.recorded).toBe(true)
   })
 
-  test('the shape it was found in — a readiness poll that exits on success', () => {
+  test('the shape it was found in: a readiness poll that exits on success', () => {
     const r = run(
       [
         'answered=',
@@ -87,7 +87,7 @@ describe('the declared script cannot swallow the marker write', () => {
     expect(r.recorded).toBe(false)
   })
 
-  test('a pipeline failure still aborts — pipefail survives too', () => {
+  test('a pipeline failure still aborts: pipefail survives too', () => {
     const r = run('false | cat\necho after')
     expect(r.code).not.toBe(0)
     expect(r.out).not.toContain('after')
@@ -102,7 +102,7 @@ describe('the declared script cannot swallow the marker write', () => {
   })
 
   // `(` immediately followed by `)` is a bash syntax error, so an empty script
-  // must not be wrapped — rendering something unparseable would turn a no-op
+  // must not be wrapped: rendering something unparseable would turn a no-op
   // into a failed apply.
   test('an empty script is still valid shell', () => {
     const r = run('')

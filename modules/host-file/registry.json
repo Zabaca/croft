@@ -1,6 +1,6 @@
 {
   "name": "host-file",
-  "description": "Converge a file on the host running apply — inline content or a SOPS secret value, mode enforced, `changed` output for sequencing restarts",
+  "description": "Converge a file on the host running apply: inline content or a SOPS secret value, mode enforced, `changed` output for sequencing restarts",
   "files": [{ "path": "index.ts" }],
   "dependencies": {
     "zod": "^3.24.0"
