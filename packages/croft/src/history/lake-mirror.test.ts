@@ -8,6 +8,7 @@ import { cli, cleanup, makeProject, type CliResult, writeFiles } from "../cli/co
 import { delayProxy } from "../db/delay-proxy-testkit.ts";
 import { lakeRigReady, type LakeRig, type RigLake, startLakeRig, useLake } from "../db/lake-testkit.ts";
 import { closeAllWarehouses } from "../db/warehouse.ts";
+import { PARTIAL_COMMIT } from "../load/partial.ts";
 
 const ready = lakeRigReady();
 if (!ready.ready) console.warn(`[lake-mirror.test] SKIPPING the lake mirror tests: ${ready.skipReason}`);
@@ -54,6 +55,26 @@ export default transform({
 });
 `;
 
+/** A source with 6 items that, once files/down exists, gives a page more and stops answering. */
+const FEED = `import { fail, ingest } from "@zabaca/croft";
+import { existsSync } from "node:fs";
+import { join } from "node:path";
+export default ingest({
+  key: "id", incremental: "seq", allowFailure: true,
+  async *rows({ since }) {
+    const down = existsSync(join(import.meta.dir, "../files/down"));
+    const from = since === undefined ? 0 : Number(since);
+    const page = (first, n) => Array.from({ length: n }, (_, i) => ({ id: first + i, seq: first + i }));
+    if (!down) {
+      if (from < 6) yield page(1, 6);
+      return;
+    }
+    yield page(from + 1, 8);
+    fail("SOURCE_UNAVAILABLE", "the source is down");
+  },
+});
+`;
+
 const FILES: Record<string, string> = {
   "files/count.txt": "4", "assets/items.ts": ITEMS, "assets/item_totals.sql": TOTALS, "assets/item_labels.ts": LABELS,
 };
@@ -64,7 +85,8 @@ function machine(lake: RigLake, id: string, from?: Machine): Machine {
   const p = makeProject({ files: from ? {} : FILES });
   if (from) for (const d of ["assets", "files"]) cpSync(join(from.root, d), join(p.root, d), { recursive: true });
   useLake(p.root, { block: lake.block, env: lake.env });
-  return { root: p.root, stateDir: p.stateDir, env: { CROFT_EXTENSION_DIR: ready.dir, CROFT_MACHINE_ID: id, ...lake.env } };
+  // A run that fails retries at once: the delays are not what these tests are about.
+  return { root: p.root, stateDir: p.stateDir, env: { CROFT_EXTENSION_DIR: ready.dir, CROFT_MACHINE_ID: id, CROFT_RETRY_DELAYS: "0,0", ...lake.env } };
 }
 
 /** The same folder on a machine that starts empty: no state folder at all. */
@@ -181,6 +203,34 @@ describe("a lake project on a machine that starts empty", () => {
     };
     expect(await validated("machine-b", 'description: "items"', 'description: "the items"')).not.toContain("INGEST_CONFIG_CHANGED");
     expect(await validated("machine-c", 'incremental: "seq"', 'incremental: "id"')).toContain("INGEST_CONFIG_CHANGED");
+  }, 180_000);
+
+  // The mark of a good load is in the lake's `_croft.meta`, where the run reads it: this holds it there.
+  maybe("a part load is not mixed in by a machine that did not make it: the reader alone, from an empty state folder, is NO_GOOD_LOAD", async () => {
+    const before = PARTIAL_COMMIT.rows;
+    PARTIAL_COMMIT.rows = 7;
+    try {
+      const a = machine(await rig.lake(), "machine-a");
+      for (const f of ["items.ts", "item_labels.ts", "item_totals.sql"]) rmSync(join(a.root, "assets", f));
+      writeFiles(a.root, { "assets/feed.ts": FEED, "assets/feed_total.sql": "SELECT count(*)::INTEGER AS n FROM feed\n" });
+      await run(a);
+      writeFiles(a.root, { "files/down": "" });
+      const failed = await croft(a, "run", "--foreground");
+      expect(failed.json.problems.map((p: any) => p.code)).toContain("NO_GOOD_LOAD");
+      expect((await assets(a)).get("feed")!.rows).toBeGreaterThan(6);
+
+      forget(a);
+      const reader = await croft(a, "run", "feed_total", "--foreground");
+      expect(reader.exit, reader.stdout).toBe(1);
+      expect(reader.json.problems.map((p: any) => p.code)).toContain("NO_GOOD_LOAD");
+      expect(steps(reader).map((s) => [s.asset, s.status])).toEqual([["feed_total", "skipped"]]);
+      // Not rebuilt over the part: it still counts the rows of the good load.
+      await closeAllWarehouses();
+      const counted = await croft(a, "query", "select n from feed_total");
+      expect(counted.json.data?.rows, counted.stdout).toEqual([{ n: 6 }]);
+    } finally {
+      PARTIAL_COMMIT.rows = before;
+    }
   }, 180_000);
 
   maybe("a run needs no reader login, and a command that only reads says it could not", async () => {
