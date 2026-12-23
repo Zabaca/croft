@@ -761,21 +761,60 @@ export default ingest({ key: "id", columns: { customer: "VARCHAR", amount: "DECI
   test("SQL that passes its input's columns on stays open: what reads it gets warnings, not errors", async () => {
     const p = project({
       "assets/everything.sql": "SELECT * FROM orders\n",
-      "assets/row.sql": "SELECT to_json(o) AS j, struct_pack(o) AS s FROM orders o\n",
+      "assets/whole.sql": "SELECT to_json(o) AS j, o AS s FROM orders o\n",
       "assets/picked.sql": "SELECT COLUMNS('am.*') FROM orders\n",
       "assets/reads_all.sql": "SELECT amout FROM all_orders\n",
     });
     writeFiles(p.root, { "assets/all_orders.sql": "SELECT * EXCLUDE (customer) FROM orders\n" });
     const r = await check(p);
     expect(found(r, "reads_all")).toEqual([["UNKNOWN_COLUMN", "warning"]]);
-    expect([outputs(r, "everything"), outputs(r, "row"), outputs(r, "picked"), outputs(r, "all_orders")]).toEqual([null, null, null, null]);
+    expect([outputs(r, "everything"), outputs(r, "picked"), outputs(r, "all_orders")]).toEqual([null, null, null]);
+    // A whole row as one value: the names are certain, whatever its type holds.
+    expect(outputs(r, "whole")).toEqual(["j", "s"]);
   });
 
   test("a key the ingest does not declare is there, and its guessed type makes no error", async () => {
     const p = project({ "assets/ids.sql": "SELECT id FROM orders\n", "assets/next.sql": "SELECT id + 1 AS n FROM ids\n" });
     const r = await check(p);
     expect(r.problems.filter((x) => x.severity === "error")).toEqual([]);
-    expect(outputs(r, "ids")).toBeNull();
+    expect(outputs(r, "ids")).toEqual(["id"]);
+  });
+
+  test("a type that does not fit is a warning at any depth over a never-built input, in a check too", async () => {
+    // `id` is not in columns, so VARCHAR is a guess from its name: the run finds numbers and sums them.
+    const p = project({
+      "assets/ids.sql": "SELECT id FROM orders\n",
+      "assets/mid.sql": "-- check: sum(code) > 0\nSELECT id AS code FROM ids\n",
+      "assets/last.sql": "SELECT sum(code) AS total FROM mid\n",
+    });
+    const r = await check(p);
+    expect(r.problems.filter((x) => x.severity === "error")).toEqual([]);
+    expect(r.problems.find((x) => x.asset === "last")).toMatchObject({ severity: "warning" });
+    expect(r.problems.find((x) => x.asset === "mid")).toMatchObject({ severity: "warning" });
+  });
+
+  test("a star of any form passes on what the source may send, so its reader is not told a column is missing", async () => {
+    const p = project({
+      "assets/times.sql": "SELECT * LIKE '%_at' FROM orders\n",
+      "assets/seen.sql": "SELECT shipped_at FROM times\n",
+      "assets/bare.sql": "FROM orders\n",
+      "assets/seen_bare.sql": "SELECT coupon FROM bare\n",
+    });
+    const r = await check(p);
+    expect(found(r, "seen")).toEqual([]);
+    expect(found(r, "seen_bare")).toEqual([]);
+    expect([outputs(r, "times"), outputs(r, "bare")]).toEqual([null, null]);
+  });
+
+  test("a column an alias stands in for, until the source sends it, makes no error downstream", async () => {
+    // The source sends `day`, so `day + 1` is that column; with nothing built it reads as the alias, a timestamp.
+    const p = project({
+      "assets/days.sql": "SELECT placed_at AS day, day + INTERVAL 1 DAY AS nxt FROM orders\n",
+      "assets/sum.sql": "SELECT sum(nxt) AS n FROM days\n",
+    });
+    const r = await check(p);
+    expect(r.problems.filter((x) => x.severity === "error")).toEqual([]);
+    expect(found(r, "sum")).toEqual([["QUERY_FAILED", "warning"]]);
   });
 
   test("a type error over declared columns is a warning, and an error no column could fix stays one", async () => {

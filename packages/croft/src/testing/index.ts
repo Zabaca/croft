@@ -10,8 +10,10 @@
 //     reads the asset is still not built;
 //   - the warehouse is a new file, whatever croft.json says: a lake project's catalog and bucket are not opened,
 //     and secretsFrom is not run;
-//   - the loaded project is kept between builds while its files are unchanged (testing/code.ts);
-//   - fetch and, when asked, Date are swapped under the asset's code (testing/sandbox.ts).
+//   - the loaded project is kept between builds while its files are unchanged, and the TypeScript a build runs is
+//     run again for it (testing/code.ts);
+//   - fetch, the hidden names of process.env and, when asked, Date are swapped under the asset's code
+//     (testing/sandbox.ts).
 import { existsSync, mkdtempSync, readFileSync, realpathSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
@@ -22,9 +24,9 @@ import type { Check, Problem, StepResult } from "../core/types.ts";
 import { closeWarehousesUnder, type DuckWarehouse, openWarehouse } from "../db/warehouse.ts";
 import { LogWriter } from "../history/logs.ts";
 import { newRunId, RunsDb } from "../history/runs-db.ts";
-import { normalizeType, quoteIdent } from "../load/evolve.ts";
+import { normalizeType, quoteIdent, safeType } from "../load/evolve.ts";
 import { cleanColumnName, STAGE_FILE } from "../load/stage.ts";
-import { normalizePins, type Pin } from "../load/types.ts";
+import { normalizePins, pinFor, type Pin } from "../load/types.ts";
 import { declaredShape } from "../project/declared.ts";
 import { ProjectEnv } from "../project/env.ts";
 import { findRoot, loadProject, notFound, type Project, runResources } from "../project/root.ts";
@@ -38,8 +40,8 @@ import type { StepInput, StepOutcome } from "../run/step.ts";
 import { runTransform } from "../run/transform.ts";
 import type { FileIngest, IngestContext, RowsIngest, RowSource, TransformConfig, TransformContext } from "../types.ts";
 import type { BuildOptions, Built, ColumnPin, GivenRows, Row, TestCheck, TestColumn } from "./api.d.ts";
-import { type ProjectCode, projectCode } from "./code.ts";
-import { atTime, type Requests, withClock, withRequests } from "./sandbox.ts";
+import { dotenvNames, importAnew, type ProjectCode, projectCode } from "./code.ts";
+import { atTime, hideFrom, newRequests, type Requests, withClock, withRequests } from "./sandbox.ts";
 
 export type * from "./api.d.ts";
 
@@ -80,7 +82,7 @@ export async function build(assets: string | readonly string[], options: BuildOp
   if (Number.isNaN(time)) fail("USAGE_ERROR", `now is not a time: ${JSON.stringify(options.now)}`, 'pass a Date or ISO-8601 text such as "2026-01-31T12:00:00Z"');
 
   const dir = realpathSync(mkdtempSync(join(tmpdir(), "croft-test-")));
-  const requests: Requests = { stub: options.http, unanswered: [], refused: [], thrown: [] };
+  const requests = newRequests({ stub: options.http, values: new Map(Object.entries(options.secrets ?? {})) });
   try {
     // The code of an asset runs when it is loaded too: fetch is guarded from before that.
     const results = await withRequests(requests, () => {
@@ -114,15 +116,33 @@ function scratchProject(root: string, dir: string): Project {
 
 async function buildIn(dir: string, project: Project, targets: string[], options: BuildOptions, time: number | undefined,
   requests: Requests): Promise<Map<string, Result>> {
-  // Only test secrets: neither .env, the shell nor secretsFrom is read for a value.
+  // Only test secrets: neither .env, the shell nor secretsFrom is read for a value, through ctx.secret() or through
+  // process.env, which has what bun loaded from .env.
   const env = new ProjectEnv({ root: project.root, fileValues: new Map(Object.entries(options.secrets ?? {})), shell: {} });
   // Every asset, as a first `croft run` would plan it, with nothing of the project's run state.
   const code = await projectCode(project);
+  hideFrom(requests, [...dotenvNames(project), ...code.declared]);
   const plan = await withProjectChecks(code.plan, project, env);
   const byName = new Map(plan.steps.map((s) => [s.asset, s]));
   const given = options.given ?? {};
   const needed = closure(byName, plan.problems, targets, given, options);
   const outputs = await sqlOutputs(code, Object.keys(given).filter((n) => byName.get(n)!.kind === "sql"));
+  // The code this build runs, run for it.
+  const own = plan.order.filter((n) => needed.has(n) && !Object.hasOwn(given, n) && byName.get(n)!.kind !== "sql").map((n) => byName.get(n)!);
+  const imported = await importAnew(project, code, own, requests, time);
+  for (const step of own) {
+    const { loaded, output, unstubbable } = imported.get(step.asset)!;
+    const broken = loaded.problems.find((p) => p.severity === "error");
+    if (broken) {
+      const hint = `${broken.hint ? `${broken.hint}. ` : ""}A test hides real keys and .env values from process.env: pass one its top level needs to build(), in secrets`;
+      throw new BuildError({ ...broken, hint, asset: step.asset, file: broken.file ?? step.file });
+    }
+    if (unstubbable) {
+      fail("HTTP_ERROR", `${step.asset} imports ${unstubbable.package} (in ${unstubbable.file}), whose requests a test cannot stub`,
+        "use ctx.http or fetch there, or give this asset's rows in `given`. Nothing was run", { asset: step.asset, file: step.file });
+    }
+    byName.set(step.asset, { ...step, loaded, spec: loaded.spec!, ...(output.length ? { output } : {}) });
+  }
 
   const stateDir = project.paths.stateDir;
   const warehouse = openWarehouse({
@@ -158,7 +178,8 @@ async function buildIn(dir: string, project: Project, targets: string[], options
         step: run, project, env, warehouse, runs, runId, attempt: 1, maxAttempts: 1, signal: new AbortController().signal, progress, log,
         // Nobody is at a test to ask: the cost guard's yes costs nothing where no request leaves.
         confirm: async () => ({ kind: "granted" }),
-        http: { retryBaseMs: 1, maxRetryAfterMs: 0 }, ...(stamp ? { now: stamp } : {}),
+        // The waits a run accepts are accepted, and none is slept.
+        http: { sleep: async () => {} }, ...(stamp ? { now: stamp } : {}),
       };
       let out: StepOutcome | null = null;
       let refused: CroftError | null = null;
@@ -256,29 +277,47 @@ function checkReads(step: PlannedStep, byName: ReadonlyMap<string, PlannedStep>)
 /** A made-up table has less than the real one may: said where a column is missed. */
 function missedColumn(p: Problem, given: Readonly<Record<string, GivenRows>>): Problem {
   if (p.code !== "UNKNOWN_COLUMN" || !Object.keys(given).length) return p;
-  const also = "A given table has only the columns its asset declares and the ones its rows carry: put a column the source sends in the rows, or in given.<asset>.columns";
+  const also = "A given table has only the columns its rows carry, as a run's has: put a column the source sends in the rows (null will do), or name it in given.<asset>.columns";
   return { ...p, hint: p.hint ? `${p.hint}. ${also}` : also };
 }
 
 /** The columns each given SQL asset's SELECT has over the declared columns of what it reads, when they are certain
  *  (the bind check `croft validate` makes with nothing built). */
-async function sqlOutputs(code: ProjectCode, given: readonly string[]): Promise<Map<string, Record<string, Pin>>> {
-  const out = new Map<string, Record<string, Pin>>();
+async function sqlOutputs(code: ProjectCode, given: readonly string[]): Promise<Map<string, Outputs>> {
+  const out = new Map<string, Outputs>();
   if (!given.length) return out;
   const bound = await code.bound();
   for (const name of given) {
     const columns = bound.outputs.get(name);
-    if (!columns || bound.open.has(name)) continue;
-    out.set(name, Object.fromEntries(columns.map((c) => [c.name, { type: pinnable(c.type) }])));
+    if (!columns || bound.open.has(name) || bound.guessed.has(name)) continue;
+    out.set(name, {
+      names: columns.map((c) => c.name),
+      pins: Object.fromEntries(columns.flatMap((c) => {
+        const type = pinnable(c.type);
+        return type === null ? [] : [[c.name, { type }]];
+      })),
+    });
   }
   return out;
 }
 
-/** A SELECT's type as a pin can say it. A sum of decimals is wider than a made-up JSON number may be typed. */
-function pinnable(type: string): string {
+/** A SELECT's type as a pin can say it, or null for one a pin cannot (a STRUCT, a LIST): the rows then type it. A
+ *  sum of decimals is wider than a made-up JSON number may be typed. */
+function pinnable(type: string): string | null {
+  try {
+    safeType(type, "");
+  } catch {
+    return null;
+  }
   const wide = /^DECIMAL\((\d+),(\d+)\)$/.exec(type);
   if (wide && Number(wide[1]) > 15) return Number(wide[2]) > 15 ? "DOUBLE" : `DECIMAL(15,${wide[2]})`;
   return type;
+}
+
+/** What a given SQL asset's SELECT gives: every column's name, and the types a pin can say. */
+interface Outputs {
+  names: string[];
+  pins: Record<string, Pin>;
 }
 
 interface Seed {
@@ -289,7 +328,7 @@ interface Seed {
 }
 
 /** A given asset as the step that loads its rows: a rows ingest under the asset's name, key and columns. */
-function seed(step: PlannedStep, given: GivenRows, output: Record<string, Pin> | undefined): Seed {
+function seed(step: PlannedStep, given: GivenRows, output: Outputs | undefined): Seed {
   const name = step.asset;
   const isList = Array.isArray(given);
   const rows = (isList ? given : (given as { rows?: unknown }).rows) as readonly Row[];
@@ -299,13 +338,20 @@ function seed(step: PlannedStep, given: GivenRows, output: Record<string, Pin> |
 
   // The column a field or a declared name lands in, as a run names it (§7 "Column names").
   const key = (raw: string) => cleanColumnName(raw, 1).toLowerCase();
-  const declared: Record<string, Pin> = step.spec?.pins ?? output ?? {};
+  const declared: Record<string, Pin> = step.spec?.pins ?? output?.pins ?? {};
   const pins: Record<string, Pin> = { ...declared };
   const from = new Map<string, "declared" | "given">(Object.keys(declared).map((c) => [key(c), "declared"]));
+  // What `columns` here names is in the table whether or not a row carries it.
+  const named: string[] = [];
   for (const [column, pin] of Object.entries(normalizePins(columns))) {
-    if (from.has(key(column))) bad(`${column} is already typed by ${step.file}`, `remove ${column} from columns: a test takes the asset's own type`);
-    pins[column] = pin;
-    from.set(key(column), "given");
+    named.push(column);
+    const own = pinFor(declared, column);
+    if (own === undefined) {
+      pins[column] = pin;
+      from.set(key(column), "given");
+    } else if (normalizeType(own.type) !== pin.type) {
+      bad(`${column} is ${own.type} by ${step.file}, not ${pin.type}`, `give ${column} the asset's own type, or leave it out of columns`);
+    }
   }
 
   const present = new Set<string>();
@@ -319,11 +365,12 @@ function seed(step: PlannedStep, given: GivenRows, output: Record<string, Pin> |
     return { ...rest, [STAGE_FILE]: _file } as Row;
   });
   if (output) {
-    const extra = [...present].filter((c) => c !== "_file" && !Object.keys(output).some((o) => key(o) === c));
-    if (extra.length) bad(`${step.file} has no column ${extra.join(", ")}; its SELECT gives ${Object.keys(output).join(", ")}`, "correct the column in the made-up rows");
+    const extra = [...present].filter((c) => c !== "_file" && !output.names.some((o) => key(o) === c));
+    if (extra.length) bad(`${step.file} has no column ${extra.join(", ")}; its SELECT gives ${output.names.join(", ")}`, "correct the column in the made-up rows");
   }
-  // A declared column that no row carries is there and NULL, as it is in the table once the source has sent it.
-  const absent = Object.keys(pins).filter((c) => !present.has(key(c)));
+  // As in a run: a SELECT's table has all its columns, and an ingest's or transform's only those a row carries, or
+  // all it declares when it has no row.
+  const absent = (step.kind === "sql" ? Object.keys(pins) : named).filter((c) => !present.has(key(c)));
   if (absent.length && list.length) list[0] = { ...list[0], ...Object.fromEntries(absent.map((c) => [c, null])) };
   if (!list.length && !Object.keys(pins).length) bad("no rows and no declared columns, so the table would have none", `give the columns: ${name}: { rows: [], columns: { id: "BIGINT" } }`);
 

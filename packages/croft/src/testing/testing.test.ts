@@ -1,7 +1,7 @@
 import { afterAll, describe, expect, test } from "bun:test";
 import { existsSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { cleanupProjects, cli, makeProject } from "../run/testkit.ts";
+import { cleanupProjects, cli, makeProject, writeFiles } from "../run/testkit.ts";
 import { build, type TestRequest } from "./index.ts";
 
 afterAll(cleanupProjects);
@@ -69,15 +69,23 @@ describe("SQL assets over made-up rows", () => {
     untouched(root);
   });
 
-  test("types come from the declared columns, and a declared column no row carries is NULL", async () => {
+  test("types come from the declared columns, and a column no row carries is not there, as in a run", async () => {
     const built = await build("daily_revenue", { root: shop(), given: { orders: [ORDER(1, 20, "2026-01-02T12:00:00Z")] } });
     expect(built.columns("orders").map((c) => [c.name, c.type, c.from])).toEqual([
       ["id", "BIGINT", "declared"], ["customer", "VARCHAR", "declared"], ["amount", "DECIMAL(10,2)", "declared"],
-      ["placed_at", "TIMESTAMPTZ", "declared"], ["note", "VARCHAR", "declared"],
+      ["placed_at", "TIMESTAMPTZ", "declared"],
     ]);
-    expect(built.rows("orders")).toEqual([
-      { id: 1, customer: "ada", amount: "20.00", placed_at: "2026-01-02T04:00:00-08:00", note: null },
-    ]);
+    expect(built.rows("orders")).toEqual([{ id: 1, customer: "ada", amount: "20.00", placed_at: "2026-01-02T04:00:00-08:00" }]);
+  });
+
+  test("a declared column is there when a row carries it as null, when columns names it, or when there is no row", async () => {
+    const root = shop({ "assets/notes.sql": "SELECT id, note FROM orders\n" });
+    const order = ORDER(1, 20, "2026-01-02T12:00:00Z");
+    const build_ = (orders: object[] | { rows: object[]; columns: Record<string, string> }) => build("notes", { root, given: { orders: orders as object[] } });
+    await expect(build_([order])).rejects.toThrow(/UNKNOWN_COLUMN.*note/);
+    expect((await build_([{ ...order, note: null }])).rows("notes")).toEqual([{ id: 1, note: null }]);
+    expect((await build_({ rows: [order], columns: { note: "VARCHAR" } })).rows("notes")).toEqual([{ id: 1, note: null }]);
+    expect((await build_([])).rows("notes")).toEqual([]);
   });
 
   test("a field the asset does not declare is kept, with its type inferred; a given type wins over inference", async () => {
@@ -89,7 +97,7 @@ describe("SQL assets over made-up rows", () => {
     expect(types.weight).toEqual(["DOUBLE", "given"]);
     await expect(build("daily_revenue", { root, given: { orders: [row] } })).rejects.toThrow(/weight is NULL in every row/);
     await expect(build("daily_revenue", { root, given: { orders: { rows: [row], columns: { weight: "DOUBLE", amount: "DOUBLE" } } } }))
-      .rejects.toThrow(/amount is already typed/);
+      .rejects.toThrow(/amount is DECIMAL\(10,2\) by assets\/orders\.ts, not DOUBLE/);
   });
 
   test("a failing check is reported with its sample, and keeps what reads the asset from being built", async () => {
@@ -211,11 +219,63 @@ export default ingest({ async *rows() {
     }
   });
 
-  test("outside a build, fetch, the clock and sockets are the real ones again", async () => {
-    const before = [globalThis.fetch, globalThis.Date];
-    const root = makeProject({ "assets/a.sql": "SELECT 1 AS one\n" });
-    await build("a", { root, now: "2020-01-01T00:00:00Z" });
-    expect([globalThis.fetch, globalThis.Date]).toEqual(before);
+  test("outside a build, a request goes out and the clock is the real one again", async () => {
+    const server = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: () => new Response("real") });
+    try {
+      const date = globalThis.Date;
+      const root = makeProject({ "assets/a.sql": "SELECT 1 AS one\n" });
+      await build("a", { root, now: "2020-01-01T00:00:00Z" });
+      expect(globalThis.Date).toBe(date);
+      expect(await (await fetch(`http://127.0.0.1:${server.port}/`)).text()).toBe("real");
+    } finally {
+      server.stop(true);
+    }
+  });
+
+  test("a build that has ended sends nothing, from workers still paging or a timer still to fire", async () => {
+    let reached = 0;
+    const server = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: () => (reached++, Response.json([])) });
+    const g = globalThis as { workers?: Promise<unknown>; late?: Promise<unknown> };
+    try {
+      const url = `http://127.0.0.1:${server.port}`;
+      const root = makeProject({
+        // Page 2 of the first worker is a 404: the build fails while the other two go on.
+        "assets/paged.ts": `import { ingest } from "@zabaca/croft";
+export default ingest({ async *rows({ http }) {
+  const out: unknown[] = [];
+  const worker = async (name: string) => {
+    for (let page = 1; page <= 6; page++) {
+      try {
+        await http.get("${url}/" + name + "?page=" + page);
+        await fetch("${url}/direct/" + name + "?page=" + page);
+      } catch (e) {
+        if (name === "a") throw e;
+      }
+    }
+  };
+  const all = [worker("a"), worker("b"), worker("c")];
+  (globalThis as any).workers = Promise.allSettled(all);
+  await Promise.all(all);
+  yield out;
+} });
+`,
+        "assets/late.ts": `import { ingest } from "@zabaca/croft";
+export default ingest({ async *rows() {
+  (globalThis as any).late = new Promise((done) => setTimeout(() => fetch("${url}/late").then(() => done("sent"), (e) => done(e.message)), 1000));
+  yield [{ id: 1 }];
+} });
+`,
+      });
+      await expect(build("paged", { root, http: (r) => (r.url.includes("/a?page=2") ? new Response("gone", { status: 404 }) : []) })).rejects.toThrow(/404/);
+      await g.workers;
+      await build("late", { root });
+      expect(await g.late).toMatch(/the test build that made this request has ended/);
+      expect(reached).toBe(0);
+    } finally {
+      server.stop(true);
+      delete g.workers;
+      delete g.late;
+    }
   });
 
   test("what a stub throws is what the build rejects with", async () => {
@@ -287,6 +347,116 @@ export default transform({
   });
 });
 
+describe("no real key", () => {
+  const KEYS = `import { ingest } from "@zabaca/croft";
+import { seen } from "../lib/env.ts";
+export default ingest({ secrets: ["CROFT_KIT_DECLARED"], async *rows({ secret }) {
+  yield [{ id: 1, ...seen() }];
+} });
+`;
+  const ENV_LIB = `const atTop = process.env.CROFT_KIT_FILE;
+export const seen = () => ({
+  at_top: atTop ?? "none",
+  declared: process.env.CROFT_KIT_DECLARED ?? "none",
+  file: Bun.env.CROFT_KIT_FILE ?? "none",
+  meta: import.meta.env.CROFT_KIT_FILE ?? "none",
+});
+`;
+  /** As `bun test` leaves a project with a .env: its values in process.env. CROFT_KIT_DECLARED comes from the shell. */
+  const withEnv = async (work: (root: string) => Promise<void>) => {
+    const root = makeProject({ "assets/keys.ts": KEYS, "lib/env.ts": ENV_LIB, ".env": "CROFT_KIT_FILE=real-from-file\n" });
+    process.env.CROFT_KIT_FILE = "real-from-file";
+    process.env.CROFT_KIT_DECLARED = "real-from-shell";
+    try {
+      await work(root);
+    } finally {
+      delete process.env.CROFT_KIT_FILE;
+      delete process.env.CROFT_KIT_DECLARED;
+    }
+  };
+
+  test("an asset sees neither a declared secret nor a .env value, only what the test passes", async () => {
+    await withEnv(async (root) => {
+      // The test's own code has read the module, real key and all: the build's copy is another one.
+      const mine = await import(join(root, "lib/env.ts")) as { seen(): Record<string, string> };
+      expect(mine.seen().file).toBe("real-from-file");
+      const none = await build("keys", { root });
+      expect(none.rows("keys")).toEqual([{ id: 1, at_top: "none", declared: "none", file: "none", meta: "none" }]);
+      const [a, b] = await Promise.all(["a", "b"].map((k) => build("keys", { root, secrets: { CROFT_KIT_DECLARED: `d-${k}`, CROFT_KIT_FILE: `f-${k}` } })));
+      expect(a!.rows("keys")).toEqual([{ id: 1, at_top: "f-a", declared: "d-a", file: "f-a", meta: "f-a" }]);
+      expect(b!.rows("keys")).toEqual([{ id: 1, at_top: "f-b", declared: "d-b", file: "f-b", meta: "f-b" }]);
+      // Outside a build the real ones are there, as they were.
+      expect([process.env.CROFT_KIT_FILE, process.env.CROFT_KIT_DECLARED]).toEqual(["real-from-file", "real-from-shell"]);
+    });
+  });
+
+  test("what is read or asked for as a module is imported is the build's too: a top-level await, a dynamic import", async () => {
+    let reached = 0;
+    const server = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: () => (reached++, Response.json([])) });
+    const asked: string[] = [];
+    try {
+      await withEnv(async (root) => {
+        writeFiles(root, {
+          "lib/waits.ts": `await Promise.resolve();\nexport const key = process.env.CROFT_KIT_FILE ?? "none";\n`,
+          "lib/later.ts": `export const key = process.env.CROFT_KIT_FILE ?? "none";\n`,
+          "assets/early.ts": `import { ingest } from "@zabaca/croft";
+const at_top = process.env.CROFT_KIT_FILE ?? "none";
+void fetch("http://127.0.0.1:${server.port}/top").catch(() => {});
+export default ingest({ async *rows() {
+  const { key } = await import("../lib/later.ts");
+  yield [{ id: 1, at_top, later: key }];
+} });
+`,
+          "assets/awaits.ts": `import { ingest } from "@zabaca/croft";\nimport { key } from "../lib/waits.ts";\nexport default ingest({ async *rows() { yield [{ id: 1, key }]; } });\n`,
+        });
+        const http = (r: TestRequest) => (asked.push(r.url), []);
+        const built = await build(["early", "awaits"], { root, http, secrets: { CROFT_KIT_FILE: "test" } });
+        expect(built.rows("early")).toEqual([{ id: 1, at_top: "test", later: "test" }]);
+        expect(built.rows("awaits")).toEqual([{ id: 1, key: "test" }]);
+        expect(asked).toEqual([`http://127.0.0.1:${server.port}/top`]);
+        expect(reached).toBe(0);
+      });
+    } finally {
+      server.stop(true);
+    }
+  });
+
+  test("a package with its own way to the network is refused before anything runs", async () => {
+    let reached = 0;
+    const server = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: () => (reached++, Response.json([])) });
+    try {
+      for (const name of ["node-fetch", "undici"]) {
+        const root = makeProject({
+          "lib/api.ts": `import * as client from "${name}";\nexport const get = () => ((client as any).default ?? (client as any).fetch)("http://127.0.0.1:${server.port}/").then((r: any) => r.json());\n`,
+          "assets/a.ts": `import { ingest } from "@zabaca/croft";\nimport { get } from "../lib/api.ts";\nexport default ingest({ async *rows() { yield await get(); } });\n`,
+        });
+        await expect(build("a", { root, http: () => [] })).rejects.toThrow(new RegExp(`a imports ${name} \\(in lib/api.ts\\)`));
+      }
+      expect(reached).toBe(0);
+    } finally {
+      server.stop(true);
+    }
+  });
+
+  test("each build imports the asset's code anew: no token is carried over, and the top level sees now", async () => {
+    const root = makeProject({
+      "lib/auth.ts": `let token: string | undefined;
+export const started = new Date().toISOString();
+export const get = async (http: any) => (token ??= (await http.get("https://api.invalid/token")).json().token);
+`,
+      "assets/a.ts": `import { ingest } from "@zabaca/croft";
+import { get, started } from "../lib/auth.ts";
+export default ingest({ async *rows({ http }) { yield [{ id: 1, token: await get(http), started }]; } });
+`,
+    });
+    for (const [token, now] of [["first", "2026-01-02T00:00:00.000Z"], ["second", "2026-03-04T00:00:00.000Z"]] as const) {
+      const built = await build("a", { root, now, http: () => ({ token }) });
+      expect(built.rows<{ token: string }>("a")[0]!.token).toBe(token);
+      expect(Date.parse(built.rows<{ started: string }>("a")[0]!.started)).toBe(Date.parse(now));
+    }
+  });
+});
+
 describe("what else a run has", () => {
   test("a secret not passed to build() fails, saying where it goes", async () => {
     const root = makeProject({
@@ -305,6 +475,26 @@ describe("what else a run has", () => {
     const built = await build("a", { root, given: { t: [{ id: 1, label: "x" }] } });
     expect(built.rows("a")).toEqual([{ label: "x" }]);
     await expect(build("a", { root, given: { t: [{ id: 1 }] } })).rejects.toThrow(/UNKNOWN_COLUMN.*given\.<asset>\.columns/s);
+  });
+
+  test("a wait the server asks for is accepted as a run accepts it, and not slept", async () => {
+    const root = makeProject({
+      "assets/a.ts": `import { ingest } from "@zabaca/croft";\nexport default ingest({ async *rows({ http }) { yield (await http.get("https://api.invalid/a")).json(); } });\n`,
+    });
+    let asked = 0;
+    const http = () => (asked++ === 0 ? new Response("slow down", { status: 429, headers: { "retry-after": "60" } }) : [{ id: 1 }]);
+    expect((await build("a", { root, http })).rows("a")).toEqual([{ id: 1 }]);
+    expect(asked).toBe(2);
+  });
+
+  test("an SQL asset with a column no pin can type, a STRUCT, can be given", async () => {
+    const root = shop({
+      "assets/boxed.sql": "SELECT id, {'amount': amount} AS box, [customer] AS names FROM orders\n",
+      "assets/unboxed.sql": "SELECT id, box.amount AS amount, names[1] AS name FROM boxed\n",
+    });
+    const built = await build("unboxed", { root, given: { boxed: [{ id: 1, box: { amount: 5 }, names: ["ada"] }] } });
+    expect(built.rows("unboxed")).toEqual([{ id: 1, amount: 5, name: "ada" }]);
+    expect(built.columns("boxed").find((c) => c.name === "id")!.from).toBe("declared");
   });
 
   test("given rows merge by key as a run merges them, and need no cursor field", async () => {

@@ -3,8 +3,8 @@
 `bun test` builds assets from rows you make up, with no warehouse, secret or network, so it runs in a worktree and
 in CI. build() runs croft's own steps in a warehouse in a temporary folder that is deleted before it returns: the
 same SQL, time zone, column types, dependency order and checks as `croft run`. The project's warehouse, lake and
-run state are not touched, a lake project is not contacted, and .env is not read. The project needs no dependency
-beyond @zabaca/croft. Tests may run in parallel.
+run state are not touched, a lake project is not contacted, and the asset under test gets no real key (see below).
+The project needs no dependency beyond @zabaca/croft. Tests may run in parallel.
 
 ## One example
 
@@ -98,10 +98,11 @@ says which, in `from`.
 - **Inference is where a test can pass and production fail.** An amount the API sends as `"12.50"` is text,
   whatever the made-up `12.5` says. Declare the columns that matter in the asset; then test and run agree.
 - A column that is NULL in every made-up row and typed by nothing is refused: a run would guess from its name.
-- A declared column no row carries is there, and NULL. A field the asset does not declare is kept, as a run
-  keeps it. So give every column the SQL reads, in a row or in `columns`: a made-up table has no others.
-- No rows: the table has the declared columns and the given ones.
-- A given SQL asset refuses a column its SELECT does not have, when croft can tell what it has.
+- As in a run, a column that no row carries is not in an ingest's or transform's table, declared or not, and SQL
+  that reads it fails. Put it in a row (`null` will do), or name it in `given.<asset>.columns` (a declared one with
+  its own type). With no rows the table has every declared column. A field the asset does not declare is kept.
+- A given SQL asset's table has every column its SELECT gives, and refuses one it does not give, when croft can
+  tell what it gives.
 
 ## Checks and failures
 
@@ -112,14 +113,37 @@ build() reject, with croft's error code first in the message (`UNKNOWN_COLUMN: .
 ## No request leaves
 
 ctx.http and fetch go to `http`. A request it does not answer fails the build, even where the code catches the
-error. node:http clients and raw sockets are refused, so an SDK that uses them cannot be stubbed: give that
-asset's rows in `given`. `Bun.connect`, `Bun.sql`, `WebSocket`, `node:http2` and subprocesses are not guarded.
+error. The waits a run would accept (Retry-After) are accepted and not slept. node:http clients and raw sockets are
+refused, so an SDK that uses them cannot be stubbed: give that asset's rows in `given`. An asset whose files import
+`node-fetch`, `undici`, `cross-fetch`, `isomorphic-fetch`, `ws` or `node:http2` is refused before it runs. Once a
+build has ended, what its code left running (a worker still paging, a timer) can send nothing.
+
+Asset code also gets no real key from the environment, although `bun test` loads .env itself: the secrets the
+project's assets declare, and every name in the .env files of the project and of the folder bun was started in,
+read as unset in `process.env` and `Bun.env` unless the test passes them in `secrets`. (TZ, NODE_ENV, PATH and
+HOME are left as they are.) Your test's own code, outside build(), reads and requests as it always does.
+
+These routes stay open:
+
+- `Bun.fetch`, `WebSocket`, `Bun.connect`, `Bun.sql`, `Bun.redis`, `Bun.s3`, `Bun.udpSocket`, `node:dgram` and
+  `node:dns`;
+- a package that uses node-fetch, undici or HTTP/2 inside itself, or kept a reference to `fetch` before the kit
+  was imported;
+- a subprocess, which also gets the .env values bun loaded, and a Worker thread, with its own fetch;
+- a key your shell exports that no asset declares and no .env file names, code that reads .env from disk, a
+  package that read a key when it was first imported, and a file imported by a path made at run time.
 
 ## Limits
 
+- Each build runs the TypeScript of assets/, lib/ and what they import afresh, as each run is a process of its
+  own: a variable at the top of a file (a cached token) starts over, and the top level sees this build's `secrets`
+  and `now`. A package's own state lasts as long as the `bun test` process. To replace something in lib/, use
+  `mock.module` or answer its requests: a spy on the copy your test imported does not reach the build's.
+- A file an asset imports, with `await import()` too, is run when the build imports the asset. While builds run
+  side by side, such a lazy import may be answered with another build's copy.
 - `now` freezes the clock: code that waits for `Date.now()` to move never ends. SQL's `now()` and
   `current_date` are DuckDB's and are not moved. `Bun.sleep` and timers take real time (`spyOn` them).
-- The first build of a `bun test` process loads the project, about a second on 30 assets, and keeps it
+- The first build of a `bun test` process loads the project, about a second on 30 assets, and keeps what it read
   while the files are unchanged. After that a build costs what its assets do, roughly 0.1 s each, so name
   several assets in one build() rather than building each. Builds are apart from each other, so
   `test.concurrent` runs many side by side.

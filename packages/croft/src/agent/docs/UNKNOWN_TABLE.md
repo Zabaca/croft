@@ -8,4 +8,5 @@ A table's name is its asset's file name without .ts or .sql: assets/github_issue
   their tables.
 - croft validate: an SQL asset reads a table that is not an asset of this project, or a TypeScript transform's
   inputs name an asset that does not exist. The hint suggests the closest name, and the fix corrects a typo.
-- An asset that exists but has never run is not UNKNOWN_TABLE in validate: it is INPUT_NOT_BUILT (info).
+- An asset that exists but has never run is not UNKNOWN_TABLE in validate: what reads it is checked against the
+  `columns` it declares, or with none is INPUT_NOT_BUILT (info).

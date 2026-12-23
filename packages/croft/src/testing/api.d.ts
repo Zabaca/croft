@@ -34,7 +34,8 @@ export interface BuildOptions {
    * undefined, like no `http` at all, means the request was not expected: the build fails and nothing is sent.
    */
   http?: (request: TestRequest) => unknown;
-  /** What ctx.secret() returns, by name. .env, the shell and secretsFrom are not read. */
+  /** What ctx.secret() returns, by name, and what process.env holds for that name in asset code. The secrets the
+   *  project declares and the names in its .env files read as unset unless given here; secretsFrom is not run. */
   secrets?: Record<string, string>;
   /** ctx.since of an ingest the build runs, by asset, handed over as written. */
   since?: Record<string, string | number>;

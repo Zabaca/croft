@@ -85,6 +85,17 @@ const RETYPE_BUDGET = 60;
 /** The TEMP view that records an asset's output types (names starting with _ are never assets). */
 const VIEW = "__croft_bind";
 
+/** A star in the select list of a query node, or of any branch of a set operation. */
+function listsStar(node: unknown): boolean {
+  const n = node as { select_list?: unknown; children?: unknown[]; left?: unknown; right?: unknown };
+  if (Array.isArray(n.select_list)) return holdsStar(n.select_list);
+  const branches = [...(n.children ?? []), n.left, n.right].filter(Boolean);
+  return !branches.length || branches.some(listsStar);
+}
+
+const holdsStar = (v: unknown): boolean =>
+  !!v && typeof v === "object" && ((v as { class?: unknown }).class === "STAR" || Object.values(v).some(holdsStar));
+
 /** An in-memory catalog of empty tables to bind SQL assets against. Never the warehouse. */
 export class ShadowCatalog {
   /** By ASCII-lowercased name: DuckDB matches table and column names that way. */
@@ -95,6 +106,16 @@ export class ShadowCatalog {
   private turn: Promise<unknown> = Promise.resolve();
 
   private constructor(private readonly db: MemoryDb, private readonly conn: DuckDBConnection) {}
+
+  /** Whether the list of a SELECT that binds has a star of any form (`*`, `t.*`, `* EXCLUDE`, `* LIKE`, COLUMNS(),
+   *  FROM alone, PIVOT): the columns it gives then depend on what its tables have. */
+  selectsStar(sql: string): Promise<boolean> {
+    return this.serial(async () => {
+      const reader = await this.conn.runAndReadAll("SELECT json_serialize_sql($1::VARCHAR)", [sql]);
+      const parsed = JSON.parse(String(reader.getRows()[0]![0])) as { error: boolean; statements?: { node: unknown }[] };
+      return parsed.error || listsStar(parsed.statements![0]!.node);
+    });
+  }
 
   private serial<T>(work: () => Promise<T>): Promise<T> {
     const mine = this.turn.then(work, work);
