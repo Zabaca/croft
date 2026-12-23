@@ -69,7 +69,7 @@ import { RUNS_DB_FILE, RunsDb, type RunRecord, type StepRecord } from "../../his
 import { discoverAssets, type DiscoveredAsset } from "../../project/discover.ts";
 import { bucketPath } from "../../project/lake-config.ts";
 import type { ResolvedAsset, ResolvedProject } from "../../project/resolve.ts";
-import { type Project, warehouseExists } from "../../project/root.ts";
+import { type Project, settingsWords, warehouseExists } from "../../project/root.ts";
 import { readServeRecord } from "../../read/locate.ts";
 import { deletedByCroft } from "../../safety/trash.ts";
 import { type EngineChange, engineWords } from "../../run/engine-change.ts";
@@ -80,7 +80,7 @@ import { croftHome, type CroftHome } from "../../schedule/home.ts";
 import type { CommandImpl, CommandResult, Ctx, Next } from "../command.ts";
 import { formatCount, formatDuration, table } from "../render.ts";
 import {
-  clockText, defaultScheduleView, fireText, heldProblem, HUMAN_HOLDS, logTailLines, nextFireOf, resumeCommand, type Scheduling, SCHEDULING_OFF,
+  clockText, defaultScheduleView, fireText, heldProblem, HUMAN_HOLDS, logTailLines, nextFireOf, otherSettingsProblem, resumeCommand, type Scheduling, SCHEDULING_OFF,
   schedulingJson, schedulingOf, type SchedulingRecord, type ScheduleViewFn, staleProblem,
 } from "./schedule.ts";
 
@@ -162,6 +162,8 @@ export interface StatusData {
   assets: StatusAsset[];
   scheduling: Scheduling;
   serve?: { url: string; pid: number };
+  /** With CROFT_ENV set: the file laid over croft.json (D214). Absent: the settings are croft.json's. */
+  settings?: { env: string; file: string };
   /** With readCopy on: the read copy, and how current it is (health). */
   readCopy?: ReadCopyView;
   /** With serverMode on (D119): croft serve answers from the read copy, shown above as of when; `serving` is whether
@@ -737,6 +739,7 @@ export async function collectStatus(project: Project, now: Date, o: { resolved?:
       assets,
       scheduling: schedulingJson(rec, tz),
     };
+    if (project.overlay) data.settings = project.overlay;
     const serve = serveOf(project.paths.stateDir);
     if (serve) data.serve = serve;
     const copyProblems: Problem[] = [];
@@ -787,6 +790,8 @@ export async function collectStatus(project: Project, now: Date, o: { resolved?:
     const problems = [...(missing ? [missing] : []), ...(resolved ? resolved.problems : discovery.problems), ...resolution.problems, ...sourcesDown, ...renamed, ...configChanges, ...copyProblems, ...modeProblems];
     // The scheduler: stale (the diagnosis reads files only: no launchctl or crontab here), then the held assets.
     const schedulingProblems: Problem[] = [];
+    const otherSettings = otherSettingsProblem(project, now);
+    if (otherSettings) schedulingProblems.push(otherSettings);
     if (rec.stale) {
       schedulingProblems.push(staleProblem(rec, {
         root: project.root, stateDir: project.paths.stateDir, tz, now, home: o.home ?? croftHome(), serve: serve ? { pid: serve.pid } : null,
@@ -1058,7 +1063,8 @@ export function nextText(n: AssetNext, tz: string, now: Date): string {
 export function formatStatus(d: StatusData, now: Date, o: { tz?: string; problems?: readonly Problem[]; root?: string; database?: string } = {}): string {
   const tz = o.tz ?? "UTC";
   const stale = o.problems?.find((p) => p.code === "SCHEDULER_STALE");
-  const tail = [...(stale ? logTailLines(stale) : []), ...readCopyLines(d, now, tz, o), ...lakeMoveLines(d, now, tz)];
+  const tail = [...(stale ? logTailLines(stale) : []), ...readCopyLines(d, now, tz, o), ...lakeMoveLines(d, now, tz),
+    ...(d.settings ? [`Settings: ${settingsWords({ overlay: d.settings })}`] : [])];
   if (d.assets.length === 0) {
     return ["No assets yet: add one to assets/ (croft new --list has templates), then croft run <asset>.", schedulingLine(d, now, tz), ...tail].join("\n");
   }

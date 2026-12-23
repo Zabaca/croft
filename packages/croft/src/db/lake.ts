@@ -81,8 +81,8 @@ function lakeMode(lake: LakeConfig, project: Project, access: "write" | "read", 
   const login = access === "write" ? lake.catalog.writer : lake.catalog.reader;
   const key = access === "write" ? lake.bucket.writer : lake.bucket.reader;
   const b = lake.bucket;
-  const tls = catalogTls(lake.catalog, project.root, { env: o.tlsEnv });
-  const caFile = storeCaFile(b, project.root, { env: o.tlsEnv });
+  const tls = catalogTls(lake.catalog, project.root, { stateDir: project.paths.stateDir, env: o.tlsEnv });
+  const caFile = storeCaFile(b, project.root, { stateDir: project.paths.stateDir, env: o.tlsEnv });
   return {
     ...base,
     kind: "lake",

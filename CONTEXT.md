@@ -35,6 +35,10 @@ _Avoid_: Database (alone), data lake (for the warehouse file)
 **State folder**:
 The `.croft/` folder croft owns: run history, trash, staging, previews, leases and generated types. Never edited by hand.
 
+**Overlay**:
+`croft.server.json`, laid over `croft.json` when `CROFT_ENV=server` (another value names another file): only what differs on that machine, with `null` removing a key. Never the time zone, and another warehouse only with a **State folder** of its own. A command's settings are the two merged.
+_Avoid_: Profile, environment (for the file), config override
+
 **Bookkeeping**:
 croft's own records of each asset, column, input position, file and write, kept in the warehouse's `_croft` schema so they commit atomically with the data they describe. A copy of part of it lives in **Run history**; in a **Lake** project that copy is filled from the lake before it is read, so every machine knows what any of them built.
 

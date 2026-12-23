@@ -5,10 +5,10 @@
 // locked instance (the same sandbox, the same CA file, the read-only key) with only the bucket's secret and no catalog, and it lists the lake's
 // folder and reads the footer of one data file when there is one. It writes nothing: the read-only key could not, and the folder must hold
 // nothing but the lake.
-import { type LakeMode, modeSecrets, REFUSED, scrubThrown } from "./modes.ts";
+import { type LakeMode, localFolderUsed, modeSecrets, REFUSED, scrubThrown } from "./modes.ts";
 import { CroftError } from "../core/errors.ts";
 import type { ProjectEnv } from "../project/env.ts";
-import { bucketPath } from "../project/lake-config.ts";
+import { bucketPath, localLakePaths } from "../project/lake-config.ts";
 import type { Project } from "../project/root.ts";
 import { openMemory } from "./connect.ts";
 import { lakeConnection } from "./lake.ts";
@@ -36,7 +36,7 @@ export interface StoreProbe {
  * certificate cannot be checked, LAKE_ATTACH_FAILED for anything else the store (or a missing secret, SECRET_MISSING) says. Does not need the
  * lake to exist, or the catalog to be up.
  */
-export async function probeStore(project: Project, env: ProjectEnv, o: { timeoutMs?: number; extensionDir?: string } = {}): Promise<StoreProbe> {
+export async function probeStore(project: Project, env: ProjectEnv, o: { timeoutMs?: number; extensionDir?: string; listOnly?: boolean } = {}): Promise<StoreProbe> {
   const lake = project.config.lake;
   if (!lake || lake.kind !== "postgres") throw new CroftError("INTERNAL_ERROR", { message: "probeStore is for a lake with a bucket", hint: "report this croft bug" });
   const connection = lakeConnection(project, env, o.extensionDir ? { extensionDir: o.extensionDir } : {})!;
@@ -59,7 +59,7 @@ export async function probeStore(project: Project, env: ProjectEnv, o: { timeout
     // (the key, the endpoint and the certificate are right), and it says the folder holds more than a page.
     const listed = async (pattern: string): Promise<{ file: string | null; many: boolean }> => {
       try {
-        const rows = (await c.runAndReadAll(`SELECT file FROM glob(${q(pattern)}) LIMIT 1`)).getRowsJS();
+        const rows = (await c.runAndReadAll(`SELECT file FROM glob(${q(pattern)}) WHERE file NOT LIKE '%/' LIMIT 1`)).getRowsJS();
         return { file: typeof rows[0]?.[0] === "string" ? rows[0][0] : null, many: false };
       } catch (e) {
         if (/Cannot access "s3:\/\/[^/"]+\/" - file system operations are disabled/.test(e instanceof Error ? e.message : String(e))) return { file: null, many: true };
@@ -69,7 +69,7 @@ export async function probeStore(project: Project, env: ProjectEnv, o: { timeout
     const first = await listed(`${folder}**`);
     const listMs = Math.round(performance.now() - t0);
     let sample: StoreProbe["sample"] = null;
-    if (first.file) {
+    if (first.file && !o.listOnly) {
       // One data file is enough to read a footer from.
       const data = await listed(`${folder}**/*.parquet`);
       if (data.file) {
@@ -85,6 +85,14 @@ export async function probeStore(project: Project, env: ProjectEnv, o: { timeout
     if (timer) clearTimeout(timer);
     memory.close();
   }
+}
+
+/** Whether the folder a lake would be made in holds files already (D214): a writer makes none there. */
+export async function lakeFolderUsed(project: Project, env: ProjectEnv): Promise<boolean> {
+  const lake = project.config.lake;
+  if (!lake) return false;
+  if (lake.kind !== "postgres") return localFolderUsed(localLakePaths(lake, project.root).data);
+  return !(await probeStore(project, env, { listOnly: true })).empty;
 }
 
 /** The probe's failure, as a coded error with every credential taken out of DuckDB's words. */

@@ -56,8 +56,9 @@ import { RUNS_DB_FILE, RunsDb } from "../../history/runs-db.ts";
 import { commandText, ProjectEnv } from "../../project/env.ts";
 import { appRootOf, relocationPlan } from "../../project/init.ts";
 import { bucketPath, type CatalogSslMode, isLoopbackHost } from "../../project/lake-config.ts";
-import { configProblems, findRoot, loadProject, syncedLocation, type ConfigIssue, type Project, type SecretsFrom } from "../../project/root.ts";
+import { configProblems, findRoot, loadProject, settingsWords, syncedLocation, type ConfigIssue, type Project, type SecretsFrom } from "../../project/root.ts";
 import { croftHome, type CroftHome } from "../../schedule/home.ts";
+import { bunRootsPath, caSource, type CaSource } from "../../db/ca-bundle.ts";
 import { installedSettings, jobPath, jobSettings, settingsDifferences } from "../../schedule/register.ts";
 import { type OsRunner, realRunner } from "../../schedule/os.ts";
 import type { CommandImpl } from "../command.ts";
@@ -65,7 +66,7 @@ import { LAUNCH_ENV, SELF_ROOT } from "../launcher.ts";
 import { formatCount, formatProblem } from "../render.ts";
 import { BUN_FLOOR, BUN_TESTED, CROFT_VERSION, versionAtLeast } from "../version.ts";
 import {
-  agoText, clockText, logTailLines, readScheduling, resumeCommand, schedulingJson, type SchedulingRecord, staleProblem, tickerText,
+  agoText, clockText, logTailLines, otherSettingsProblem, readScheduling, resumeCommand, schedulingJson, type SchedulingRecord, staleProblem, tickerText,
 } from "./schedule.ts";
 
 export type Section = "environment" | "project" | "scheduling";
@@ -178,7 +179,7 @@ function nextFor(problems: Problem[]): { command: string; reason: string }[] {
 
 /** One ProjectEnv for a whole doctor run, so a secretsFrom command that a lake's secrets make croft run is run once, whichever check asks (D163). */
 function envOf(r: Report, d: DoctorDeps, project: Project): ProjectEnv {
-  r.env ??= ProjectEnv.load(project.root, d.env);
+  r.env ??= ProjectEnv.load(project.root, d.env, { settings: d.env });
   return r.env;
 }
 
@@ -200,7 +201,7 @@ export async function runDoctor(cwd: string, d: DoctorDeps): Promise<{ data: Doc
   let configIssues: ConfigIssue[] | null = null;
   if (root) {
     try {
-      project = loadProject({ root, home: d.home });
+      project = loadProject({ root, home: d.home, env: d.env });
     } catch (e) {
       if (!(e instanceof CroftError)) throw e;
       configIssues = (e.problem.details?.issues as ConfigIssue[] | undefined) ?? [{ path: "", message: e.problem.message, hint: e.problem.hint }];
@@ -226,9 +227,9 @@ export async function runDoctor(cwd: string, d: DoctorDeps): Promise<{ data: Doc
     r.add("project", "project", "info", "no croft project here (croft init creates one)");
   } else if (configIssues) {
     const problems = configProblems(configIssues);
-    problems.forEach((p, i) => r.add("project", i === 0 ? "config" : `config.${i}`, "error", `croft.json: ${p.message}`, p));
+    problems.forEach((p, i) => r.add("project", i === 0 ? "config" : `config.${i}`, "error", `${p.file ? `${p.file}: ` : ""}${p.message}`, p));
   } else if (project) {
-    r.add("project", "config", "ok", `croft.json · timezone ${project.timezone}`);
+    r.add("project", "config", "ok", `${settingsWords(project)} · timezone ${project.timezone}`, undefined, project.overlay ? { settings: project.overlay } : undefined);
   }
   if (project) {
     await checkAssets(r, d, project, probe.ok);
@@ -248,6 +249,7 @@ export async function runDoctor(cwd: string, d: DoctorDeps): Promise<{ data: Doc
   }
   if (project) {
     checkScheduling(r, d, project);
+    checkScheduledSettings(r, d, project);
     checkJobExtensionSettings(r, d, project);
   }
 
@@ -583,6 +585,12 @@ async function checkWarehouse(r: Report, d: DoctorDeps, project: Project, bindin
   }
 }
 
+const CA_WORDS: Record<CaSource, string> = {
+  env: "chosen by $SSL_CERT_FILE",
+  system: "this machine's CA bundle",
+  bun: "Bun's own roots: this machine has no CA bundle",
+};
+
 /**
  * The catalog's TLS (D159): the check croft makes and, for verify-full, the CA file it will trust and what chose it, found the way the
  * attach finds it; or the refusal the attach would give. A warning when the password and rows cross a network with no certificate check.
@@ -591,17 +599,19 @@ async function checkCatalogTls(r: Report, d: DoctorDeps, project: Project, catal
   const { host, sslMode } = catalog;
   const { catalogTls } = await import("../../db/catalog-tls.ts");
   const fromEnv = envOf(r, d, project).lookup("SSL_CERT_FILE")?.value;
+  const { stateDir } = project.paths;
   let ca: string | undefined;
   try {
-    ca = catalogTls(catalog, project.root, { env: { SSL_CERT_FILE: fromEnv } }).sslRootCert;
+    ca = catalogTls(catalog, project.root, { stateDir, env: { SSL_CERT_FILE: fromEnv } }).sslRootCert;
   } catch (e) {
     if (!(e instanceof CroftError)) throw e;
     r.add("environment", "lake.catalog.tls", "error", `${e.problem.message}; ${e.problem.hint}`, undefined, { host, sslMode, ...(catalog.sslRootCert ? { sslRootCert: catalog.sslRootCert } : {}) });
     return;
   }
-  const details = { host, sslMode, ...(ca ? { sslRootCert: ca } : {}) };
+  const source = ca && !catalog.sslRootCert ? caSource(ca, { stateDir, env: { SSL_CERT_FILE: fromEnv } }) : undefined;
+  const details = { host, sslMode, ...(ca ? { sslRootCert: ca } : {}), ...(source ? { caSource: source } : {}) };
   if (sslMode === "verify-full") {
-    const why = catalog.sslRootCert ? "named by lake.catalog.sslRootCert" : fromEnv && fromEnv === ca ? "chosen by $SSL_CERT_FILE" : "this machine's CA bundle";
+    const why = source ? CA_WORDS[source] : "named by lake.catalog.sslRootCert";
     r.add("environment", "lake.catalog.tls", "ok", `the catalog connection checks the server's certificate and host name (sslMode verify-full) against ${ca} (${why})`, undefined, details);
   } else if (isLoopbackHost(host)) {
     r.add("environment", "lake.catalog.tls", "info", `the catalog is on this machine; its connection uses sslMode ${sslMode}`, undefined, details);
@@ -626,7 +636,8 @@ async function checkLakeStore(r: Report, d: DoctorDeps, project: Project): Promi
   try {
     const { probeStore } = await import("../../db/lake-probe.ts");
     const p = await probeStore(project, envOf(r, d, project));
-    const ca = p.caFile ? ` against ${p.caFile}` : "";
+    const own = p.caFile === bunRootsPath(project.paths.stateDir) ? ` (${CA_WORDS.bun})` : "";
+    const ca = p.caFile ? ` against ${p.caFile}${own}` : "";
     const text = p.empty
       ? `the bucket answers (listed in ${p.listMs} ms${ca}): ${p.folder} is empty, which the first croft run changes`
       : p.many ? `the bucket answers (a page of ${p.folder} listed in ${p.listMs} ms${ca}): it holds more than 1,000 objects, which croft's locked instance does not list further`
@@ -770,7 +781,20 @@ async function checkLake(r: Report, d: DoctorDeps, project: Project, bindingOk: 
       });
       r.add("environment", "warehouse", "error", p.message, p, details);
     } else if (e.code === "DB_NOT_FOUND" && e.problem.details?.notCreated === true) {
-      r.add("environment", "warehouse", "ok", `${label} not created yet (the first croft run creates it)`, undefined, { ...details, exists: false });
+      // A lake croft will not make (D214) is said now, not by the first run. A store that cannot be listed has its own line.
+      let used = false;
+      try {
+        const { lakeFolderUsed } = await import("../../db/lake-probe.ts");
+        used = await lakeFolderUsed(project, envOf(r, d, project));
+      } catch { /* lake.store says it */ }
+      if (used) {
+        const p = problem("LAKE_CATALOG_MISMATCH", {
+          message: `${label} is not created yet, and its folder already holds files, so croft will not create it: the files may be another lake's`,
+          hint: "give this lake an empty folder of its own (lake.bucket.folder), or point lake.catalog back at the database that has this folder's lake (croft docs LAKE_CATALOG_MISMATCH)",
+          details: { kind: "folder_in_use" },
+        });
+        r.add("environment", "warehouse", "error", p.message, p, { ...details, exists: false });
+      } else r.add("environment", "warehouse", "ok", `${label} not created yet (the first croft run creates it)`, undefined, { ...details, exists: false });
       // A file warehouse next to a lake nobody has written: the first run would build the project again from its sources, in the lake.
       if (existsSync(project.paths.database)) {
         r.add("environment", "lake.file_left", "warn",
@@ -1621,6 +1645,14 @@ function checkScheduling(r: Report, d: DoctorDeps, project: Project): void {
     ...(rec.via === "os-job" && d.osRunner ? { runner: d.osRunner } : {}),
   });
   r.add("scheduling", "scheduling", "warn", [`${head} (stale)`, ...logTailLines(p, "")].join("\n"), p, details);
+}
+
+/** A job that runs the project without the file CROFT_ENV lays over croft.json (D214). */
+function checkScheduledSettings(r: Report, d: DoctorDeps, project: Project): void {
+  let at: Date;
+  try { at = now(d.env); } catch { at = new Date(); }
+  const p = otherSettingsProblem(project, at);
+  if (p) r.add("scheduling", "scheduling.settings", "warn", p.message, p);
 }
 
 /**

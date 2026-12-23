@@ -20,14 +20,14 @@ const isFile = (p: string): boolean => {
 /**
  * The CA file a store over TLS is checked against, as an absolute path, or undefined when the store is not reached over TLS. In this order:
  * `sslRootCert`, the file the project names (relative to the project folder, `~/` for the home folder; a name that is not a file is
- * CONFIG_INVALID, naming the setting, before anything is attached); else this machine's CA bundle, found by `findCaBundle` (db/ca-bundle.ts, the
- * one the catalog's TLS uses): `$SSL_CERT_FILE` of the project's environment (`o.env`), then the usual places. A machine with none is
- * LAKE_STORE_TLS (`no-ca-file`) naming where it looked and the setting that fixes it, before anything is attached, not DuckDB's refusal later.
+ * CONFIG_INVALID, naming the setting, before anything is attached); else what `findCaBundle` gives (db/ca-bundle.ts, the one the catalog's
+ * TLS uses): `$SSL_CERT_FILE` of the project's environment (`o.env`), then the usual places, then Bun's own roots written to the state folder.
+ * With none of those it is LAKE_STORE_TLS (`no-ca-file`) naming where it looked and the setting that fixes it, before anything is attached.
  */
 export function storeCaFile(
   bucket: { useSsl: boolean; sslRootCert?: string },
   root: string,
-  o: { home?: string; file?: (p: string) => boolean; env?: NodeJS.ProcessEnv } = {},
+  o: { stateDir: string; home?: string; file?: (p: string) => boolean; env?: NodeJS.ProcessEnv; roots?: readonly string[] },
 ): string | undefined {
   if (!bucket.useSsl) return undefined;
   const file = o.file ?? isFile;
@@ -35,7 +35,7 @@ export function storeCaFile(
   const named = bucket.sslRootCert;
   if (named === undefined) {
     try {
-      return findCaBundle({ needs: `"lake.bucket.useSsl" is true, so croft checks the store's certificate`, setting: "lake.bucket.sslRootCert", env: o.env ?? {}, file });
+      return findCaBundle({ needs: `"lake.bucket.useSsl" is true, so croft checks the store's certificate`, setting: "lake.bucket.sslRootCert", stateDir: o.stateDir, env: o.env ?? {}, ...(o.roots ? { roots: o.roots } : {}), file });
     } catch (e) {
       if (!(e instanceof CroftError)) throw e;
       throw noCaBundle(e);
@@ -55,7 +55,7 @@ export function storeCaFile(
 /** The refusal for a machine on which findCaBundle found no bundle: LAKE_STORE_TLS, kind `no-ca-file`, with where it looked. */
 function noCaBundle(missed: CroftError): CroftError {
   return new CroftError("LAKE_STORE_TLS", {
-    message: `croft found no CA bundle on this machine to check the lake's bucket against (looked at $SSL_CERT_FILE and ${((missed.problem.details?.looked as string[] | undefined) ?? CA_BUNDLES).join(", ")})`,
+    message: `croft found no CA bundle on this machine to check the lake's bucket against (looked at $SSL_CERT_FILE and ${((missed.problem.details?.looked as string[] | undefined) ?? CA_BUNDLES).join(", ")}); ${String(missed.problem.details?.why)}`,
     hint: `${CONFIGURE}, or put the path of a bundle in $SSL_CERT_FILE; trying again will not help`,
     fix: { kind: "manual", description: `ask the user for a PEM file of trusted certificate authorities and set "lake.bucket.sslRootCert" to it`, requiresHuman: true },
     retryable: false,
@@ -74,7 +74,7 @@ export function isStoreTls(e: unknown): boolean {
   return STORE_TLS.test(e instanceof Error ? e.message : String(e));
 }
 
-const CONFIGURE = `ask the user to set "lake.bucket.sslRootCert" in croft.json to the PEM file of the certificate authorities the store's certificate is signed by (the file the store's provider publishes, or a private authority's); without the setting croft uses $SSL_CERT_FILE, then this machine's CA bundle; croft docs LAKE_STORE_TLS. Do not turn "lake.bucket.useSsl" off or skip the check`;
+const CONFIGURE = `ask the user to set "lake.bucket.sslRootCert" in croft.json to the PEM file of the certificate authorities the store's certificate is signed by (the file the store's provider publishes, or a private authority's); without the setting croft uses $SSL_CERT_FILE, then this machine's CA bundle, then Bun's own roots; croft docs LAKE_STORE_TLS. Do not turn "lake.bucket.useSsl" off or skip the check`;
 
 /**
  * LAKE_STORE_TLS for the failure of the check of the store's certificate, with DuckDB's first line (credentials already taken out by the

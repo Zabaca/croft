@@ -21,6 +21,7 @@ import { CroftError } from "../../core/errors.ts";
 import type { LockHolder, Problem } from "../../core/types.ts";
 import { acquire, release } from "../../history/leases.ts";
 import { type MoveRecord, MOVE_SETTING, readMoveRecord, stashMirror } from "../../history/mirror-home.ts";
+import { lakeFolderUsed } from "../../db/lake-probe.ts";
 import {
   configWritable, copyIntoLake, fingerprints, inexactColumns, inspectLake, inventoryOf, type LakeInspection, lakeHandles, lakeProjectOf, type LakeHandles,
   type MoveInventory, type MoveMarker, type NotMoved, newMoveTag, refuseInexact, refuseMoveTypes, switchLakeOn, undoCopy, verifyLake,
@@ -31,7 +32,7 @@ import { CROFT_VERSION } from "../../db/state.ts";
 import { discoverAssets } from "../../project/discover.ts";
 import { readJournal } from "../../project/rename.ts";
 import { isServeAlive, readServeRecord } from "../../read/locate.ts";
-import { CONFIG_FILE, type Project, withoutBom } from "../../project/root.ts";
+import { CONFIG_FILE, ENV_VAR, type Project, withoutBom } from "../../project/root.ts";
 import { Confirmations, type HashedImpact, impactHash } from "../../safety/confirm.ts";
 import { listTrash, withTrashFile } from "../../safety/trash.ts";
 import type { CommandImpl, CommandResult, Ctx } from "../command.ts";
@@ -218,6 +219,15 @@ async function preflight(ctx: Ctx, s: Session, handles: LakeHandles): Promise<Pr
   refuseInexact(await s.warehouse.read((sql) => inexactColumns(sql, inv), { purpose: "move into the lake: values a lake would change" }), files);
   const lake = await inspectLake(handles.reader);
   const label = lakeProjectOf(project).databaseLabel;
+  // The move makes the lake, and croft makes none in a folder that holds files (D214): said before the backup and the question.
+  if (lake.state === "absent" && await lakeFolderUsed(lakeProjectOf(project), ctx.env)) {
+    throw new CroftError("MOVE_LAKE_NOT_EMPTY", {
+      message: `${label} is not made yet, and its folder already holds files, so croft will not make a lake there`,
+      hint: "give the lake block an empty folder of its own (lake.bucket.folder); if the files are left over from a lake that is gone, ask the user to empty the folder",
+      fix: { kind: "manual", requiresHuman: true, description: "ask the user for an empty folder for the lake" },
+      effect: "nothing was changed", details: { state: "folder_in_use" },
+    });
+  }
   let mode: "copy" | "finish" = "copy";
   // An interrupted move left the copy in the lake: it is finished only if it is a copy of this file (the bytes the marker names).
   // Not one whose move finished: the project was switched back to the file since (the record of the move names the copy it made), and a lake
@@ -376,6 +386,13 @@ async function move(ctx: Ctx, s: Session, handles: LakeHandles, p: Preflight, ru
 export const moveToLake: CommandImpl<MoveToLakeData> = {
   async run(ctx): Promise<CommandResult<MoveToLakeData>> {
     const project = ctx.project;
+    if (project.overlay) {
+      throw new CroftError("USAGE_ERROR", {
+        message: `croft move-to-lake edits croft.json and moves this machine's file, and ${ENV_VAR} is "${project.overlay.env}", which lays ${project.overlay.file} over croft.json`,
+        hint: `unset ${ENV_VAR} and run croft move-to-lake again; the move is made with croft.json's own settings`,
+        effect: "nothing was changed",
+      });
+    }
     refuseUnlessReady(project);
     const lp = lakeProjectOf(project);
     const s = await openSession(ctx, COMMAND);
