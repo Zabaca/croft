@@ -1,6 +1,7 @@
 // croft status [--check] (DESIGN.md §4.1, §4.2, §4.3 "status"; §5 "How commands behave while a run is
 // writing", "Versions, staleness and atomicity"; §8 "What a code change does"): the freshness and health of
-// every asset, and what is running. It never opens the warehouse, so it never waits on DuckDB: it reads the
+// every asset, and what is running. It takes no warehouse lock, so it never waits on a run (a lake project's mirror
+// is first filled from what the lake records, when that changed: history/lake-mirror.ts, D212): it reads the
 // catalog mirror and runs.sqlite (bun:sqlite, WAL, readable while DuckDB is locked), the asset files on disk,
 // and for a live run's per-step progress the end of its logs/<run>/events.ndjson.
 //
@@ -111,7 +112,8 @@ export interface StatusAsset {
   asset: string;
   kind: AssetKind | null;
   file: string | null;
-  /** "unknown": it was built, but the warehouse file is missing (DB_NOT_FOUND), so its table is gone or elsewhere. */
+  /** "unknown": it was built, but the warehouse file is missing (DB_NOT_FOUND), so its table is gone or elsewhere;
+   *  or (`unread`) a lake project's machine has never read the lake and has not built it itself. */
   status: "ok" | "failed" | "crashed" | "interrupted" | "running" | "skipped" | "never_run" | "no_asset_file" | "unknown";
   /** null when never built, or when the warehouse file is missing. */
   rows: number | null;
@@ -143,6 +145,8 @@ export interface StatusAsset {
   deleted?: true;
   /** Drift its runs of the last 7 days reported (§7), newest first, one per code and column; `at` in the project zone. */
   drift?: { code: DriftEntry["code"]; column: string | null; text: string; at: string; runId: string }[];
+  /** status "unknown" because the lake was never read here. */
+  unread?: boolean;
 }
 
 /**
@@ -597,7 +601,7 @@ async function schedulerView(root: string, now: Date, rec: SchedulingRecord, vie
  * Everything `status` shows, from files, the catalog mirror and runs.sqlite only. `resolved` passes asset files
  * already resolved (resolveAssets); otherwise they are resolved here.
  */
-export async function collectStatus(project: Project, now: Date, o: { resolved?: ResolvedProject | null; filled?: boolean } & StatusDeps = {}): Promise<ProjectState> {
+export async function collectStatus(project: Project, now: Date, o: { resolved?: ResolvedProject | null; filled?: boolean; never?: boolean } & StatusDeps = {}): Promise<ProjectState> {
   const tz = project.timezone;
   const discovery = await discoverAssets(project.root, { assetsDir: project.paths.assetsDir });
   const resolution = o.resolved !== undefined ? { resolved: o.resolved, problems: [] } : await resolveAssets(project);
@@ -650,18 +654,20 @@ export async function collectStatus(project: Project, now: Date, o: { resolved?:
       // croft delete's step (reason "deleted") dropped the whole table and its mirror entry: the asset is never built
       // again until it runs, although that step is ok. A scheduled step skipped since (held) does not change that.
       const deleted = !cat && (step?.reason === "deleted" || (!!db && deletedByCroft(db, name)));
+      // A lake that was never read may hold what this machine has no sign of (D212).
+      const unread = !!file && o.never === true && !cat && !step && !deleted;
       let status: StatusAsset["status"];
       if (!file) status = "no_asset_file";
       else if (stepStatus === "running") status = "running";
       else if (stepStatus && FAILED.has(stepStatus)) status = stepStatus as StatusAsset["status"];
       else if (stepStatus === "skipped") status = "skipped";
       else if (cat || (!deleted && (stepStatus === "ok" || stepStatus === "unchanged"))) status = missing ? "unknown" : "ok";
-      else status = "never_run";
+      else status = unread ? "unknown" : "never_run";
 
       // Staleness: nothing for a table without an asset file (no run updates it) or one being updated now.
       const view = file && kind ? staleView({ name, file: file.file, kind, def, entry: cat, catalog: catalogByName }) : null;
       let reasons: Reason[] = [];
-      if (file && status !== "running") {
+      if (file && status !== "running" && !unread) {
         reasons = view ? staleReasons(view) : cat ? [] : ["never_built"];
         // A step that committed while its mirror entry was not written yet (reconcile rewrites it) built the table.
         if (!cat && !deleted && (stepStatus === "ok" || stepStatus === "unchanged")) reasons = reasons.filter((r) => r !== "never_built");
@@ -706,6 +712,7 @@ export async function collectStatus(project: Project, now: Date, o: { resolved?:
         stale: reasons.length > 0, staleReasons: reasons, held: !!file && hold !== null && HUMAN_HOLDS.has(hold.code), edited,
       };
       if (file && hold) out.hold = { code: hold.code, reason: hold.reason };
+      if (unread) out.unread = true;
       // An allowed failure that is still the asset's latest run (runner.ts): which load its readers use, and how old.
       const used = usingLastGoodOf(step?.error);
       if (file && status === "failed" && step?.error && used) {
@@ -729,7 +736,7 @@ export async function collectStatus(project: Project, now: Date, o: { resolved?:
       return out;
     });
     const renamed = await renamedProblems(project, discovery.assets, catalog, resolved ? definitions : null);
-    const healthy = !missing && !rec.stale && !assets.some((a) => FAILED.has(a.status) || a.held || a.stale);
+    const healthy = !missing && !rec.stale && !assets.some((a) => FAILED.has(a.status) || a.held || a.stale || a.unread);
     const recentSteps = db
       ? db.listRuns({ since: new Date(now.getTime() - 7 * DAY_MS), limit: 200 }).flatMap((r) => db.stepsFor(r.id))
       : [];
@@ -952,7 +959,7 @@ export async function runStatus(ctx: Ctx, deps: StatusDeps = {}): Promise<Comman
   // A lake project shows what the lake records, whichever machine wrote it; unreachable, the mirror with a warning.
   const memory = await fillMirror(project, () => ctx.env);
   const state = await collectStatus(project, ctx.now(), {
-    home: deps.home ?? croftHome(ctx.processEnv), extensions: deps.extensions ?? { env: ctx.processEnv }, filled: memory.filled,
+    home: deps.home ?? croftHome(ctx.processEnv), extensions: deps.extensions ?? { env: ctx.processEnv }, filled: memory.filled, never: memory.never === true,
     ...(deps.scheduleView ? { scheduleView: deps.scheduleView } : {}),
   });
   if (memory.problem) state.problems.unshift(memory.problem);
@@ -1006,7 +1013,7 @@ export function statusText(a: StatusAsset, now: Date, renamed?: RenamedRow, conf
       head = "no asset file (its table is kept)";
       break;
     case "unknown":
-      head = "unknown: the warehouse file is missing";
+      head = a.unread ? "unknown: the lake was not read" : "unknown: the warehouse file is missing";
       break;
     case "skipped":
       head = "skipped";

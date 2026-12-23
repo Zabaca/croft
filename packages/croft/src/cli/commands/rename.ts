@@ -40,7 +40,7 @@ export const rename: CommandImpl<RenameData> = {
     }
     const project = ctx.project;
     // A lake project: what a rename moves, and what it may not overwrite, is what any machine built.
-    await fillMirror(project, () => ctx.env, { writes: true });
+    await fillMirror(project, () => ctx.env, { writes: true, required: true });
     const plan = await planRename(project.root, from, to, { project });
     const fault = ctx.processEnv.CROFT_FAULT;
     const result = await applyRename(project.root, plan, {

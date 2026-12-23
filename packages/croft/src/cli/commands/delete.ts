@@ -174,7 +174,7 @@ export async function openSession(ctx: Ctx, label: string): Promise<Session> {
     const rec = await reconcile({ db: runs, warehouse });
     for (const dir of rec.stagingDirs) rmSync(dir, { recursive: true, force: true });
     // A lake project: the entry a delete or restore starts from is the lake's, whichever machine wrote it.
-    await fillMirror(project, () => ctx.env, { writes: true, warehouse });
+    await fillMirror(project, () => ctx.env, { writes: true, warehouse, required: true });
     return { project, runs, warehouse, ask: tty && !ctx.json, token: dispatchOf(ctx)?.confirmToken, problems: rec.problems };
   } catch (e) {
     runs.close();

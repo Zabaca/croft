@@ -112,14 +112,25 @@ another bucket folder than `lake.bucket` names. croft never migrates a lake and 
 
 What croft knows of each table (that it is built, its rows and columns, when it was last written, the saved cursor, the
 code it was built with, how far a transform has read its inputs) is in the lake, and every machine reads it: `croft
-run`, `run --dry-run`, `status`, `context`, `describe`, `validate` and `new` take it from there, so a machine with an
-empty `.croft/` folder builds nothing that is built, and continues every cursor. Only the catalog is asked, not the
-bucket.
+run`, `run --dry-run`, `status`, `context`, `describe`, `validate`, `new`, the scheduler and `croft serve` take it from
+there, so a machine with an empty `.croft/` folder builds nothing that is built, and continues every cursor. Only the
+catalog is asked, not the bucket, and only its newest snapshot when nothing was written since the machine last read it.
 
 Run history stays on the machine that ran: `croft logs`, a run's duration, the scheduler's approvals and state, and the
 trash. So `croft status` shows a write this machine's run history does not have (another machine made it, or `.croft/`
-is new) as `2 h ago, elsewhere`, with no run id. With the
-catalog unreachable, `status` and the dry run show what this machine last saw and say so; a run fails.
+is new) as `2 h ago, elsewhere`, with no run id.
+
+With the catalog unreachable:
+
+- a run does nothing: LAKE_UNREAD (croft docs LAKE_UNREAD), after trying again as a failed step would;
+- `run --dry-run` answers LAKE_UNREAD too: it cannot tell what a run would do;
+- `status`, `context`, `describe` and `validate` show what this machine last saw, with a warning that says when that
+  was; a machine that never read the lake shows what it did not build itself as `unknown`. They give up after 5 s on an
+  address that answers nothing (a VPN that is off, a firewall); a lower PGCONNECT_TIMEOUT counts.
+
+Run the same croft version on every machine of a project: an older croft on a state folder this one filled does not
+read the lake's record of an ingest's cursor field, and its `croft validate` may report INGEST_CONFIG_CHANGED for an
+ingest another machine built.
 
 ## One writing machine
 
@@ -364,7 +375,7 @@ lake's newest snapshot) and finishes by proving it and switching, without copyin
 - A lake on one machine with no Postgres (a SQLite catalog and a folder). It exists for croft's own tests, and croft.json refuses it
   otherwise; it may be offered later as its own decision.
 
-Codes: LAKE_ATTACH_FAILED, LAKE_CATALOG_MISMATCH, LAKE_STORE_TLS, LAKE_CONNECTION_LOST, LAKE_COMMIT_UNCERTAIN, LAKE_TYPE_UNSUPPORTED, LAKE_DIRECT_READ,
+Codes: LAKE_UNREAD, LAKE_ATTACH_FAILED, LAKE_CATALOG_MISMATCH, LAKE_STORE_TLS, LAKE_CONNECTION_LOST, LAKE_COMMIT_UNCERTAIN, LAKE_TYPE_UNSUPPORTED, LAKE_DIRECT_READ,
 LAKE_UNSUPPORTED, LAKE_OTHER_WRITER, LAKE_MAINTENANCE_FAILED, LAKE_EXPIRY_OPTION, LAKE_BACKUP_FAILED,
 LAKE_BACKUP_TOOL_MISSING, LAKE_VALUES_INEXACT, MAINTAIN_NEEDS_LAKE, MOVE_NEEDS_LAKE, MOVE_BLOCKED, MOVE_LAKE_NOT_EMPTY,
 MOVE_NOT_EQUAL, MOVE_FILE_CHANGED (croft docs <CODE>), and EXTENSION_MISSING when the extension files are not on the machine and fetching is off.

@@ -208,7 +208,7 @@ export async function runContext(ctx: Ctx, deps: StatusDeps = {}): Promise<Comma
   // A lake project: what the lake records, read by the same warehouse that reads the recent schema changes below.
   const memory = await fillMirror(project, () => ctx.env, project.config.lake ? { warehouse: readOnlyWarehouse(ctx, project) } : {});
   const state = await collectStatus(project, now, {
-    home: deps.home ?? croftHome(ctx.processEnv), filled: memory.filled, ...(deps.scheduleView ? { scheduleView: deps.scheduleView } : {}),
+    home: deps.home ?? croftHome(ctx.processEnv), filled: memory.filled, never: memory.never === true, ...(deps.scheduleView ? { scheduleView: deps.scheduleView } : {}),
   });
   if (memory.problem) state.problems.unshift(memory.problem);
   const configs = await declareProjectSecrets(ctx, project, state.resolved
@@ -250,7 +250,8 @@ export async function runContext(ctx: Ctx, deps: StatusDeps = {}): Promise<Comma
     }));
 
   const warehouseProblems: Problem[] = [];
-  let recentSchemaChanges = await warehouseChanges(ctx, since, (p) => warehouseProblems.push(p));
+  // A lake that could not be read is not tried again: one attach, or none, for the command.
+  let recentSchemaChanges = project.config.lake && !memory.filled ? null : await warehouseChanges(ctx, since, (p) => warehouseProblems.push(p));
   let schemaChangesFrom: ContextData["schemaChangesFrom"] = "warehouse";
   if (recentSchemaChanges === null) {
     schemaChangesFrom = "runs";

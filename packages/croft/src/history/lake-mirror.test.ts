@@ -1,14 +1,21 @@
 // Filling the mirror from the lake (history/lake-mirror.ts, D212): a machine with an empty state folder, two machines
 // taking turns, a lake that cannot be reached and a bucket that is off. Each "machine" is a project folder of its own
 // (its own .croft) naming the same lake, with its own CROFT_MACHINE_ID, against a real Postgres and a test bucket.
+import { Database } from "bun:sqlite";
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { cpSync, existsSync, rmSync } from "node:fs";
 import { join } from "node:path";
 import { cli, cleanup, makeProject, type CliResult, writeFiles } from "../cli/commands/inspect-testkit.ts";
 import { delayProxy } from "../db/delay-proxy-testkit.ts";
-import { lakeRigReady, type LakeRig, type RigLake, startLakeRig, useLake } from "../db/lake-testkit.ts";
+import { lakeRigReady, type LakeRig, READER_LOGIN, type RigLake, startLakeRig, useLake, WRITER_LOGIN } from "../db/lake-testkit.ts";
 import { closeAllWarehouses } from "../db/warehouse.ts";
 import { PARTIAL_COMMIT } from "../load/partial.ts";
+import { ProjectEnv } from "../project/env.ts";
+import { loadProject } from "../project/root.ts";
+import { executeRun } from "../run/runner.ts";
+import type { ScheduledFailure } from "../schedule/notify.ts";
+import { projectTick } from "../schedule/tick.ts";
+import { RunsDb } from "./runs-db.ts";
 
 const ready = lakeRigReady();
 if (!ready.ready) console.warn(`[lake-mirror.test] SKIPPING the lake mirror tests: ${ready.skipReason}`);
@@ -88,6 +95,10 @@ function machine(lake: RigLake, id: string, from?: Machine): Machine {
   // A run that fails retries at once: the delays are not what these tests are about.
   return { root: p.root, stateDir: p.stateDir, env: { CROFT_EXTENSION_DIR: ready.dir, CROFT_MACHINE_ID: id, CROFT_RETRY_DELAYS: "0,0", ...lake.env } };
 }
+
+/** The lake as a machine reaches it through a proxy on `port`. */
+const through = (lake: RigLake, port: number): RigLake => ({ ...lake, block: { ...lake.block, catalog: { ...(lake.block.catalog as object), port } } });
+const latestSnapshot = (lake: RigLake) => rig.pg.sql("SELECT max(snapshot_id) FROM ducklake_snapshot", lake.db);
 
 /** The same folder on a machine that starts empty: no state folder at all. */
 const forget = (m: Machine) => rmSync(m.stateDir, { recursive: true, force: true });
@@ -240,36 +251,183 @@ describe("a lake project on a machine that starts empty", () => {
     // The same project on a machine whose reader password is out of date.
     const b = machine({ ...lake, env: { ...lake.env, LAKE_READER_PASSWORD: "out-of-date" } }, "machine-b", a);
     const planned = await croft(b, "status");
-    expect(planned.json.problems.map((p: any) => p.message)).toContainEqual(expect.stringContaining("the lake could not be read"));
+    expect(planned.json.problems.map((p: any) => p.message)).toContainEqual(expect.stringMatching(/^the lake was not read; .*password authentication failed/));
     await run(b);
     expect((await croft(b, "status")).json.data.assets.map((x: any) => x.rows)).toContain(4);
   }, 180_000);
 
-  maybe("status goes on with what it last saw when the lake cannot be reached, and says so; a run fails", async () => {
+  maybe("a run that cannot read the lake does nothing and fails: an empty state folder builds nothing again, an old one skips nothing as up to date", async () => {
+    const lake = await rig.lake();
+    const a = machine(lake, "machine-a");
+    await run(a);
+    const proxy = delayProxy(rig.pg.port);
+    const b = machine(through(lake, proxy.port), "machine-b", a);
+    await run(b);
+    // Another machine loads while B cannot see the lake: B's copy says nothing is behind.
+    writeFiles(a.root, { "files/count.txt": "12" });
+    writeFiles(b.root, { "files/count.txt": "12" });
+    await run(a, "items", "--only");
+    await closeAllWarehouses();
+    proxy.stop();
+    const before = await latestSnapshot(lake);
+
+    const shown = await croft(b, "status");
+    expect(shown.exit, shown.stdout).toBe(0);
+    expect(shown.json.data.assets.map((x: any) => [x.asset, x.rows])).toContainEqual(["items", 4]);
+    expect(shown.json.problems[0]).toMatchObject({ severity: "warning", code: "LAKE_ATTACH_FAILED", message: expect.stringMatching(/^the lake was not read; this is what this machine saw of it .* ago \(/) });
+    const dry = await croft(b, "run", "--dry-run");
+    expect([dry.exit, dry.json.data, dry.json.problems.map((p: any) => p.code)]).toEqual([2, null, ["LAKE_UNREAD"]]);
+
+    for (const state of ["old", "empty"]) {
+      if (state === "empty") {
+        forget(b);
+        // Never read here: what is built is unknown, not unbuilt.
+        const never = await croft(b, "status");
+        expect(never.json.data.assets.map((x: any) => [x.status, x.unread, x.staleReasons])).toEqual([["unknown", true, []], ["unknown", true, []], ["unknown", true, []]]);
+        expect(never.json.data.healthy).toBe(false);
+        expect((await cli(["status"], { cwd: b.root, env: b.env })).stdout).toContain("unknown: the lake was not read");
+      }
+      const failed = await croft(b, "run", "--foreground");
+      expect(failed.exit, failed.stdout).toBe(2);
+      expect(failed.json.problems.map((p: any) => p.code)).toEqual(["LAKE_ATTACH_FAILED", "LAKE_UNREAD"]);
+      expect(failed.json.problems[1].details).toEqual({ cause: "LAKE_ATTACH_FAILED" });
+      // As when an ingest's own step cannot open the lake: it failed, and what reads it was skipped.
+      expect(steps(failed).map((s) => [s.asset, s.status, s.reason]).sort()).toEqual(
+        [["item_labels", "skipped"], ["item_totals", "skipped"], ["items", "failed"]].map((x) => [...x, "the lake could not be read"]));
+      const logged = await croft(b, "logs", "--runs");
+      expect(JSON.stringify(logged.json.data)).toContain(failed.json.data.runId);
+    }
+    expect(await latestSnapshot(lake)).toBe(before);
+    // A scheduled run alerts as any failed one does.
+    const told: ScheduledFailure[] = [];
+    const env = { ...process.env, ...b.env };
+    const project = loadProject({ root: b.root, env });
+    await executeRun({
+      project, env: ProjectEnv.load(b.root, env, { settings: env }), selectors: [], argv: ["run", "--due"], trigger: "schedule", human: false,
+      retryDelaysMs: [], hooks: { notifyScheduledFailure: async (_root, f) => void told.push(f) },
+    });
+    expect(told.map((f) => f.failed.map((x) => [x.asset, x.error?.code]))).toEqual([[["items", "LAKE_ATTACH_FAILED"]]]);
+  }, 180_000);
+
+  maybe("a lake that is back within the run's retries is read before the run plans", async () => {
+    const lake = await rig.lake();
+    const a = machine(lake, "machine-a");
+    await run(a);
+    const b = machine(lake, "machine-b", a);
+    await run(b);
+    writeFiles(a.root, { "files/count.txt": "8" });
+    writeFiles(b.root, { "files/count.txt": "8" });
+    await run(a, "items", "--only");
+    const restarting = rig.pg.restart(2000);
+    await Bun.sleep(300);
+    const done = await croft({ ...b, env: { ...b.env, CROFT_RETRY_DELAYS: "4000,4000" } }, "run", "--foreground");
+    await restarting;
+    expect(done.exit, done.stdout).toBe(0);
+    // Planned from the lake: what another machine loaded is built on.
+    expect(ran(done)).toMatchObject([["item_labels", "ok"], ["item_totals", "ok"], ["items", expect.any(String)]]);
+  }, 180_000);
+
+  maybe("commands that only read give up on an address that answers nothing: one connection, a few seconds, and PGCONNECT_TIMEOUT counts", async () => {
     const lake = await rig.lake();
     const proxy = delayProxy(rig.pg.port);
-    let stopped = false;
+    const a = machine(through(lake, proxy.port), "machine-a");
+    await run(a);
+    await closeAllWarehouses();
+    proxy.stop();
+    let connections = 0;
+    const silent = Bun.listen({ hostname: "127.0.0.1", port: proxy.port, socket: { open() { connections++; }, data() {} } });
     try {
-      const a = machine({ ...lake, block: { ...lake.block, catalog: { ...(lake.block.catalog as object), port: proxy.port } } }, "machine-a");
-      await run(a);
-      await assets(a);
-      await closeAllWarehouses();
-      proxy.stop();
-      stopped = true;
-      const offline = await croft(a, "status");
-      expect(offline.exit, offline.stdout).toBe(0);
-      expect(offline.json.data.assets.map((x: any) => [x.asset, x.rows])).toContainEqual(["items", 4]);
-      const warning = offline.json.problems.find((p: any) => p.message.startsWith("the lake could not be read"));
-      expect(warning).toMatchObject({ severity: "warning", code: "LAKE_ATTACH_FAILED" });
-      expect((await croft(a, "run", "--dry-run")).exit).toBe(0);
-      // The run fails as it always has, with a record of its own and a failed step for each asset.
-      const failed = await croft(a, "run", "--foreground");
-      expect(failed.exit).not.toBe(0);
-      expect(failed.json.data.runId).toBeDefined();
-      expect(failed.json.data.steps.map((s: any) => s.status)).toContain("failed");
+      const timed = async (m: Machine, argv: string[]) => {
+        connections = 0;
+        const t = performance.now();
+        const r = await croft(m, ...argv);
+        return { r, ms: performance.now() - t, connections };
+      };
+      const first = await timed(a, ["status"]);
+      expect([first.r.exit, first.connections]).toEqual([0, 1]);
+      expect(first.r.json.problems[0].message).toContain("could not reach the lake's catalog");
+      expect(first.ms).toBeGreaterThan(4000);
+      expect(first.ms).toBeLessThan(9000);
+      const quick = { ...a, env: { ...a.env, PGCONNECT_TIMEOUT: "2" } };
+      for (const argv of [["validate"], ["run", "--dry-run"], ["context"], ["describe", "items"]]) {
+        const x = await timed(quick, argv);
+        expect([argv[0], x.connections]).toEqual([argv[0], 1]);
+        expect(x.ms).toBeLessThan(4500);
+      }
     } finally {
-      if (!stopped) proxy.stop();
+      silent.stop(true);
     }
+  }, 180_000);
+
+  maybe("asks the lake for its state and reads it only when that changed, or the catalog was replaced", async () => {
+    const lake = await rig.lake();
+    const proxy = delayProxy(rig.pg.port);
+    try {
+      const a = machine(lake, "machine-a");
+      await run(a);
+      const b = machine(through(lake, proxy.port), "machine-b", a);
+      const trips = async () => {
+        proxy.reset();
+        const shown = await assets(b);
+        await closeAllWarehouses();
+        return { trips: proxy.trips(), rows: shown.get("items")!.rows };
+      };
+      const first = await trips();
+      expect(first.trips).toBeGreaterThan(20);
+      const unchanged = await trips();
+      expect(unchanged.trips).toBeLessThan(10);
+      writeFiles(a.root, { "files/count.txt": "12" });
+      await run(a, "items", "--only");
+      expect(await trips()).toMatchObject({ rows: 12 });
+      // A run leaves its machine's copy marked as of its end: the next command reads nothing.
+      await run(b, "item_totals");
+      expect((await trips()).trips).toBeLessThan(10);
+      // The same snapshots in another table, as a restore leaves them.
+      for (const statement of [
+        "ALTER TABLE ducklake_snapshot RENAME TO ducklake_snapshot_was",
+        "CREATE TABLE ducklake_snapshot (LIKE ducklake_snapshot_was INCLUDING ALL)",
+        "INSERT INTO ducklake_snapshot SELECT * FROM ducklake_snapshot_was",
+        "DROP TABLE ducklake_snapshot_was",
+        `GRANT SELECT ON ducklake_snapshot TO ${READER_LOGIN.user}`,
+        `GRANT ALL ON ducklake_snapshot TO ${WRITER_LOGIN.user}`,
+      ]) await rig.pg.sql(statement, lake.db);
+      expect((await trips()).trips).toBeGreaterThan(20);
+    } finally {
+      proxy.stop();
+    }
+  }, 180_000);
+
+  maybe("an entry this machine stamped in the future does not beat the lake", async () => {
+    const lake = await rig.lake();
+    const a = machine(lake, "machine-a");
+    await run(a);
+    const b = machine(lake, "machine-b", a);
+    await assets(b);
+    const db = new Database(join(b.stateDir, "runs.sqlite"));
+    db.run("UPDATE catalog SET refreshed_at = '2099-01-01T00:00:00.000Z'");
+    db.close();
+    writeFiles(a.root, { "files/count.txt": "12" });
+    await run(a, "items", "--only");
+    expect((await assets(b)).get("items")!.rows).toBe(12);
+  }, 180_000);
+
+  maybe("the scheduler's tick and nothing else fills the copy it judges staleness from", async () => {
+    const lake = await rig.lake();
+    const a = machine(lake, "machine-a");
+    await run(a);
+    const b = machine(lake, "machine-b", a);
+    await assets(b);
+    writeFiles(a.root, { "files/count.txt": "12" });
+    await run(a, "items", "--only");
+    const runs = RunsDb.open(b.stateDir);
+    runs.setSetting("scheduling", { state: "on", via: "serve" });
+    runs.close();
+    const env = { ...process.env, ...b.env };
+    const project = loadProject({ root: b.root, env });
+    await projectTick({ project, env, now: new Date(), spawn: async () => {} });
+    const after = RunsDb.open(b.stateDir);
+    expect(after.catalogGet<{ rows: number }>("items")!.value.rows).toBe(12);
+    after.close();
   }, 180_000);
 
   // Last: the bucket stays off.
@@ -295,6 +453,17 @@ describe("a lake project on a machine that starts empty", () => {
 });
 
 describe("a file project", () => {
+  test("shows its own run after a run, as before: a run id, no notice and nothing from elsewhere", async () => {
+    const p = makeProject({ files: FILES });
+    const done = await cli(["run", "--foreground", "--json"], { cwd: p.root });
+    expect(done.exit, done.stdout).toBe(0);
+    const r = await cli(["status", "--json"], { cwd: p.root });
+    expect([r.exit, r.json.problems, r.json.data.healthy]).toEqual([0, [], true]);
+    for (const a of r.json.data.assets) {
+      expect([a.status, a.stale, a.lastRun.runId, a.lastRun.elsewhere, a.unread]).toEqual(["ok", false, done.json.data.runId, undefined, undefined]);
+    }
+  }, 120_000);
+
   test("reads nothing new: status creates no run history and says what it did", async () => {
     const p = makeProject({ files: FILES });
     const r = await cli(["status", "--json"], { cwd: p.root });

@@ -119,6 +119,7 @@ export const CODES = {
   EXTENSION_FETCH_FAILED: { category: "environment", severity: "error", exit: 2 },
   EXTENSION_LOAD_FAILED: { category: "environment", severity: "error", exit: 2 },
   LAKE_ATTACH_FAILED: { category: "environment", severity: "error", exit: 2 },
+  LAKE_UNREAD: { category: "environment", severity: "error", exit: 2 },
   LAKE_CATALOG_MISMATCH: { category: "environment", severity: "error", exit: 2 },
   LAKE_BACKUP_TOOL_MISSING: { category: "environment", severity: "error", exit: 2 },
   LAKE_STORE_TLS: { category: "environment", severity: "error", exit: 2 },

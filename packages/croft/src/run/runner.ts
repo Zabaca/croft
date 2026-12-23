@@ -100,6 +100,7 @@ import { outsideCapture, setOutputRedactor } from "../core/output.ts";
 import { formatInstant, now as clockNow } from "../core/time.ts";
 import { assessCopyPolicy, type CloneProbe, copyCostlyProblem, type ProbeOptions, type ThresholdOption } from "../db/copy-policy.ts";
 import { refreshReadCopy } from "../db/readcopy.ts";
+import { fillMirror } from "../history/lake-mirror.ts";
 import { planWaits, scheduleHeld, secretsCommandHeld, secretsCommandUnapproved } from "../schedule/due.ts";
 import { notifyScheduledFailure, type ScheduledFailure } from "../schedule/notify.ts";
 import { discoverAssets } from "../project/discover.ts";
@@ -194,6 +195,8 @@ export interface RunnerOptions {
   human?: boolean;
   from?: string;
   allowShrink?: boolean;
+  /** Makes the plan, in place of the planner: croft run's, which needs the mirror a lake project fills first (D212). */
+  planner?: () => Promise<RunPlan>;
   /** --rebuild: the named assets are built from scratch (run/plan.ts PlannedStep.rebuild, run/rebuild.ts). */
   rebuild?: boolean;
   /** --only (skip downstream) and --upstream (refresh stale inputs first): handed to the planner. */
@@ -622,7 +625,8 @@ async function afterRun(o: RunnerOptions, out: RunOutcome): Promise<void> {
   // A lake keeps itself short (D150): a pass runs here when the last one is old enough. It never fails the run; a pass that fails is kept
   // for croft status and croft doctor. It comes last, so the run's own result and its notification never wait for it.
   const maintain = async () => {
-    if (!o.project.config.lake) return;
+    // A lake the run could not read is not attached again for its maintenance.
+    if (!o.project.config.lake || out.problems.some((p) => p.code === "LAKE_UNREAD")) return;
     const now = (o.now ?? clockNow)();
     await quietly(async () => {
       if (o.hooks?.maintainLake) return o.hooks.maintainLake(o.project, o.env, now);
@@ -652,6 +656,90 @@ async function afterRun(o: RunnerOptions, out: RunOutcome): Promise<void> {
   await maintain();
 }
 
+/**
+ * Fill the mirror from the lake through the run's own warehouse, trying again as a failed step would when trying can
+ * help (a catalog that restarts). Returns why it could not be read, or null.
+ */
+async function readTheLake(o: RunnerOptions, warehouse: DuckWarehouse, events: EventLog | undefined, redact: <T>(v: T) => T): Promise<CroftError | null> {
+  const delays = o.noWait ? [] : o.retryDelaysMs ?? RETRY_DELAYS_MS;
+  for (let attempt = 0; ; attempt++) {
+    try {
+      await fillMirror(o.project, () => o.env, { writes: true, warehouse, required: true, always: true });
+      return null;
+    } catch (e) {
+      const err = croftError(e);
+      if (!err) throw e;
+      const delay = delays[attempt];
+      if (!err.problem.retryable || delay === undefined) return err;
+      const event: RunEvent = { type: "retry", asset: "the lake", code: err.code, nextRetryAt: formatInstant(new Date(Date.now() + delay), o.project.timezone) };
+      if (events) events.emit(event);
+      else if (o.onEvent) {
+        const full = redact({ ...event, at: new Date().toISOString() });
+        outsideCapture(() => o.onEvent!(jsonLine(full), full));
+      }
+      await sleep(delay, undefined, o.signal ? { signal: o.signal } : {}).catch(() => {});
+      if (o.signal?.aborted) throw croftError(o.signal.reason) ?? interruptedError();
+    }
+  }
+}
+
+/** The assets a run was asked for, from the files alone (a run that could not plan has nothing else), and which of
+ *  them it records as failed: the ingests, as when their step cannot open the lake, with what reads them skipped; all
+ *  of them when none is an ingest. */
+async function askedFor(project: Project, selectors: readonly string[]): Promise<{ name: string; failed: boolean }[]> {
+  const { sniffKind } = await import("../project/resolve.ts");
+  const found = (await discoverAssets(project.root, { assetsDir: project.paths.assetsDir })).assets;
+  const globs = selectors.map((s) => new Bun.Glob(s.replace(/^\+|\+$/g, "")));
+  const asked = selectors.length === 0 ? found : found.filter((a) => globs.some((g) => g.match(a.name)));
+  const ingests = new Set(asked.filter((a) => sniffKind(a) === "ingest").map((a) => a.name));
+  return asked.map((a) => ({ name: a.name, failed: ingests.size === 0 || ingests.has(a.name) }));
+}
+
+/** A run of a lake project that could not read the lake: its record, a step for each asset it was asked for (the
+ *  failed ones are what status shows, what the scheduler waits on before it tries again and what it notifies), and
+ *  nothing else. */
+async function ranNothing(o: RunnerOptions, runs: RunsDb, why: CroftError, events: EventLog | undefined, redact: <T>(v: T) => T): Promise<RunOutcome> {
+  const { project } = o;
+  const asked = await askedFor(project, o.selectors);
+  const run = runs.createRun({
+    ...(o.runId ? { id: o.runId } : {}), trigger: o.trigger ?? "manual", human: o.human ?? true, argv: [...o.argv], timeZone: project.timezone,
+  });
+  const runId = run.id;
+  const log = events ?? new EventLog(project.paths.stateDir, runId, o.onEvent, redact);
+  const cause: Problem = { ...why.problem, severity: "error", runId };
+  const unread: Problem = {
+    ...new CroftError("LAKE_UNREAD", {
+      message: "croft could not read what the lake records, so it ran nothing",
+      hint: cause.hint ?? "fix the other error of this run, then run it again", ...(cause.fix ? { fix: cause.fix } : {}),
+      retryable: cause.retryable === true, details: { cause: cause.code },
+    }).problem,
+    runId,
+  };
+  const reason = "the lake could not be read";
+  const steps: StepResult[] = asked.map(({ name: asset, failed }) => {
+    const attempt = failed ? 1 : 0;
+    const error: Problem = { ...cause, asset };
+    runs.startStep({ runId, asset, attempt, reason });
+    runs.finishStep(runId, asset, attempt, failed ? { status: "failed", error: redact(jsonSafe(error)) } : { status: "skipped", reason });
+    const result: StepResult = {
+      asset, status: failed ? "failed" : "skipped", reason, behavior: "", attempt, maxAttempts: 1, rows: emptyRows(getCatalog(runs, asset)?.rows ?? 0),
+      schemaChanges: [], checks: [], logsCommand: failed ? `croft logs ${asset} --failed` : `croft logs ${asset}`, durationMs: 0,
+      ...(failed ? { error } : { skippedBecause: reason }),
+    };
+    log.emit({ type: "step", runId, asset, attempt, status: result.status, result });
+    return result;
+  });
+  const problems = [cause, unread];
+  const summary: RunSummary = jsonSafe({
+    data: { runId, status: "failed" as const, steps, durationMs: 0 },
+    problems, next: nextSteps(steps, problems, new Map()), exit: exitCodeFor(problems), ok: false,
+  });
+  const stored = redact(summary);
+  runs.finishRun(runId, "failed", stored);
+  log.emit({ type: "run", runId, status: "failed", exit: summary.exit });
+  return stored;
+}
+
 async function runSteps(o: RunnerOptions): Promise<RunOutcome> {
   const { project, env } = o;
   const paths = project.paths;
@@ -663,6 +751,8 @@ async function runSteps(o: RunnerOptions): Promise<RunOutcome> {
   const clock = o.now ?? (() => clockNow());
   const runs = RunsDb.open(paths.stateDir, { now: clock });
   let warehouse: DuckWarehouse | undefined;
+  /** A lake project, once the run has read what the lake records. */
+  let lakeRead = false;
   const redact = <T>(v: T): T => redactValue(v, env);
   // Where the run's events go. A detached run's id is known before the run exists, so its first lock wait (reconcile
   // opens the file) already reaches its events.ndjson, which its parent follows; a run in this process without an
@@ -687,15 +777,6 @@ async function runSteps(o: RunnerOptions): Promise<RunOutcome> {
     let rec: Awaited<ReturnType<typeof reconcile>>;
     let fromSkips: Map<string, string>;
     try {
-      // --only and --upstream are the planner's; they go through as they are (plan.ts PlanInput).
-      const narrowing = { ...(o.only ? { only: true } : {}), ...(o.upstream ? { upstream: true } : {}), ...(o.rebuild ? { rebuild: true } : {}) };
-      // A run by hand holds an asset inside a known wait (D105); a scheduled run is handed the plan with its own holds.
-      plan = o.plan ?? await planRun({
-        root: project.root, timezone: project.timezone, selectors: o.selectors, cursorTypes: cursorTypes(runs), ...narrowing,
-        ...(scheduled ? {} : { waits: planWaits(runs, project, clock()) }),
-      });
-      checkRunFlags(plan, o);
-      plan = await withProjectChecks(plan, project, env);
       // No file-ingest directories in the sandbox: extractFiles snapshots every file into the state folder, and
       // the write reads only those snapshots (a `file: "*.csv"` ingest would otherwise open the whole root).
       warehouse = openWarehouse({
@@ -711,6 +792,22 @@ async function runSteps(o: RunnerOptions): Promise<RunOutcome> {
         },
         onWait: onLockWait,
       });
+      // A lake project reads what the lake records before anything is decided from the mirror (D212), through the
+      // warehouse the run writes with. One that cannot read it does nothing.
+      if (project.config.lake) {
+        const why = await readTheLake(o, warehouse, eventLog, redact);
+        if (why) return await ranNothing(o, runs, why, eventLog, redact);
+        lakeRead = true;
+      }
+      // --only and --upstream are the planner's; they go through as they are (plan.ts PlanInput).
+      const narrowing = { ...(o.only ? { only: true } : {}), ...(o.upstream ? { upstream: true } : {}), ...(o.rebuild ? { rebuild: true } : {}) };
+      // A run by hand holds an asset inside a known wait (D105); a scheduled run is handed the plan with its own holds.
+      plan = o.plan ?? (o.planner ? await o.planner() : await planRun({
+        root: project.root, timezone: project.timezone, selectors: o.selectors, cursorTypes: cursorTypes(runs), ...narrowing,
+        ...(scheduled ? {} : { waits: planWaits(runs, project, clock()) }),
+      }));
+      checkRunFlags(plan, o);
+      plan = await withProjectChecks(plan, project, env);
       rec = await reconcile({ db: runs, warehouse });
       for (const dir of rec.stagingDirs) rmSync(dir, { recursive: true, force: true });
       pruneStaging(paths.stateDir, runs);
@@ -1296,6 +1393,8 @@ async function runSteps(o: RunnerOptions): Promise<RunOutcome> {
       runs.unregisterWaiter();
     }
   } finally {
+    // What this run wrote, and any other machine meanwhile, so that the next command need not read it again.
+    if (lakeRead && warehouse) await fillMirror(project, () => env, { writes: true, warehouse }).catch(() => {});
     // A run refused before it existed may have waited for the file too.
     try {
       runs.unregisterWaiter();

@@ -30,7 +30,7 @@
 //
 // serve.json (<state>/serve.json, mode 0600) is how apps and croft itself find a running server; it is written
 // here too, atomically, and never over a live server's record.
-import { closeSync, fchmodSync, fsyncSync, linkSync, openSync, readFileSync, renameSync, rmSync, writeSync } from "node:fs";
+import { closeSync, existsSync, fchmodSync, fsyncSync, linkSync, openSync, readFileSync, renameSync, rmSync, writeSync } from "node:fs";
 import { isIP } from "node:net";
 import { networkInterfaces } from "node:os";
 import { join } from "node:path";
@@ -41,8 +41,11 @@ import { buildEnvelope, type Next, redactProblem } from "../cli/render.ts";
 import { collectStatus, type StatusData, statusNext } from "../cli/commands/status.ts";
 import { CROFT_VERSION } from "../cli/version.ts";
 import { now } from "../core/time.ts";
+import type { MirrorFill } from "../history/lake-mirror.ts";
+import { RUNS_DB_FILE, RunsDb } from "../history/runs-db.ts";
+import { fillUnattended } from "../schedule/tick.ts";
 import { didYouMean } from "../project/suggest.ts";
-import { loadProject } from "../project/root.ts";
+import { loadProject, type Project } from "../project/root.ts";
 import { liveServer, type ServeRecord } from "../read/locate.ts";
 import { DEFAULT_LIMIT, tooManyRows } from "../read/wire.ts";
 import {
@@ -249,6 +252,9 @@ const ROUTES: Record<string, { route: Route; method: "GET" | "POST" }> = {
 };
 const QUERY_KEYS = ["sql", "params", "limit"];
 
+/** How often GET /status asks a lake for what it records. */
+const LAKE_STATUS_EVERY_MS = 60_000;
+
 class Handler {
   /** Bytes of /query bodies being read or waiting for the engine (Content-Length, or maxBody when unknown). */
   private pendingBody = 0;
@@ -440,11 +446,36 @@ class Handler {
     return { url: this.o.url(), pid: process.pid, host: b.host, port: b.port, version: CROFT_VERSION, startedAt: this.o.startedAt, engine: this.o.engine.status() };
   }
 
+  /** A lake project's mirror, filled at most once a minute: GET /status may be polled, and a server on a machine
+   *  that only reads would otherwise show what was built as it was when it last ran something. */
+  private lakeRead: { at: number; fill: Promise<MirrorFill> } | undefined;
+
+  private memory(project: Project): Promise<MirrorFill> {
+    if (!project.config.lake) return Promise.resolve({ filled: false });
+    if (!this.lakeRead || Date.now() - this.lakeRead.at >= LAKE_STATUS_EVERY_MS) {
+      const fill = (async () => {
+        const stateDir = project.paths.stateDir;
+        const runs = existsSync(join(stateDir, RUNS_DB_FILE)) ? RunsDb.open(stateDir) : null;
+        try {
+          return await fillUnattended(project, runs, process.env);
+        } finally {
+          runs?.close();
+        }
+      })();
+      fill.catch(() => { this.lakeRead = undefined; });
+      this.lakeRead = { at: Date.now(), fill };
+    }
+    return this.lakeRead.fill;
+  }
+
   /** GET /status: `croft status --json`'s envelope, built from files and runs.sqlite without importing asset code. */
   private async status(started: number, cors: Record<string, string>): Promise<Response> {
     let state: Awaited<ReturnType<typeof collectStatus>>;
     try {
-      state = await collectStatus(loadProject({ root: this.o.root }), now(), { resolved: null });
+      const project = loadProject({ root: this.o.root });
+      const memory = await this.memory(project);
+      state = await collectStatus(project, now(), { resolved: null, filled: memory.filled, never: memory.never === true });
+      if (memory.problem) state.problems.unshift(memory.problem);
     } catch (e) {
       if (!(e instanceof CroftError)) throw e;
       return this.problemResponse("status", e, started, cors);

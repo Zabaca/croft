@@ -347,6 +347,7 @@ function secretsPage(): string {
     "  (run, preview, query, status, describe, context, validate, new, doctor, delete, restore, rename, maintain,",
     "  backup, schedule status, serve and the scheduler's runs). It runs at most once per croft command, and not at",
     "  all when the shell and .env set every name. logs, the edit hook (validate --hook) and the rest never run it.",
+    "  The scheduler's tick and croft serve's GET /status run it for this only once a person has run an asset with it.",
     "- It is a list: the program, then each argument. No shell runs it, so there is no ~, $VAR, quoting or pipe.",
     "  It starts in the project folder, gets no input and no terminal, has 60 s, and gets croft's environment",
     "  (not .env). stdout is read as .env text; stderr is quoted, redacted, when it fails.",

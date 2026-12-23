@@ -2,7 +2,7 @@
 // §8 "Backfills"): what a run would do and why, without running anything.
 //
 // It plans exactly as the run does (run/plan.ts, the runner's checkRunFlags), then adds what the run line
-// shows, from runs.sqlite alone. It never opens the warehouse, so it never waits on a run that is writing:
+// shows, from runs.sqlite alone. It takes no warehouse lock, so it never waits on a run that is writing:
 //
 //   windows         a cursor ingest's `since`: the saved cursor in the catalog mirror minus the lookback, or
 //                   --from converted to the cursor's type, echoed as an instant with the project offset
@@ -36,6 +36,9 @@
 //
 // Nothing is created: without runs.sqlite the project has never run, and everything is "never built". A dry
 // run never issues a confirmation token.
+//
+// A lake project reads what the lake records first (history/lake-mirror.ts, D212), and a dry run that cannot says
+// it cannot tell (LAKE_UNREAD).
 import { existsSync } from "node:fs";
 import { join } from "node:path";
 import { CroftError } from "../core/errors.ts";
@@ -127,13 +130,23 @@ function readHistory(project: Project, now: Date): History {
   }
 }
 
+/** LAKE_UNREAD for a dry run: an empty or old mirror would answer "nothing to do", or "build everything", and be
+ *  wrong. */
+function cannotTell(why: Problem): CroftError {
+  return new CroftError("LAKE_UNREAD", {
+    message: `croft cannot tell what a run would do: ${why.message}`, hint: why.hint ?? "fix what stops the lake being read, then run this again",
+    ...(why.fix ? { fix: why.fix } : {}), retryable: why.retryable === true, details: { cause: why.code },
+  });
+}
+
 /** Plan the run as `croft run` would, and describe it. Throws what the run would refuse with before it starts
  *  (USAGE_ERROR, BACKFILL_UNSUPPORTED, BACKFILL_WOULD_DUPLICATE, CURSOR_TYPE_MISMATCH for an asset named exactly). */
 export async function dryRun(i: DryRunInput): Promise<DryRunOutcome> {
   const { project } = i;
   const now = i.now ?? clockNow();
-  // A lake project: what any machine built, before the mirror is read. An unreachable lake is a warning.
+  // A lake project: what any machine built, before the mirror is read. Without it, what a run would do cannot be told.
   const memory = await fillMirror(project, () => i.env ?? ProjectEnv.load(project.root));
+  if (project.config.lake && !memory.filled) throw cannotTell(memory.problem!);
   const history = readHistory(project, now);
   const entries = new Map(history.catalog.map((c) => [c.asset, c]));
   const planned = await planRun({
@@ -151,7 +164,7 @@ export async function dryRun(i: DryRunInput): Promise<DryRunOutcome> {
   // (UNKNOWN_TABLE with a did-you-mean edit fix).
   const plan = await withProjectChecks(planned, project);
   const steps: DryRunStep[] = [];
-  const problems: Problem[] = [...(memory.problem ? [memory.problem] : []), ...plan.problems];
+  const problems: Problem[] = [...plan.problems];
   /** Steps that would fail before they run, or are skipped because an input would: the runner skips what reads
    *  them. (A step skipped for --from does not block its readers: they read its table as it is.) */
   const blocked = new Map<string, string>();

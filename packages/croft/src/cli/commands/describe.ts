@@ -719,18 +719,22 @@ export const describe: CommandImpl<DescribeData> = {
     let wh: WarehouseAsset | null = null;
     let source: DescribeData["source"] = "none";
     const next: { command: string; reason: string }[] = [];
-    try {
-      const once = onceColumnsOf(resolved?.assets.find((a) => a.name === name));
-      wh = await readOnlyWarehouse(ctx, project).read((db) => readWarehouseAsset(db, name, { samples: 3, inputs, lookups: [...lookups], ...(once ? { once } : {}) }),
-        { purpose: `describe ${name}`, waitMs: DESCRIBE_TIMING.busyWaitMs });
-      source = "warehouse";
-    } catch (e) {
-      if (isBusy(e)) {
-        const holder = e.problem.details?.holder as LockHolder | undefined;
-        ctx.render.progress(`the warehouse is busy${holder ? ` (${holderText(holder)})` : ""}; showing the catalog copy without samples`);
-        next.push({ command: `croft describe ${name}`, reason: "again when the run has finished, for samples and recent writes" });
-        source = catalog ? "catalog" : "none";
-      } else if (!(e instanceof CroftError && e.code === "DB_NOT_FOUND")) throw e;
+    // A lake that could not be read is not tried again: the mirror is what there is.
+    if (project.config.lake && !memory.filled) source = catalog ? "catalog" : "none";
+    else {
+      try {
+        const once = onceColumnsOf(resolved?.assets.find((a) => a.name === name));
+        wh = await readOnlyWarehouse(ctx, project).read((db) => readWarehouseAsset(db, name, { samples: 3, inputs, lookups: [...lookups], ...(once ? { once } : {}) }),
+          { purpose: `describe ${name}`, waitMs: DESCRIBE_TIMING.busyWaitMs });
+        source = "warehouse";
+      } catch (e) {
+        if (isBusy(e)) {
+          const holder = e.problem.details?.holder as LockHolder | undefined;
+          ctx.render.progress(`the warehouse is busy${holder ? ` (${holderText(holder)})` : ""}; showing the catalog copy without samples`);
+          next.push({ command: `croft describe ${name}`, reason: "again when the run has finished, for samples and recent writes" });
+          source = catalog ? "catalog" : "none";
+        } else if (!(e instanceof CroftError && e.code === "DB_NOT_FOUND")) throw e;
+      }
     }
     // Known from the file, the mirror, or (with neither, e.g. runs.sqlite deleted) the warehouse's own state.
     if (!found && !catalog && !wh?.state && !wh?.tableExists) throw unknown();
@@ -811,7 +815,8 @@ export const describe: CommandImpl<DescribeData> = {
     return { data, problems, next };
   },
   human(result, ctx) {
-    return formatDescribe(result.data, ctx.project.timezone, ctx.render.style.bold, ctx.now());
+    const unread = result.problems.some((p) => p.details?.unread === true);
+    return formatDescribe(result.data, ctx.project.timezone, ctx.render.style.bold, ctx.now(), unread);
   },
 };
 
@@ -910,7 +915,7 @@ function scheduleText(s: DescribeSchedule, tz: string, now: Date): string {
   return parts.join(" · ");
 }
 
-export function formatDescribe(d: DescribeData, tz: string, bold: (s: string) => string = (s) => s, now: Date = new Date()): string {
+export function formatDescribe(d: DescribeData, tz: string, bold: (s: string) => string = (s) => s, now: Date = new Date(), unread = false): string {
   const label = (s: string) => bold(s.padEnd(10));
   const lines = [[d.asset, d.kind ?? "unknown kind", d.file ?? "(no asset file)", nextWords(d.next, tz, now)].join(" · ")];
   if (d.description) lines.push(`${label("About")} ${d.description}`);
@@ -921,11 +926,11 @@ export function formatDescribe(d: DescribeData, tz: string, bold: (s: string) =>
   if (d.reads.length) lines.push(`${label("Reads")} ${d.reads.join(", ")}`);
   if (d.readBy.length) lines.push(`${label("Read by")} ${d.readBy.join(", ")}`);
   if (d.rows === null && d.columns.length === 0) {
-    lines.push(`${label("Table")} not built yet`);
+    lines.push(`${label("Table")} ${unread ? "unknown: the lake was not read" : "not built yet"}`);
   } else {
     const w = d.recentWrites[0];
     const last = w ? ` · last write ${w.at} (+${formatCount(w.added ?? 0)} added, ${formatCount(w.updated ?? 0)} updated)` : "";
-    const from = d.source === "catalog" ? ` · from the catalog${d.catalogRefreshedAt ? ` of ${d.catalogRefreshedAt}` : ""} (warehouse busy)` : "";
+    const from = d.source === "catalog" ? ` · from the catalog${d.catalogRefreshedAt ? ` of ${d.catalogRefreshedAt}` : ""} (${unread ? "the lake was not read" : "warehouse busy"})` : "";
     lines.push(`${label("Table")} ${d.rows === null ? "?" : formatCount(d.rows)} rows · ${d.columns.filter((c) => c.name !== "_loaded_at").length} columns${last}${from}`);
     if (d.columns.length) lines.push(`${label("Columns")} ${columnsText(d.columns)}`);
   }

@@ -193,7 +193,7 @@ export async function runPreview(i: PreviewInput): Promise<PreviewOutcome> {
   setOutputRedactor((t) => env.redact(t));
   const stateDir = project.paths.stateDir;
   // A lake project: the plan and the diff start from what any machine built (history/lake-mirror.ts).
-  await fillMirror(project, () => env);
+  await fillMirror(project, () => env, { required: true });
   const mirror = readMirror(stateDir);
   // Every asset's secrets are hidden in samples, and a transform input that names no asset fails its step, as in
   // a run (runner.ts withProjectChecks).

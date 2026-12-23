@@ -14,7 +14,8 @@
 // 4. Write the file (and a file ingest's folder under files/), then next[]: `croft secrets` while a secret the
 //    template reads is missing (the user adds it; the agent never reads .env), else `croft preview <name>`.
 //
-// It never opens the warehouse: the catalog mirror (runs.sqlite) says which tables exist.
+// It takes no warehouse lock: the catalog mirror (runs.sqlite) says which tables exist, filled from the lake first
+// in a lake project (D212).
 import { existsSync, mkdirSync, readdirSync, statSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import {

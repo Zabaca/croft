@@ -1139,6 +1139,9 @@
             ],
             "additionalProperties": false
           }
+        },
+        "unread": {
+          "type": "boolean"
         }
       },
       "required": [

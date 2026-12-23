@@ -12,65 +12,133 @@
 // record.
 //
 // A caller places the call, after whatever it must do first and before it plans; nothing reading the mirror fills it.
-// It never fails the command: a lake that cannot be read is a warning, and a command that needs the lake opens it next
-// and fails there as it always has (a run with its record and a failed step for each asset).
+// What a lake that cannot be read means is the caller's (FillOptions.required): a command that decides what to do from
+// the mirror (a run, a delete, a rename, a preview) fails, and one that only shows it goes on with what this machine
+// last saw, and says how old that is.
+//
+// A Postgres lake is first asked which state it is in (lake-mark.ts), for the price of a connection: when nothing was
+// written since the last fill, there is nothing to read; and when nothing answers, a command that only reads gives up
+// in seconds instead of waiting on an attach.
 //
 // Commands that must load without the DuckDB binding import this file, so the catalog (and DuckDB with it) is
-// imported only once a project is known to have a lake.
+// imported only when the lake is to be read.
 import { existsSync } from "node:fs";
 import { join } from "node:path";
 import { CroftError } from "../core/errors.ts";
-import { parseInstant } from "../core/time.ts";
+import { parseInstant, spanText } from "../core/time.ts";
 import type { Problem, Sql } from "../core/types.ts";
 import type { DuckWarehouse } from "../db/warehouse.ts";
 import type { ProjectEnv } from "../project/env.ts";
 import type { Project } from "../project/root.ts";
 import type { CatalogAsset } from "./catalog.ts";
-import { RUNS_DB_FILE, RunsDb } from "./runs-db.ts";
+import { probeLake } from "./lake-mark.ts";
+import { type CatalogEntry, RUNS_DB_FILE, RunsDb } from "./runs-db.ts";
+
+/** runs.sqlite's record of the last fill (RunsDb setting): when, and the state of the lake it was filled from. */
+const FILLED_SETTING = "lake.filled";
+interface Filled { at: string; mark: string | null }
 
 export interface MirrorFill {
   /** Whether the mirror now says what the lake said a moment ago. False in a file project, and when the lake could
    *  not be read. */
   filled: boolean;
-  /** Why the lake could not be read, as a warning: the mirror is what this machine last saw. */
+  /** Why the lake could not be read, as a warning (`details.unread`): the mirror is what this machine last saw. */
   problem?: Problem;
+  /** The lake could not be read and this machine never has: what the mirror lacks is unknown, not unbuilt. */
+  never?: boolean;
 }
 
 export interface FillOptions {
-  /** The command writes the warehouse (a run, a rename): where the reader's login does not work, it reads with the
-   *  writer's, which the command needs anyway. */
+  /** The command writes the warehouse (a run, a rename): it asks with the writer's login, and where the reader's does
+   *  not work it reads with the writer's, which the command needs anyway. */
   writes?: boolean;
   /** A warehouse the command has open already, so that the lake is attached once. It is left open. */
   warehouse?: DuckWarehouse;
+  /** The command decides what to do from the mirror: a lake that cannot be read is its error, thrown. */
+  required?: boolean;
+  /** Read the lake even when nothing was written since the last fill (a run, which opens it either way, and must not
+   *  plan before it has). */
+  always?: boolean;
 }
 
 export async function fillMirror(project: Project, env: () => ProjectEnv, o: FillOptions = {}): Promise<MirrorFill> {
   if (!project.config.lake) return { filled: false };
   const stateDir = project.paths.stateDir;
-  // Entries written after this moment (a run of this machine, meanwhile) are newer than what is about to be read.
-  const startedAt = new Date().toISOString();
-  const catalog = await import("./catalog.ts");
+  let before: Before = { rows: new Map(), filled: null };
   try {
+    // What the mirror says before the lake is read: an entry that changes meanwhile (a run of this machine) is newer
+    // than what was read.
+    before = mirrorNow(stateDir);
+    const probe = await probeLake(project, env(), o.writes ? "write" : "read");
+    const mark = probe.kind === "mark" ? probe.mark : null;
+    if (mark !== null && !o.always && before.filled?.mark === mark) {
+      noteFilled(stateDir, mark);
+      return { filled: true };
+    }
+    if (probe.kind === "unreached" && !o.required) return unread(probe.error.problem, before.filled);
+    const catalog = await import("./catalog.ts");
     let entries: CatalogAsset[];
     try {
-      entries = await readLake(catalog, project, env, o.warehouse ?? "read");
+      entries = await readLake(catalog, project, env, o.warehouse ?? "read", o.required === true);
     } catch (e) {
       // A command that writes needs no reader login: a machine that only ever writes may have none, or a stale one.
       if (!(o.writes && !o.warehouse && e instanceof CroftError)) throw e;
-      entries = await readLake(catalog, project, env, "write");
+      entries = await readLake(catalog, project, env, "write", o.required === true);
     }
-    apply(catalog, stateDir, entries, startedAt);
+    apply(catalog, stateDir, entries, before.rows, mark);
     return { filled: true };
   } catch (e) {
-    if (!(e instanceof CroftError)) throw e;
-    return { filled: false, problem: staleProblem(e.problem) };
+    if (o.required) throw e;
+    if (e instanceof CroftError) return unread(e.problem, before.filled);
+    // A state folder that cannot be written (read-only, another user's): the command shows what it can.
+    if ((e as { name?: unknown } | null)?.name !== "SQLiteError") throw e;
+    return unread(new CroftError("LAKE_UNREAD", {
+      message: `what the lake records could not be kept in ${stateDir}: ${(e as Error).message}`,
+      hint: "check that the state folder can be written by this user",
+    }).problem, before.filled);
   }
+}
+
+interface Before { rows: Map<string, string>; filled: Filled | null }
+
+function mirrorNow(stateDir: string): Before {
+  if (!existsSync(join(stateDir, RUNS_DB_FILE))) return { rows: new Map(), filled: null };
+  const db = RunsDb.open(stateDir);
+  try {
+    return { rows: new Map(db.catalogAll().map((row) => [row.asset, JSON.stringify(row)])), filled: db.getSetting<Filled>(FILLED_SETTING) };
+  } finally {
+    db.close();
+  }
+}
+
+/** Nothing was written since the last fill: the mirror is as current now. */
+function noteFilled(stateDir: string, mark: string): void {
+  const db = RunsDb.open(stateDir);
+  try {
+    db.setSetting(FILLED_SETTING, { at: new Date().toISOString(), mark } satisfies Filled);
+  } finally {
+    db.close();
+  }
+}
+
+/** The lake's own error as the warning of a command that went on without it: the code says what is wrong, the message
+ *  in one line that the lake was not read and how old what is shown is. */
+function unread(p: Problem, filled: Filled | null): MirrorFill {
+  const why = p.message.split("\n")[0]!.slice(0, 300);
+  const age = filled
+    ? `this is what this machine saw of it ${spanText(Math.max(0, Date.now() - Date.parse(filled.at)))} ago (${filled.at})`
+    : "this machine has never read it, so what was built elsewhere is unknown";
+  return {
+    filled: false, ...(filled ? {} : { never: true }),
+    problem: { ...p, severity: "warning", message: `the lake was not read; ${age}: ${why}`, details: { ...p.details, unread: true } },
+  };
 }
 
 type Catalog = typeof import("./catalog.ts");
 
 /** The entries the lake records, [] when nothing has written the lake yet. */
-async function readLake(catalog: Catalog, project: Project, env: () => ProjectEnv, from: DuckWarehouse | "read" | "write"): Promise<CatalogAsset[]> {
+async function readLake(catalog: Catalog, project: Project, env: () => ProjectEnv, from: DuckWarehouse | "read" | "write",
+  required: boolean): Promise<CatalogAsset[]> {
   const body = async (sql: Sql) => {
     const entries = await catalog.readLakeEntries(sql);
     await addPendingWrites(catalog, sql, entries);
@@ -85,6 +153,8 @@ async function readLake(catalog: Catalog, project: Project, env: () => ProjectEn
       // A lake has no file: the path only tells warehouses of one process apart, and this one is its own.
       path: join(project.paths.stateDir, `lake-mirror-${from}`), mode: from === "read" ? "read_only" : "read_write",
       timezone: project.timezone, root: project.root, stateDir: project.paths.stateDir, ...lakeOption(project, env()), isTTY: false, register: false,
+      // A command that only shows the mirror attaches once: it has something to show without the lake.
+      ...(required ? {} : { connectRetries: 0 }),
     });
     try {
       return await warehouse.read(body, read);
@@ -120,26 +190,31 @@ async function addPendingWrites(catalog: Catalog, sql: Sql, entries: CatalogAsse
   for (const name of behind) byName.get(name)!.lake!.writes = writes.get(name) ?? [];
 }
 
-/** Make the mirror say what `entries` say, in one transaction of runs.sqlite. */
-function apply({ allCatalog, getCatalog, putCatalog }: Catalog, stateDir: string, entries: readonly CatalogAsset[], startedAt: string): void {
+/** Make the mirror say what `entries` say, in one transaction of runs.sqlite. `before`: the mirror as it was when the
+ *  lake was about to be read; an entry that changed since is left as it is. */
+function apply({ allCatalog, getCatalog, putCatalog }: Catalog, stateDir: string, entries: readonly CatalogAsset[],
+  before: ReadonlyMap<string, string>, mark: string | null): void {
   // A read-only command in a project with no history and an empty lake creates nothing.
   if (entries.length === 0 && !existsSync(join(stateDir, RUNS_DB_FILE))) return;
   const db = RunsDb.open(stateDir);
   try {
     db.transaction(() => {
-      const there = new Map(db.catalogAll<CatalogAsset>().map((e) => [e.asset, e]));
+      const there = new Map<string, CatalogEntry>(db.catalogAll().map((row) => [row.asset, row]));
+      const changed = (asset: string): boolean => {
+        const row = there.get(asset);
+        return (row && JSON.stringify(row)) !== before.get(asset);
+      };
       for (const entry of entries) {
-        const row = there.get(entry.asset);
-        if (row && row.refreshedAt > startedAt) continue;
+        if (changed(entry.asset)) continue;
         const prev = getCatalog(db, entry.asset);
         const next = merged(prev, entry);
         if (JSON.stringify(prev) !== JSON.stringify(next)) putCatalog(db, next, "run");
       }
       const recorded = new Set(entries.map((e) => e.asset));
       for (const { asset } of allCatalog(db)) {
-        const row = there.get(asset);
-        if (!recorded.has(asset) && row?.source === "run" && row.refreshedAt <= startedAt) db.catalogDelete(asset);
+        if (!recorded.has(asset) && there.get(asset)?.source === "run" && !changed(asset)) db.catalogDelete(asset);
       }
+      db.setSetting(FILLED_SETTING, { at: new Date().toISOString(), mark } satisfies Filled);
     });
   } finally {
     db.close();
@@ -177,10 +252,4 @@ function merged(prev: CatalogAsset | null, lake: CatalogAsset): CatalogAsset {
 
 function later(a: string, b: string): boolean {
   return parseInstant(a) > parseInstant(b);
-}
-
-/** The lake's own error as the warning of a command that went on without it: the code says what is wrong, the message
- *  that what is shown is old. */
-function staleProblem(p: Problem): Problem {
-  return { ...p, severity: "warning", message: `the lake could not be read, so this is what this machine last saw of it, which may be old: ${p.message}` };
 }

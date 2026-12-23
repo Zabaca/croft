@@ -1,5 +1,6 @@
 // croft validate [asset…] [--types] (DESIGN.md §4.1, §4.2, §4.3 "validate", §6 "Ways to try a change" 1). It
-// touches no data: it never opens the warehouse, so it never waits on it.
+// touches no data and takes no warehouse lock, so it never waits on a run. In a lake project it first reads what the
+// lake records, when that changed (history/lake-mirror.ts, D212).
 //
 // 1. Static checks: project/resolve.ts resolveProject (headers, the one-SELECT gate, VOLATILE_SQL, config
 //    shapes, ASSET_OPENS_DATABASE, TRANSFORM_MAKES_REQUESTS, SCHEDULE_INVALID, checks, CYCLE), plus what only

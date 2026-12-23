@@ -395,7 +395,8 @@ describe.skipIf(!lakeReady.ready)("in a lake", () => {
     const out = await run(at(4));
     expect(out.exit).toBe(0);
     expect(stepOf(out, "compute").usingLastGood).toEqual({ loadedAt: "2026-09-21T06:00:00-07:00", ageSeconds: 4 * 3600 });
-    expect(stepOf(out, "spend").status).toBe("ok");
+    // Its reader is not refused the part, and the run knows from the lake that nothing it reads changed.
+    expect(stepOf(out, "spend")).toMatchObject({ status: "skipped", skippedBecause: "up to date: compute, hosting did not change" });
   });
 });
 
