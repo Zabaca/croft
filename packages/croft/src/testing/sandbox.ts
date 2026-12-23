@@ -36,12 +36,11 @@ export const newRequests = (o: Partial<Pick<Requests, "stub" | "values" | "place
 
 const requests = new AsyncLocalStorage<Requests>();
 const clock = new AsyncLocalStorage<number>();
-/** Set while a module that cannot be require()d is imported (evaluate()): Bun runs it in no async context. */
-let evaluating: { store: Requests; time: number | undefined } | undefined;
 
-const current = (): Requests | undefined => requests.getStore() ?? evaluating?.store;
-// Another build's code has its own time, or none: never that of the module being imported.
-const currentTime = (): number | undefined => clock.getStore() ?? (requests.getStore() ? undefined : evaluating?.time);
+/** Builds running now, and the hidden names that had no value: their getters come off when none runs, so that `in`
+ *  says again that they are not set. */
+let running = 0;
+const unset = new Set<string>();
 
 let clockUsers = 0;
 let restoreDate = () => {};
@@ -82,7 +81,7 @@ function guard(target: object, name: string, what: (self: unknown, args: unknown
   const real = methods[name]!;
   if (ours.has(real)) return;
   const guarded: Method = function (...args) {
-    const store = current();
+    const store = requests.getStore();
     const refused = store ? what(this, args) : null;
     if (refused !== null) refuse(store!, refused);
     return real.apply(this, args);
@@ -95,11 +94,11 @@ function guardFetch(): void {
   const real = globalThis.fetch;
   if (ours.has(real)) return;
   const guarded = Object.assign((input: Parameters<typeof fetch>[0], init?: RequestInit) => {
-    const own = current();
+    const own = requests.getStore();
     return own ? answer(own, input, init) : real(input, init);
   }, {
     // It opens a connection, so inside a build it does nothing.
-    preconnect: (...args: Parameters<typeof fetch.preconnect>) => void (current() ?? real.preconnect?.(...args)),
+    preconnect: (...args: Parameters<typeof fetch.preconnect>) => void (requests.getStore() ?? real.preconnect?.(...args)),
   }) as typeof fetch;
   ours.add(guarded);
   globalThis.fetch = guarded;
@@ -134,18 +133,20 @@ function hide(name: string): void {
   const own = Object.getOwnPropertyDescriptor(process.env, name);
   if (own?.get && ours.has(own.get)) return;
   let real = process.env[name];
+  if (real === undefined) unset.add(name);
   const get = () => {
-    const store = current();
+    const store = requests.getStore();
     return store?.hidden.has(name) ? store.values.get(name) ?? store.placeholder : real;
   };
   ours.add(get);
   Object.defineProperty(process.env, name, {
     configurable: true, enumerable: real !== undefined, get,
     set: (value: unknown) => {
-      const store = current();
+      const store = requests.getStore();
       if (store?.hidden.has(name)) store.values.set(name, String(value));
       else {
         real = String(value);
+        unset.delete(name);
         Object.defineProperty(process.env, name, { enumerable: true });
       }
     },
@@ -172,10 +173,15 @@ export async function withRequests<T>(store: Requests, work: () => Promise<T>): 
   // Again for each build: a test may have put its own fetch in place of the guarded one since.
   guardNetwork();
   for (const name of store.hidden) hide(name);
+  running++;
   try {
     return await requests.run(store, work);
   } finally {
     store.closed = true;
+    if (--running === 0) {
+      for (const name of unset) delete process.env[name];
+      unset.clear();
+    }
   }
 }
 
@@ -183,7 +189,7 @@ export async function withRequests<T>(store: Requests, work: () => Promise<T>): 
 export async function withClock<T>(work: () => Promise<T>): Promise<T> {
   if (clockUsers++ === 0) {
     const Real = globalThis.Date;
-    const at = currentTime;
+    const at = () => clock.getStore();
     // A proxy, so instances stay real Dates and `instanceof Date` holds on both sides.
     const Frozen = new Proxy(Real, {
       construct: (target, args: unknown[], newTarget) => {
@@ -213,25 +219,13 @@ export async function withClock<T>(work: () => Promise<T>): Promise<T> {
  * Run a module's top level now, as the code of `store`'s build at `time`, so that import() finds it run. Bun gives a
  * module it evaluates for import() no async context, which would leave it the real keys, the real network and the
  * real time. require() runs it on this stack. It has run, or failed, when this returns: the load that follows finds
- * it the same, and says how it failed.
+ * it the same, and says how it failed. Never for a module with a top-level await, which require() cannot run.
  */
 export function runNow(store: Requests, file: string, time?: number): void {
   try {
     requests.run(store, () => atTime(time, () => void require(file)));
   } catch {
     // Said by the load that follows.
-  }
-}
-
-/** The same for modules with a top-level await, which require() cannot run (Bun crashes): they are imported with the
- *  swaps on for everything that runs meanwhile. The imports have started when this returns. */
-export async function importSwapped(store: Requests, files: readonly string[], time?: number): Promise<void> {
-  if (!files.length) return;
-  evaluating = { store, time };
-  try {
-    await Promise.allSettled(files.map((file) => import(file)));
-  } finally {
-    evaluating = undefined;
   }
 }
 

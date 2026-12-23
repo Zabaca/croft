@@ -390,14 +390,13 @@ export const seen = () => ({
     });
   });
 
-  test("what is read or asked for as a module is imported is the build's too: a top-level await, a dynamic import", async () => {
+  test("what is read or asked for as a module is imported is the build's too, a dynamic import included", async () => {
     let reached = 0;
     const server = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: () => (reached++, Response.json([])) });
     const asked: string[] = [];
     try {
       await withEnv(async (root) => {
         writeFiles(root, {
-          "lib/waits.ts": `await Promise.resolve();\nexport const key = process.env.CROFT_KIT_FILE ?? "none";\n`,
           "lib/later.ts": `export const key = process.env.CROFT_KIT_FILE ?? "none";\n`,
           "assets/early.ts": `import { ingest } from "@zabaca/croft";
 const at_top = process.env.CROFT_KIT_FILE ?? "none";
@@ -407,12 +406,10 @@ export default ingest({ async *rows() {
   yield [{ id: 1, at_top, later: key }];
 } });
 `,
-          "assets/awaits.ts": `import { ingest } from "@zabaca/croft";\nimport { key } from "../lib/waits.ts";\nexport default ingest({ async *rows() { yield [{ id: 1, key }]; } });\n`,
         });
         const http = (r: TestRequest) => (asked.push(r.url), []);
-        const built = await build(["early", "awaits"], { root, http, secrets: { CROFT_KIT_FILE: "test" } });
+        const built = await build("early", { root, http, secrets: { CROFT_KIT_FILE: "test" } });
         expect(built.rows("early")).toEqual([{ id: 1, at_top: "test", later: "test" }]);
-        expect(built.rows("awaits")).toEqual([{ id: 1, key: "test" }]);
         expect(asked).toEqual([`http://127.0.0.1:${server.port}/top`]);
         expect(reached).toBe(0);
       });
@@ -448,6 +445,49 @@ export default ingest({ async *rows() {
     } finally {
       delete g.started;
       delete g.go;
+    }
+  });
+
+  test("a file of the project with a top-level await is never imported: a build that needs it says so, others go on", async () => {
+    const g = globalThis as { ran?: string[] };
+    g.ran = [];
+    const ingest = (body: string, above = "") => `import { ingest } from "@zabaca/croft";\n${above}export default ingest({ async *rows() { ${body} } });\n`;
+    const root = makeProject({
+      "lib/waits.ts": `(globalThis as any).ran.push("lib");\nawait Promise.resolve();\nexport const id = 1;\n`,
+      "assets/waits.ts": ingest("yield [{ id: 1 }];", `(globalThis as any).ran.push("asset");\nawait Promise.resolve();\n`),
+      "assets/uses.ts": ingest("yield [{ id }];", `import { id } from "../lib/waits.ts";\n`),
+      "assets/later.ts": ingest(`yield [{ id: (await import("../lib/waits.ts")).id }];`),
+      "assets/fine.ts": ingest("yield [{ id: await Promise.resolve(2) }];"),
+      "assets/reads.sql": "SELECT id FROM uses\n",
+      "assets/plain.sql": "SELECT 1 AS n\n",
+    });
+    try {
+      const built = await build(["fine", "plain"], { root });
+      expect([built.rows("fine"), built.rows("plain")]).toEqual([[{ id: 2 }], [{ n: 1 }]]);
+      const refusal = (target: string, given?: Record<string, object[]>) => build(target, { root, ...(given ? { given } : {}) })
+        .then(() => "built", (e: Error & { problem: { message: string; hint: string } }) => `${e.problem.message} | ${e.problem.hint}`);
+      expect(await refusal("waits")).toStartWith("assets/waits.ts cannot be built in a test: assets/waits.ts has a top-level await");
+      for (const asset of ["uses", "later"]) expect(await refusal(asset)).toStartWith(`assets/${asset}.ts cannot be built in a test: lib/waits.ts has a top-level await`);
+      expect(await refusal("reads", { uses: [{ id: 3 }] })).toContain("lib/waits.ts has a top-level await");
+      expect(await refusal("waits")).toContain("inside rows()");
+      expect(g.ran).toEqual([]);
+    } finally {
+      delete g.ran;
+    }
+  });
+
+  test("a name that was not set reads as not set after a build hid it", async () => {
+    const root = makeProject({ "assets/a.ts": `import { ingest } from "@zabaca/croft";\nexport default ingest({ secrets: ["CROFT_KIT_UNSET"], async *rows() { yield [{ id: 1, set: "CROFT_KIT_UNSET" in process.env }]; } });\n` });
+    const built = await build("a", { root, secrets: { CROFT_KIT_UNSET: "test" } });
+    expect(built.rows("a")).toEqual([{ id: 1, set: true }]);
+    expect("CROFT_KIT_UNSET" in process.env).toBe(false);
+    try {
+      process.env.CROFT_KIT_UNSET = "mine";
+      expect(process.env.CROFT_KIT_UNSET).toBe("mine");
+      await build("a", { root, secrets: { CROFT_KIT_UNSET: "test" } });
+      expect(process.env.CROFT_KIT_UNSET).toBe("mine");
+    } finally {
+      delete process.env.CROFT_KIT_UNSET;
     }
   });
 
@@ -653,6 +693,27 @@ test.concurrent("fails while that builds", async () => {
   const run = Bun.spawnSync([process.execPath, "test", "./side.test.ts"], { cwd: root });
   expect(run.stderr.toString()).toContain('Expected: "the wanted value"');
   expect(run.stderr.toString()).toContain("(fail) fails while that builds");
+}, 60_000);
+
+test("a package with a top-level await, however far in, ends no test run", () => {
+  const root = makeProject({
+    "node_modules/waits/package.json": `{ "name": "waits", "type": "module", "exports": "./index.js" }`,
+    "node_modules/waits/index.js": "await new Promise((done) => setTimeout(done, 5));\nexport const one = 1;\n",
+    "node_modules/through/package.json": `{ "name": "through", "type": "module", "exports": "./index.js" }`,
+    "node_modules/through/index.js": `export { one } from "waits";\n`,
+    "assets/a.ts": `import { ingest } from "@zabaca/croft";\nimport { one } from "through";\nexport default ingest({ async *rows() { yield [{ id: one }]; } });\n`,
+    "assets/b.sql": "SELECT 1 AS n\n",
+    "side.test.ts": `import { expect, test } from "bun:test";
+import { build } from ${JSON.stringify(join(import.meta.dir, "index.ts"))};
+const root = import.meta.dir;
+test("builds", async () => {
+  expect((await build("b", { root })).rows("b")).toEqual([{ n: 1 }]);
+  expect((await build("a", { root })).rows("a")).toEqual([{ id: 1 }]);
+});
+`,
+  });
+  const run = Bun.spawnSync([process.execPath, "test", "./side.test.ts"], { cwd: root });
+  expect([run.exitCode, run.stderr.toString()]).toEqual([0, expect.stringContaining("1 pass")]);
 }, 60_000);
 
 test("the example of croft docs testing passes as written", async () => {

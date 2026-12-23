@@ -85,7 +85,11 @@ export interface LoadOptions {
   cursorType?: CursorType;
   /** An asset whose top-level code has not finished after this long fails (default 30 s). */
   importTimeoutMs?: number;
+  /** Why this asset file may not be imported: it fails with that, and none of its code runs (testing/code.ts). */
+  unimportable?: Unimportable;
 }
+
+export type Unimportable = (path: string) => { message: string; hint: string } | undefined;
 
 const IMPORT_TIMEOUT_MS = 30_000;
 
@@ -143,6 +147,11 @@ export async function loadTsAsset(asset: Pick<DiscoveredAsset, "name" | "file" |
   out.readsNewRows = detectNewRows(bundle.code);
 
   if (graph.opensDatabase.length > 0) return finish();
+  const unimportable = o.unimportable?.(path);
+  if (unimportable) {
+    out.problems.push(problem("ASSET_INVALID", { ...unimportable, asset: name, file }));
+    return finish();
+  }
 
   // 3. Import in isolation. Top-level console output never reaches stdout (core/output.ts): a run keeps it for
   //    the step log; other commands print it on stderr, redacted.

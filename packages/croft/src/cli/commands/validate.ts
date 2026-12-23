@@ -567,6 +567,9 @@ export async function bindProject(assets: readonly ResolvedAsset[], order: reado
       open.set(a.name, { roots: new Set([a.name]), columns: shape });
       below.set(a.name, { roots: new Set([a.name]), columns: shape });
     }
+    // Those over an open table with a struct among their columns, which may be a whole row of it: what expands one
+    // gives the fields the source sends, however certain the names of the asset that holds it.
+    const rows = new Map<string, Set<string>>();
     const unknown = new Map<string, Unknown>();
     const markUnknown = (name: string, u: Unknown) => { if (!defined.has(name)) unknown.set(name, u); };
 
@@ -594,7 +597,15 @@ export async function bindProject(assets: readonly ResolvedAsset[], order: reado
         else found = found.filter((p) => p.code !== "SQL_SYNTAX");     // the loader reported it already
       }
       const over = overNeverBuilt(a.inputs, open, below);
-      if (over) found = found.map((p) => (INPUT_INDEPENDENT.has(p.code) || p.code === "INPUT_NOT_BUILT" ? p : unsure(p, over, byName)));
+      const openRoots = new Set([...(over?.openRoots ?? []), ...a.inputs.flatMap((n) => [...(rows.get(n) ?? [])])]);
+      // Whether its columns depend on what a source sends: a star, over a table that may have more or fewer.
+      const spread = openRoots.size > 0 && await shadow.selectsStar(a.sql.body);
+      if (over) {
+        found = found.map((p) => {
+          if (p.code === "DUPLICATE_OUTPUT_COLUMN") return spread ? twice(p, openRoots) : p;
+          return INPUT_INDEPENDENT.has(p.code) || p.code === "INPUT_NOT_BUILT" ? p : unsure(p, over, byName);
+        });
+      }
       problems.push(...found);
       if (r.outputColumns) {
         await shadow.define(a.name, r.outputColumns);
@@ -607,9 +618,10 @@ export async function bindProject(assets: readonly ResolvedAsset[], order: reado
           below.set(a.name, { roots: over.roots, columns: r.outputColumns });
           const star = await shadow.selectsStar(a.sql.body);
           if (restsOnGuess(a.sql, a.inputs, open, out.guessed, star)) out.guessed.add(a.name);
-          if (over.openRoots.size && star) {
+          if (openRoots.size && r.outputColumns.some((c) => /\bSTRUCT\(/i.test(c.type))) rows.set(a.name, openRoots);
+          if (spread) {
             out.open.add(a.name);
-            open.set(a.name, { roots: over.openRoots, columns: r.outputColumns });
+            open.set(a.name, { roots: openRoots, columns: r.outputColumns });
           }
         }
         let checked = await bindChecks(shadow, a, a.sql, assetFiles);
@@ -677,6 +689,20 @@ function misspelled(name: string, declared: readonly string[]): string | undefin
   const want = name.toLowerCase();
   const near = didYouMean(name, declared);
   return near !== undefined && editDistance(want, near.toLowerCase()) <= (want.length <= 5 ? 1 : 2) ? near : undefined;
+}
+
+/** Two columns of one name from a star over a never-built input: a declared column the source never sends is not
+ *  there in a run, so this is a warning. */
+function twice(p: Problem, roots: ReadonlySet<string>): Problem {
+  if (p.severity !== "error") return p;
+  const names = [...roots].sort();
+  const { fix: _fix, ...rest } = p;
+  return {
+    ...rest, severity: "warning",
+    message: `${p.message} (checked against the declared columns of ${listed(names)}, not yet built)`,
+    hint: `a declared column the source does not send is not there in a run; croft preview ${names.join(" ")} checks against the real columns`,
+    details: { ...p.details, declaredOnly: names },
+  };
 }
 
 /**

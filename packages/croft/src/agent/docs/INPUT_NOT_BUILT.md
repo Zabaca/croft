@@ -12,8 +12,8 @@ An ingest or transform that declares `columns` is checked against those before i
 that. `columns` is not the whole table (a source may send more), so there:
 - a missing name that reads as a misspelling of a declared column is an UNKNOWN_COLUMN warning;
 - any other missing name is this info, naming it: add it to `columns` to have it checked without a run;
-- what reads an SQL asset that names its output columns is checked in full, errors included. After `SELECT *` it is
-  checked as the input is.
+- what reads an SQL asset that names its output columns is checked in full, errors included. After `SELECT *`, or
+  an unnest of a whole row, it is checked as the input is.
 
 What to do: build or preview the input the problem names (its fix is the croft preview command; croft run
 <input> works as well), then croft validate --json again. When the input's own file has errors, the message

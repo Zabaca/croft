@@ -41,7 +41,7 @@ import type { StepInput, StepOutcome } from "../run/step.ts";
 import { runTransform } from "../run/transform.ts";
 import type { FileIngest, IngestContext, RowsIngest, RowSource, TransformConfig, TransformContext } from "../types.ts";
 import type { BuildOptions, Built, ColumnPin, GivenRows, Row, TestCheck, TestColumn } from "./api.d.ts";
-import { dotenvNames, importAnew, type ProjectCode, projectCode } from "./code.ts";
+import { awaitRefusal, dotenvNames, importAnew, type ProjectCode, projectCode } from "./code.ts";
 import { atTime, hideFrom, newRequests, type Requests, withClock, withRequests } from "./sandbox.ts";
 
 export type * from "./api.d.ts";
@@ -128,6 +128,13 @@ async function buildIn(dir: string, project: Project, targets: string[], options
   const byName = new Map(plan.steps.map((s) => [s.asset, s]));
   const given = options.given ?? {};
   const needed = closure(byName, plan.problems, targets, given, options);
+  for (const name of needed) {
+    const step = byName.get(name)!;
+    const at = step.kind === "sql" ? undefined : code.awaits.get(realpathSync(step.path));
+    if (at === undefined) continue;
+    const why = awaitRefusal(step.file, at);
+    fail("ASSET_INVALID", why.message, why.hint, { asset: name, file: step.file });
+  }
   const outputs = await sqlOutputs(code, Object.keys(given).filter((n) => byName.get(n)!.kind === "sql"));
   // The code this build runs, run for it.
   const own = plan.order.filter((n) => needed.has(n) && !Object.hasOwn(given, n) && byName.get(n)!.kind !== "sql").map((n) => byName.get(n)!);

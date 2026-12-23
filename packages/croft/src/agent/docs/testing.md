@@ -132,7 +132,8 @@ These routes stay open:
   was imported;
 - a subprocess, which also gets the .env values bun loaded (and prints to your terminal, not to `log()`), and a
   Worker thread, with its own fetch;
-- a timer that a file with a top-level await sets at its top level: it is not stopped when the build ends;
+- a package with a top-level await, which is loaded before the kit's stand-ins are in place: what it reads or
+  sends as it is first loaded is the real thing;
 - a key your shell exports that no asset declares and no .env file names, code that reads .env from disk, a
   package that read a key when it was first imported, and a file imported by a path made at run time.
 
@@ -141,11 +142,16 @@ These routes stay open:
 - Each build runs the TypeScript of assets/, lib/ and what they import afresh, as each run is a process of its
   own: a variable at the top of a file (a cached token) starts over, and the top level sees this build's `secrets`
   and `now`. A package's own state lasts as long as the `bun test` process. To replace something in lib/, use
-  `mock.module` or answer its requests: a spy on the copy your test imported does not reach the build's.
+  `mock.module` or answer its requests: a spy on the copy your test imported does not reach the build's. A class
+  from lib/ is likewise another one in the build, so `instanceof` does not match across the two: an error your
+  `http` makes from such a class is not caught as one by the asset.
 - A file an asset imports, with `await import()` too, is run when the build imports the asset. While builds run
   side by side, such a lazy import may be answered with another build's copy, its `secrets` and `now`.
-- A file with a top-level await is imported with the stub, the hidden keys and `now` in place for everything
-  running at that moment, another test's own code included.
+- A file of your own (assets/, lib/, a linked package) with a top-level await is not run by build(): a build
+  that needs it fails and names it, and others go on. Await inside `rows()` instead, keeping the result in a variable
+  at the top of the file.
+- A file that the code reads (not imports) as it loads, outside assets/ and lib/, is not watched: checks built
+  from data/limits.json stay as first read for the rest of the `bun test` process.
 - `now` freezes the clock: code that waits for `Date.now()` to move never ends. SQL's `now()` and
   `current_date` are DuckDB's and are not moved. `Bun.sleep` and timers take real time (`spyOn` them).
 - The first build of a `bun test` process loads the project, about a second on 30 assets, and keeps what it read

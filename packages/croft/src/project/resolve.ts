@@ -61,7 +61,7 @@ import { buildGraph, type Graph } from "./graph.ts";
 import { hasLake, loadProject } from "./root.ts";
 import { type LoadedSqlAsset, loadSqlAsset, sqlFingerprint } from "./sql-asset.ts";
 import { didYouMean } from "./suggest.ts";
-import { bundleTs, fingerprintOf, type LoadedTsAsset, loadTsAsset, normalizeBundle, type TsAssetSpec, tsFingerprint } from "./ts-asset.ts";
+import { bundleTs, fingerprintOf, type LoadedTsAsset, loadTsAsset, normalizeBundle, type TsAssetSpec, tsFingerprint, type Unimportable } from "./ts-asset.ts";
 
 export interface ResolveInput {
   root: string;
@@ -92,6 +92,8 @@ export interface ResolveInput {
   /** Nothing of the project's run state is read: no engine change is looked for, and so runs.sqlite is not opened
    *  (testing/index.ts, whose builds must leave it as it is). */
   isolated?: boolean;
+  /** TS assets that may not be imported, and why (LoadOptions.unimportable). */
+  unimportable?: Unimportable;
 }
 
 export interface ResolvedProject {
@@ -523,6 +525,7 @@ async function resolveAsset(a: DiscoveredAsset, i: ResolveInput, names: readonly
   const options = {
     ...(cursorType ? { cursorType } : {}),
     ...(i.importTimeoutMs !== undefined ? { importTimeoutMs: i.importTimeoutMs } : {}),
+    ...(i.unimportable ? { unimportable: i.unimportable } : {}),
   };
   const project = { root: i.root, timezone: i.timezone };
   // A scheduled run imports only code a human has run: the hash of the bundle decides, before anything runs.

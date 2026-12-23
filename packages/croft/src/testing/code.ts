@@ -7,23 +7,24 @@
 // `croft run` is a process of its own. A token an asset or a lib/ file keeps in a variable starts over, and what it
 // reads at its top level (a secret, the time) is that build's.
 import { existsSync, readdirSync, readFileSync, realpathSync } from "node:fs";
-import { isAbsolute, join, relative } from "node:path";
+import { isAbsolute, join, relative, sep } from "node:path";
 import { bindProject as bindSql, type BoundProject } from "../cli/commands/validate.ts";
-import { captureImport, captureOutput, collectingSink, type OutputSink } from "../core/output.ts";
+import { captureOutput, collectingSink, type OutputSink } from "../core/output.ts";
 import { discoverAssets } from "../project/discover.ts";
 import { parseDotenv, staticSecrets } from "../project/env.ts";
 import type { Project } from "../project/root.ts";
 import { resolveProject } from "../project/resolve.ts";
 import { type LoadedTsAsset, loadTsAsset, scanImportGraph } from "../project/ts-asset.ts";
 import { type PlannedStep, planRun, type RunPlan } from "../run/plan.ts";
-import { hideFrom, importSwapped, newRequests, type Requests, runNow, withRequests } from "./sandbox.ts";
+import { hideFrom, newRequests, type Requests, runNow, withRequests } from "./sandbox.ts";
 
 export interface ProjectCode {
   plan: RunPlan;
   /** The secrets the project's code declares. */
   declared: string[];
-  /** The files of the TS assets' imports with a top-level await, which require() cannot run. */
-  awaiting: Set<string>;
+  /** The files of the project that are never run here, for a top-level await in them or in what they import: each
+   *  with the file that has it, root-relative. */
+  awaits: ReadonlyMap<string, string>;
   /** The bind check of every SQL asset over the declared columns (`croft validate` with nothing built). */
   bound(): Promise<BoundProject>;
 }
@@ -79,24 +80,47 @@ function serially<T>(work: () => Promise<T>): Promise<T> {
   return done;
 }
 
-/** Whether require() can run this file: it has no top-level await, in it or in what it imports by a path. */
-async function requirable(file: string): Promise<boolean> {
-  const built = await Bun.build({ entrypoints: [file], format: "cjs", target: "bun", packages: "external", throw: false });
-  return built.success;
+/** The files with a top-level await among these and what they import, packages included. */
+async function awaitsIn(files: readonly string[]): Promise<string[]> {
+  const errors = async (format: "cjs" | "esm") => {
+    const built = await Bun.build({ entrypoints: [...files], format, target: "bun", external: ["@zabaca/croft"], throw: false });
+    return built.logs.filter((l) => /\bawait\b/.test(l.message)).map((l) => l.position?.file ?? files[0]!);
+  };
+  // CommonJS has no top-level await. An await that may stand nowhere is an error in a module too.
+  const found = await errors("cjs");
+  if (!found.length) return [];
+  const broken = new Set(await errors("esm"));
+  return [...new Set(found.filter((file) => !broken.has(file)))];
 }
 
-/** Run the top level of those of these files that require() can run, as the code of `store` (and `time`), what they
- *  print going to `sink`. Without a pause: they have run when this returns. */
-function requireAll(store: Requests, files: readonly string[], awaiting: ReadonlySet<string>, sink: OutputSink, time?: number): void {
+/** Which of these files of the project reach a top-level await in one of its own, and the files of packages that have
+ *  one. require() runs neither (Bun 1.3.14 crashes on the import that follows the try). */
+async function topLevelAwaits(files: readonly string[]): Promise<{ own: Map<string, string>; packages: string[] }> {
+  const own = new Map<string, string>();
+  const packages = new Set<string>();
+  // One build of all says whether any is worth a build of each.
+  if (!files.length || !(await awaitsIn(files)).length) return { own, packages: [] };
+  for (const file of files) {
+    for (const at of await awaitsIn([file])) {
+      if (at.split(sep).includes("node_modules")) packages.add(at);
+      else if (at === file || !own.has(file)) own.set(file, at);
+    }
+  }
+  return { own, packages: [...packages] };
+}
+
+/** Why a build that needs `file`, which reaches the top-level await in `at`, fails. */
+export const awaitRefusal = (file: string, at: string): { message: string; hint: string } => ({
+  message: `${file} cannot be built in a test: ${at} has a top-level await, which runs as the file is imported, where a test cannot stand in for the network, the keys or the time`,
+  hint: "await inside rows() (or the function that needs it) instead: keep what was fetched in a variable at the top, `let cached;`, and `cached ??= await load()` in rows()",
+});
+
+/** Run the top level of these files, but for those that await, as the code of `store` (and `time`), what they print
+ *  going to `sink`. Without a pause: they have run when this returns. */
+function requireAll(store: Requests, files: readonly string[], awaits: ReadonlyMap<string, string>, sink: OutputSink, time?: number): void {
   captureOutput(sink, () => {
-    for (const file of files) if (!awaiting.has(file)) runNow(store, file, time);
+    for (const file of files) if (!awaits.has(file)) runNow(store, file, time);
   });
-}
-
-/** The same for those with a top-level await. Their imports have started when this returns. */
-function importRest(store: Requests, files: readonly string[], awaiting: ReadonlySet<string>, sink: OutputSink, time?: number): Promise<void> {
-  const rest = files.filter((file) => awaiting.has(file));
-  return rest.length ? captureImport(sink, () => importSwapped(store, rest, time)) : Promise.resolve();
 }
 
 /** Loading runs the top level of each asset. No build's stub or secret is there for it, so what it does is the same
@@ -108,18 +132,23 @@ async function load(project: Project): Promise<{ code: ProjectCode; beyond: stri
   const named = sources.flatMap((f) => staticSecrets(readFileSync(f, "utf8")));
   const assets = (await discoverAssets(project.root, { assetsDir: project.paths.assetsDir })).assets.filter((a) => a.kind === "ts");
   const modules = [...new Set(assets.flatMap((a) => scanImportGraph(a.path, project.root).files))].map(real);
-  const awaiting = new Set<string>();
-  for (const file of modules) if (!(await requirable(file))) awaiting.add(file);
+  const found = await topLevelAwaits(modules);
+  // A package's await is waited out before anything require()s a file that imports it.
+  await Promise.allSettled(found.packages.map((file) => import(file)));
+  const awaits = new Map([...found.own].map(([file, at]) => [file, relative(real(project.root), at)]));
+  const unimportable = (path: string) => {
+    const at = awaits.get(real(path));
+    return at === undefined ? undefined : awaitRefusal(relative(real(project.root), real(path)), at);
+  };
   const unanswered = <T>(work: () => Promise<T>): Promise<T> => serially(() => {
     const store = newRequests({ placeholder: LOADING });
     hideFrom(store, [...dotenvNames(project), ...named]);
     return withRequests(store, async () => {
-      requireAll(store, modules, awaiting, collectingSink());
-      await importRest(store, modules, awaiting, collectingSink());
+      requireAll(store, modules, awaits, collectingSink());
       return work();
     });
   });
-  const planned = await unanswered(() => planRun({ ...at, selectors: [], catalog: [], isolated: true }));
+  const planned = await unanswered(() => planRun({ ...at, selectors: [], catalog: [], isolated: true, unimportable }));
   // What an asset printed as it loaded here belongs to no build: each prints its own as it imports.
   const plan: RunPlan = { ...planned, steps: planned.steps.map(({ output: _, ...step }) => step) };
   let bound: Promise<BoundProject> | undefined;
@@ -131,9 +160,9 @@ async function load(project: Project): Promise<{ code: ProjectCode; beyond: stri
     code: {
       plan,
       declared: [...new Set([...named, ...plan.steps.flatMap((s) => s.spec?.secrets ?? [])])],
-      awaiting,
+      awaits,
       bound: () => bound ??= unanswered(async () => {
-        const resolved = await resolveProject({ ...at, builtHashes: () => null, isolated: true, keepOutput: true });
+        const resolved = await resolveProject({ ...at, builtHashes: () => null, isolated: true, keepOutput: true, unimportable });
         const { order } = resolved.graph;
         const all = resolved.assets.map((a) => a.name);
         return bindSql(resolved.assets, [...order, ...all.filter((n) => !order.includes(n))], new Set(all), [], project.timezone);
@@ -176,13 +205,12 @@ export function importAnew(project: Project, code: ProjectCode, steps: readonly 
     });
     // A refused asset is not run at all.
     const run = wanted.filter((w) => !w.bad);
-    const files = [...new Set(run.flatMap((w) => w.files))];
-    // Without a pause from here to the last import's start: while a file is out of the cache, an await import() in
+    const files = [...new Set(run.flatMap((w) => w.files))].filter((file) => !code.awaits.has(file));
+    // Without a pause from here to the last file run: while a file is out of the cache, an await import() in
     // the code of a build that is running would run it in no build's context, with the real keys. For the same
     // reason only the files that run again here are taken out.
     for (const file of files) delete require.cache[file];
-    for (const w of run) requireAll(store, w.files, code.awaiting, w.sink, time);
-    await importRest(store, files, code.awaiting, run[0]?.sink ?? collectingSink(), time);
+    for (const w of run) requireAll(store, w.files, code.awaits, w.sink, time);
     const out = new Map<string, Imported>();
     for (const { step, bad, sink } of wanted) {
       const loaded = await captureOutput(sink, () => loadTsAsset({ name: step.asset, file: step.file, path: step.path }, { root: project.root, timezone: project.timezone }));

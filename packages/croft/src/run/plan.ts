@@ -78,7 +78,7 @@ import {
 } from "../project/resolve.ts";
 import { loadProject } from "../project/root.ts";
 import type { LoadedSqlAsset } from "../project/sql-asset.ts";
-import type { LoadedTsAsset, TsAssetSpec } from "../project/ts-asset.ts";
+import type { LoadedTsAsset, TsAssetSpec, Unimportable } from "../project/ts-asset.ts";
 import type { FileIngest } from "../types.ts";
 import { engineWords } from "./engine-change.ts";
 import { editedProblem, engineChangeOf, type StaleView, staleReasons } from "./staleness.ts";
@@ -232,6 +232,8 @@ export interface PlanInput {
   /** Plan from the asset files alone, reading nothing of the project's run state (with `catalog: []`): no rename
    *  detection and no engine change. */
   isolated?: boolean;
+  /** TS assets that may not be imported, and why (project/ts-asset.ts). */
+  unimportable?: Unimportable;
 }
 
 /** TS assets get 2 retries after a retryable error (§8 "Retries"). */
@@ -476,6 +478,7 @@ export async function planRun(i: PlanInput): Promise<RunPlan> {
     builtHashes: (name) => entry(name)?.codeHash ?? null,
     ...(i.importTimeoutMs !== undefined ? { importTimeoutMs: i.importTimeoutMs } : {}), ...(i.retry ? { retry: i.retry } : {}),
     ...(i.due?.imports ? { importApproved: i.due.imports } : {}), ...(i.isolated ? { isolated: true } : {}),
+    ...(i.unimportable ? { unimportable: i.unimportable } : {}),
   });
   const byName = new Map(project.assets.map((a) => [a.name, a]));
   const flags = { bare: i.selectors.length === 0, only: i.only === true, upstream: i.upstream === true, from: i.from !== undefined, due: i.due !== undefined };

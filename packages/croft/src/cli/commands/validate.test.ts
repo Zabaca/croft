@@ -706,6 +706,9 @@ describe("the bind check over assets never built (declared columns)", () => {
 export default ingest({ key: "id", columns: { customer: "VARCHAR", amount: "DECIMAL(10,2)", placed_at: "TIMESTAMPTZ" }, async *rows() { yield []; } });
 `;
   const DAILY = "-- check: revenue >= 0\nSELECT placed_at::DATE AS day, sum(amount) AS revenue FROM orders GROUP BY day\n";
+  const REGIONS_TS = `import { ingest } from "@zabaca/croft";
+export default ingest({ key: "id", columns: { id: "BIGINT", customer: "VARCHAR" }, async *rows() { yield []; } });
+`;
   const project = (files: Record<string, string>) => makeProject({ files: { "assets/orders.ts": ORDERS_TS, ...files } });
   const found = (r: Awaited<ReturnType<typeof check>>, asset: string) =>
     r.problems.filter((p) => p.asset === asset && p.severity !== "info").map((p) => [p.code, p.severity]);
@@ -822,6 +825,37 @@ export default ingest({ key: "id", columns: { customer: "VARCHAR", amount: "DECI
     const r = await check(p);
     expect(found(r, "sum")).toEqual([["QUERY_FAILED", "warning"]]);
     expect(found(r, "syntax")).toEqual([["SQL_SYNTAX", "error"]]);
+  });
+
+  test("two columns of one name from a star are a warning: a declared column the source never sends is not there", async () => {
+    const p = project({
+      "assets/regions.ts": REGIONS_TS,
+      "assets/joined.sql": "SELECT o.*, r.* FROM orders o, regions r\n",
+      "assets/added.sql": "SELECT *, NULL::DATE AS shipped_on, NULL::VARCHAR AS customer FROM orders\n",
+      "assets/named.sql": "SELECT amount AS x, customer AS x FROM orders\n",
+    });
+    const r = await check(p);
+    // `id` and `customer`, once from each.
+    expect(found(r, "joined")).toEqual([["DUPLICATE_OUTPUT_COLUMN", "warning"], ["DUPLICATE_OUTPUT_COLUMN", "warning"]]);
+    expect(found(r, "added")).toEqual([["DUPLICATE_OUTPUT_COLUMN", "warning"]]);
+    expect(r.problems.find((x) => x.asset === "added")!.message).toContain("declared columns of orders");
+    expect(found(r, "named")).toEqual([["DUPLICATE_OUTPUT_COLUMN", "error"]]);
+  });
+
+  test("columns expanded from a whole row are what the source sends, as a star's are", async () => {
+    const p = project({
+      "assets/spread.sql": "SELECT unnest(orders) FROM orders\n",
+      "assets/seen_spread.sql": "SELECT coupon FROM spread\n",
+      "assets/held.sql": "SELECT o AS r FROM orders o\n",
+      "assets/opened.sql": "SELECT r.* FROM held\n",
+      "assets/seen_opened.sql": "SELECT coupon FROM opened\n",
+      "assets/unnested.sql": "SELECT unnest(r) FROM held\n",
+      "assets/seen_unnested.sql": "SELECT coupon FROM unnested\n",
+    });
+    const r = await check(p);
+    expect(r.problems.filter((x) => x.severity === "error")).toEqual([]);
+    expect([outputs(r, "spread"), outputs(r, "opened"), outputs(r, "unnested")]).toEqual([null, null, null]);
+    expect(outputs(r, "held")).toEqual(["r"]);
   });
 
   test("an ingest that declares no columns is as unknown as before", async () => {
