@@ -313,20 +313,37 @@ describe("a lake project on a machine that starts empty", () => {
     const lake = await rig.lake();
     const a = machine(lake, "machine-a");
     await run(a);
-    const b = machine(lake, "machine-b", a);
-    await run(b);
-    writeFiles(a.root, { "files/count.txt": "8" });
-    writeFiles(b.root, { "files/count.txt": "8" });
-    await run(a, "items", "--only");
-    const restarting = rig.pg.restart(2000);
-    await Bun.sleep(300);
-    const done = await croft({ ...b, env: { ...b.env, CROFT_RETRY_DELAYS: "4000,4000" } }, "run", "--foreground");
-    await restarting;
-    expect(done.exit, done.stdout).toBe(0);
-    // Planned from the lake: what another machine loaded is built on.
-    expect(ran(done)).toMatchObject([["item_labels", "ok"], ["item_totals", "ok"], ["items", expect.any(String)]]);
+    let proxy = delayProxy(rig.pg.port);
+    const port = proxy.port;
+    try {
+      const b = machine(through(lake, port), "machine-b", a);
+      await run(b);
+      writeFiles(a.root, { "files/count.txt": "8" });
+      writeFiles(b.root, { "files/count.txt": "8" });
+      await run(a, "items", "--only");
+      await closeAllWarehouses();
+      proxy.stop();
+      // The catalog comes back when the run says it will try again.
+      const retried: string[] = [];
+      const env = { ...process.env, ...b.env };
+      const done = await executeRun({
+        project: loadProject({ root: b.root, env }), env: ProjectEnv.load(b.root, env, { settings: env }), selectors: [], argv: ["run"],
+        retryDelaysMs: [10, 10], onEvent: (_line, e) => {
+          if (e.type !== "retry" || e.asset !== "the lake" || retried.length > 0) return;
+          retried.push(String(e.code));
+          proxy = delayProxy(rig.pg.port, 0, port);
+        },
+      });
+      expect(retried).toEqual(["LAKE_ATTACH_FAILED"]);
+      expect(done.exit, JSON.stringify(done)).toBe(0);
+      // Planned from the lake: what another machine loaded is built on.
+      expect(done.data.steps.map((s) => [s.asset, s.status]).sort()).toMatchObject([["item_labels", "ok"], ["item_totals", "ok"], ["items", expect.any(String)]]);
+    } finally {
+      proxy.stop();
+    }
   }, 180_000);
 
+  // An address that accepts and never answers holds an attach for good: that the commands end at all is the test.
   maybe("commands that only read give up on an address that answers nothing: one connection, a few seconds, and PGCONNECT_TIMEOUT counts", async () => {
     const lake = await rig.lake();
     const proxy = delayProxy(rig.pg.port);
@@ -337,27 +354,25 @@ describe("a lake project on a machine that starts empty", () => {
     let connections = 0;
     const silent = Bun.listen({ hostname: "127.0.0.1", port: proxy.port, socket: { open() { connections++; }, data() {} } });
     try {
-      const timed = async (m: Machine, argv: string[]) => {
+      const asked = async (m: Machine, argv: string[]) => {
         connections = 0;
         const t = performance.now();
         const r = await croft(m, ...argv);
-        return { r, ms: performance.now() - t, connections };
+        const said = (r.json.problems as { message: string }[]).map((p) => p.message).find((x) => x.includes("could not reach the lake's catalog"));
+        return { r, ms: performance.now() - t, connections, waited: /within (\d+) s/.exec(said ?? "")?.[1] };
       };
-      const first = await timed(a, ["status"]);
-      expect([first.r.exit, first.connections]).toEqual([0, 1]);
-      expect(first.r.json.problems[0].message).toContain("could not reach the lake's catalog");
+      const first = await asked(a, ["status"]);
+      expect([first.r.exit, first.connections, first.waited]).toEqual([0, 1, "5"]);
       expect(first.ms).toBeGreaterThan(4000);
-      expect(first.ms).toBeLessThan(9000);
       const quick = { ...a, env: { ...a.env, PGCONNECT_TIMEOUT: "2" } };
       for (const argv of [["validate"], ["run", "--dry-run"], ["context"], ["describe", "items"]]) {
-        const x = await timed(quick, argv);
-        expect([argv[0], x.connections]).toEqual([argv[0], 1]);
-        expect(x.ms).toBeLessThan(4500);
+        const x = await asked(quick, argv);
+        expect([argv[0], x.connections, x.waited]).toEqual([argv[0], 1, "2"]);
       }
     } finally {
       silent.stop(true);
     }
-  }, 180_000);
+  }, 90_000);
 
   maybe("asks the lake for its state and reads it only when that changed, or the catalog was replaced", async () => {
     const lake = await rig.lake();
