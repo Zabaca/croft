@@ -140,11 +140,13 @@ async function buildIn(dir: string, project: Project, targets: string[], options
       const why = awaitRefusal(step.file, at);
       fail("ASSET_INVALID", why.message, why.hint, { asset: name, file: step.file });
     }
-    // The code this build runs, run for it, and that of a given asset whose plan is not known yet.
-    const wanted = plan.order.filter((n) => needed.has(n) && byName.get(n)!.kind !== "sql" && (!Object.hasOwn(given, n) || unloaded.has(n)));
+    // The code this build runs, run for it. Planned again, the given assets' too: the plan reads each as it last
+    // ran, which was for another build.
+    const replan = [...needed].some((n) => unloaded.has(n));
+    const wanted = plan.order.filter((n) => needed.has(n) && byName.get(n)!.kind !== "sql" && (replan || !Object.hasOwn(given, n)));
     if (wanted.every((n) => done.has(n))) break;
     done = new Set(wanted);
-    const loaded = await importAnew(project, code, wanted.map((n) => byName.get(n)!), requests, time, wanted.some((n) => unloaded.has(n)));
+    const loaded = await importAnew(project, code, wanted.map((n) => byName.get(n)!), requests, time, replan);
     imported = loaded.imported;
     if (!loaded.plan) break;
     plan = await withProjectChecks(loaded.plan, project, env);
@@ -236,14 +238,14 @@ async function buildIn(dir: string, project: Project, targets: string[], options
   return results;
 }
 
-/** The assets to build or seed: the targets, what they read (directly or not) down to the given ones, and the
- *  given ones. An ingest among them that is neither named nor given stops the build: its rows would be a request. */
 /** A TypeScript asset's load error, saying that the keys its top level reads are the test's to pass. */
 function didNotLoad(broken: Problem, step: PlannedStep): Problem {
   const hint = `${broken.hint ? `${broken.hint}. ` : ""}A test hides real keys and .env values from process.env: pass one its top level needs to build(), in secrets`;
   return { ...broken, hint, asset: step.asset, file: broken.file ?? step.file };
 }
 
+/** The assets to build or seed: the targets, what they read (directly or not) down to the given ones, and the
+ *  given ones. An ingest among them that is neither named nor given stops the build: its rows would be a request. */
 function closure(byName: ReadonlyMap<string, PlannedStep>, problems: readonly Problem[], targets: readonly string[],
   given: Readonly<Record<string, GivenRows>>, options: BuildOptions): Set<string> {
   const known = (name: string, as: string) => {
