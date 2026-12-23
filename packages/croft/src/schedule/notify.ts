@@ -13,7 +13,7 @@
 //             (a Retry-After up to 30 s is honored), never on another 4xx. A loopback URL is posted over a plain
 //             socket (read/http.ts), so HTTP_PROXY never sees it; any other host goes through fetch and keeps the
 //             machine's egress proxy. An unattended run sends no post twice (D213): only one that never arrived, or that
-//             was answered 429 or 5xx other than 504, is tried again, and once the run is stopping it gets one try of 5 s.
+//             was answered 429 or 5xx other than 504, is tried again, and one sent once the run is stopping gets one try of 5 s.
 //             notify.webhookSecret names the secret that holds the address instead, and "webhookFormat": "text" posts
 //             the one line as plain text. An unattended run (D213) posts to the webhook only, also for a failure before
 //             the run existed (`runId` null).
@@ -74,9 +74,10 @@ export interface ScheduledFailure {
 /** What became of an alert or a ping: "none" when croft.json names no address. `why` never holds the address. */
 export interface Delivery { status: "sent" | "none" | "failed"; why?: string }
 
-/** A source a run went on without: when the data in its place was loaded, and how old that is. Both null with no whole
- *  load on record: the table is missing, or holds none or only part of one. */
-export interface OldSource { asset: string; loadedAt: string | null; ageSeconds: number | null }
+/** A source, or a transform held in a wait, that a run went on without updating: when the data in its place was loaded
+ *  or built, and how old that is. Both null with no whole load on record: the table is missing, or holds none or only
+ *  part of one. */
+export interface OldSource { asset: string; kind: "ingest" | "transform"; loadedAt: string | null; ageSeconds: number | null }
 
 /** The failures a run's notification lists: its failed steps, and each reader not built for NO_GOOD_LOAD, which fails a
  *  run with no failed step of its own. */
@@ -108,7 +109,8 @@ export interface NotifyOptions {
   /** A post that may have arrived is not sent again: an unattended run's (D213). Without it, any failure that may
    *  pass is retried. */
   noResend?: boolean;
-  /** Aborted when a signal stops the run. From then on a post gets one short try, and no wait before it lasts. */
+  /** Aborted when a signal stops the run. A post sent from then on gets one short try, and no wait before it lasts; one
+   *  already on its way keeps its own time, since it may arrive. */
   stop?: AbortSignal | undefined;
 }
 
@@ -307,9 +309,12 @@ function since(iso: string): string {
 /** The notice of a good unattended run on older data: that it succeeded, and which source is old, since when. */
 function oldDataBody(old: { sources: OldSource[]; ranAfter: boolean }, redact: Redaction): string {
   const names = old.sources.map((s) => oneLine(redact.data(s.asset)));
-  const each = old.sources.slice(0, LISTED_ASSETS).map((s, i) => (s.loadedAt === null || s.ageSeconds === null
-    ? `${names[i]} (no whole load on record)`
-    : `${names[i]} since ${since(s.loadedAt)} (${spanText(Math.max(0, s.ageSeconds) * 1000)} ago)`));
+  const each = old.sources.slice(0, LISTED_ASSETS).map((s, i) => {
+    const who = s.kind === "transform" ? `transform ${names[i]}` : names[i];
+    return s.loadedAt === null || s.ageSeconds === null
+      ? `${who} (no whole ${s.kind === "transform" ? "build" : "load"} on record)`
+      : `${who} since ${since(s.loadedAt)} (${spanText(Math.max(0, s.ageSeconds) * 1000)} ago)`;
+  });
   const more = old.sources.length - each.length;
   const ran = old.ranAfter ? "The run succeeded and the after command ran" : "The run succeeded";
   return `${ran}, with old data: ${each.join(", ")}${more > 0 ? ` and ${more} more` : ""}. See it with: croft logs ${names[0]} --failed`;

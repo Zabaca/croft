@@ -15,6 +15,7 @@
 import { appendFileSync, mkdirSync } from "node:fs";
 import { join, relative } from "node:path";
 import type { CommandResult, Ctx, OptionValues } from "../cli/command.ts";
+import { LAUNCH_ENV } from "../cli/launcher.ts";
 import { CroftError, exitCodeFor, problem } from "../core/errors.ts";
 import type { Problem } from "../core/types.ts";
 import { logDir } from "../history/logs.ts";
@@ -24,7 +25,7 @@ import { type AfterConfig, afterSecretNames, alertSecretNames, findRoot, looseAl
 import { didYouMean } from "../project/suggest.ts";
 import { TICK_PASS_ENV } from "../schedule/user-tick.ts";
 import { type Delivery, failuresOf, type NotifyOptions, notifyScheduledFailure, type OldSource, sendPing } from "../schedule/notify.ts";
-import { AFTER_LOG_FILE, type AfterOutcome, runAfter } from "./after.ts";
+import { AFTER_LOG_FILE, type AfterOutcome, markAfterStarted, runAfter } from "./after.ts";
 import { redactValue } from "./redact.ts";
 import type { RunData, RunSummary } from "./runner.ts";
 
@@ -129,6 +130,7 @@ async function afterCommand(ctx: Ctx, project: Project, run: RunSummary, after: 
 
   o.say(`running the after command: ${shown}`);
   const started = Date.now();
+  const mark = markAfterStarted(dir, after.command.map((a) => env.redact(a)));
   const made = afterEnv(env, ctx.processEnv, after);
   let outcome: AfterOutcome;
   if (typeof made === "string") {
@@ -138,7 +140,7 @@ async function afterCommand(ctx: Ctx, project: Project, run: RunSummary, after: 
     if (o.job !== null) made.CROFT_JOB = o.job;
     made.CROFT_OLD_SOURCES = JSON.stringify(oldSources(run));
     outcome = await runAfter({
-      command: after.command, cwd: project.root, env: made, timeoutMs: after.timeoutMs, signal: o.signal,
+      command: after.command, cwd: project.root, env: made, timeoutMs: after.timeoutMs, signal: o.signal, onStart: mark.child,
       onLine: (line) => {
         const safe = env.redact(line);
         write(safe);
@@ -149,17 +151,21 @@ async function afterCommand(ctx: Ctx, project: Project, run: RunSummary, after: 
   if (outcome.ok) {
     // Written too, so that a command that printed nothing is still on record as the last one (croft status).
     write("croft: the after command finished");
+    mark.clear();
     o.say(`the after command finished (${((Date.now() - started) / 1000).toFixed(1)} s)`);
     return run;
   }
 
   // Never the command's output: it may hold what croft does not know to hide, and this goes to the webhook.
   const where = relative(project.root, log);
+  // Names only. By hand the command has all of them, so this is what says why it works there and not here.
+  const withheld = typeof made === "string" ? [] : withheldNames(env, ctx.processEnv, made);
+  if (withheld.length) write(env.redact(`croft: not handed to the command (after.secrets lists what it needs): ${withheld.join(", ")}`));
   write(`croft: the after command ${outcome.what}`);
   const stopped = outcome.reason === "stopped" || o.signal.aborted;
   const p: Problem = problem(stopped ? "INTERRUPTED" : "AFTER_FAILED", {
     message: `the after command (${shown}) ${outcome.what}`,
-    hint: `the run's data is committed and stays; croft does not retry the command. Its output is on stderr and in ${where}: fix it, then run the job again, or run the command by hand from the project folder`,
+    hint: `the run's data is committed and stays; croft does not retry the command. Its output is on stderr and in ${where}. It is not given your shell's environment, so it can work by hand and fail here: a variable it lacks goes in after.secrets${withheld.length ? ` (the log names what was left out)` : ""}. Fix it, then run the job again`,
     runId,
     fix: { kind: "manual", description: `fix the after command (croft.json "after"), then run it again` },
     details: { command: [...after.command], reason: outcome.reason, ...("status" in outcome ? { status: outcome.status } : {}), log: where },
@@ -173,6 +179,7 @@ async function afterCommand(ctx: Ctx, project: Project, run: RunSummary, after: 
     const runs = RunsDb.open(stateDir);
     try {
       runs.amendRun(runId, failed.data.status === "interrupted" ? "interrupted" : "failed", redactValue(failed, env));
+      mark.clear(); // only once the record says it: one left behind is reported as never finished
     } finally {
       runs.close();
     }
@@ -182,20 +189,27 @@ async function afterCommand(ctx: Ctx, project: Project, run: RunSummary, after: 
   return failed;
 }
 
-/** The sources the run went on without, and how old the data in their place is (CROFT_OLD_SOURCES): those that failed
- *  and may, and those it held for HTTP_WAIT, whether or not they may fail. A source the run did not take is not one. */
+/** The names of croft's environment, .env's included, that `made` does not hold. */
+function withheldNames(env: ProjectEnv, processEnv: Record<string, string | undefined>, made: Record<string, string>): string[] {
+  const own: readonly string[] = Object.values(LAUNCH_ENV);
+  return [...new Set([...Object.keys(processEnv), ...env.toJSON().names])].filter((n) => !Object.hasOwn(made, n) && !own.includes(n)).sort();
+}
+
+/** What the run went on without updating, and how old the data in its place is (CROFT_OLD_SOURCES): the sources that
+ *  failed and may, and the sources and transforms it held for HTTP_WAIT. One the run did not take is not listed. */
 export function oldSources(run: Pick<RunSummary, "data" | "problems">): OldSource[] {
   const out = new Map<string, OldSource>();
   for (const s of run.data.steps) {
-    if (s.usingLastGood) out.set(s.asset, { asset: s.asset, ...s.usingLastGood });
+    if (s.usingLastGood) out.set(s.asset, { asset: s.asset, kind: "ingest", ...s.usingLastGood });
   }
   // A run that built from an ingest it did not load says so as a warning alone: SOURCE_FAILED for one that failed
-  // before, HTTP_WAIT for one it held (runner.ts puts the load's date on it).
+  // before. HTTP_WAIT is the warning of one it held (runner.ts puts its kind and its load's date on it).
   for (const p of run.problems) {
     if ((p.code !== "SOURCE_FAILED" && p.code !== "HTTP_WAIT") || !p.asset || out.has(p.asset)) continue;
     const { loadedAt, ageSeconds } = p.details ?? {};
-    if (typeof loadedAt === "string" && typeof ageSeconds === "number") out.set(p.asset, { asset: p.asset, loadedAt, ageSeconds });
-    else if (p.code === "HTTP_WAIT" && loadedAt === null) out.set(p.asset, { asset: p.asset, loadedAt: null, ageSeconds: null });
+    const kind = p.details?.kind === "transform" ? "transform" : "ingest";
+    if (typeof loadedAt === "string" && typeof ageSeconds === "number") out.set(p.asset, { asset: p.asset, kind, loadedAt, ageSeconds });
+    else if (p.code === "HTTP_WAIT" && loadedAt === null) out.set(p.asset, { asset: p.asset, kind, loadedAt: null, ageSeconds: null });
   }
   return [...out.values()];
 }

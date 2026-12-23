@@ -13,7 +13,7 @@ import { cleanupProjects, cli, cliEnv, type CliResult, makeProject, runIn, start
 interface Post { path: string; type: string; body: string }
 
 const posts: Post[] = [];
-const world = { down: 0, retryAfter: "", gate: null as Promise<void> | null, webhookStatus: 200, pingStatus: 200, requests: 0 };
+const world = { enrich: 200, extra: false, down: 0, retryAfter: "", gate: null as Promise<void> | null, webhookStatus: 200, pingStatus: 200, requests: 0 };
 const server: Server<undefined> = Bun.serve({
   port: 0, hostname: "127.0.0.1",
   async fetch(req) {
@@ -22,8 +22,9 @@ const server: Server<undefined> = Bun.serve({
       world.requests++;
       if (world.gate) await world.gate;
       if (world.down) return new Response("upstream exploded", { status: world.down, ...(world.retryAfter ? { headers: { "retry-after": world.retryAfter } } : {}) });
-      return Response.json([{ id: 1, name: "a" }, { id: 2, name: "b" }]);
+      return Response.json([{ id: 1, name: "a" }, { id: 2, name: "b" }, ...(world.extra ? [{ id: 3, name: "c" }] : [])]);
     }
+    if (path === "/enrich") return new Response("{}", { status: world.enrich, headers: world.enrich === 429 ? { "retry-after": "3600" } : {} });
     posts.push({ path, type: req.headers.get("content-type") ?? "", body: await req.text() });
     return new Response("ok", { status: path.startsWith("/hook") ? world.webhookStatus : world.pingStatus });
   },
@@ -37,7 +38,7 @@ afterAll(async () => {
 });
 beforeEach(() => {
   posts.length = 0;
-  Object.assign(world, { down: 0, retryAfter: "", gate: null, webhookStatus: 200, pingStatus: 200, requests: 0 });
+  Object.assign(world, { enrich: 200, extra: false, down: 0, retryAfter: "", gate: null, webhookStatus: 200, pingStatus: 200, requests: 0 });
 });
 afterEach(async () => closeAllWarehouses());
 
@@ -151,8 +152,8 @@ describe("a good run", () => {
     world.down = 500;
     const r = await unattended(root);
     expect(r.code, r.stderr + r.stdout).toBe(0);
-    const old = JSON.parse(published(root)[1]!.old) as { asset: string; loadedAt: string; ageSeconds: number }[];
-    expect(old).toEqual([{ asset: "items", loadedAt: expect.stringMatching(/^\d{4}-/), ageSeconds: expect.any(Number) }]);
+    const old = JSON.parse(published(root)[1]!.old) as { asset: string; kind: string; loadedAt: string; ageSeconds: number }[];
+    expect(old).toEqual([{ asset: "items", kind: "ingest", loadedAt: expect.stringMatching(/^\d{4}-/), ageSeconds: expect.any(Number) }]);
     expect(pings()).toHaveLength(1);
     expect(alerts()).toHaveLength(1);
     expect(r.stderr).toContain("croft: notice of old data sent");
@@ -185,15 +186,42 @@ describe("a good run", () => {
     const r = await unattended(root);
     expect(r.code, r.stderr + r.stdout).toBe(0);
     expect(r.json!.problems.map((p: { code: string }) => p.code)).toEqual(["HTTP_WAIT"]);
-    const old = JSON.parse(published(root)[before]!.old) as { asset: string; loadedAt: string | null; ageSeconds: number | null }[];
+    const old = JSON.parse(published(root)[before]!.old) as { asset: string; kind: string; loadedAt: string | null; ageSeconds: number | null }[];
     expect(old).toEqual([loaded
-      ? { asset: "items", loadedAt: expect.stringMatching(/^\d{4}-/), ageSeconds: expect.any(Number) }
-      : { asset: "items", loadedAt: null, ageSeconds: null }]);
+      ? { asset: "items", kind: "ingest", loadedAt: expect.stringMatching(/^\d{4}-/), ageSeconds: expect.any(Number) }
+      : { asset: "items", kind: "ingest", loadedAt: null, ageSeconds: null }]);
     expect(alerts()).toHaveLength(1);
     expect(alert()).toMatchObject({ ok: true, outcome: "old_data", oldSources: old });
     expect(alert().text).toContain(loaded ? `with old data: items since ${old[0]!.loadedAt!.slice(0, 10)} ` : "with old data: items (no whole load on record). ");
     expect(pings()).toHaveLength(1);
 
+  });
+
+  // A transform that asks an API for each row is held by its 429 as a source is, and the run that holds it is good.
+  test.each([true, false])("a transform held for a wait is old data, told apart from a source (built before: %p)", async (built) => {
+    const enriched = `import { transform } from "@zabaca/croft";
+export default transform({
+  inputs: ["items"], key: "id", incremental: true,
+  async *rows({ newRows, http }) {
+    for await (const r of newRows("items")) { await http.get("${URL_}/enrich"); yield { id: r.id }; }
+  },
+});
+`;
+    const root = project({}, { "assets/items.ts": items(), "assets/enriched.ts": enriched });
+    if (built) expect((await unattended(root)).code).toBe(0);
+    Object.assign(world, { enrich: 429, extra: true });
+    expect((await unattended(root)).code).toBe(1);
+    posts.length = 0;
+    const before = published(root).length;
+    const r = await unattended(root);
+    expect(r.code, r.stderr + r.stdout).toBe(0);
+    const old = JSON.parse(published(root)[before]!.old) as { loadedAt: string | null }[];
+    expect(old).toEqual([built
+      ? { asset: "enriched", kind: "transform", loadedAt: expect.stringMatching(/^\d{4}-/), ageSeconds: expect.any(Number) }
+      : { asset: "enriched", kind: "transform", loadedAt: null, ageSeconds: null }] as never);
+    expect(alerts()).toHaveLength(1);
+    expect(alert()).toMatchObject({ ok: true, outcome: "old_data", oldSources: old });
+    expect(alert().text).toContain(built ? `with old data: transform enriched since ${old[0]!.loadedAt!.slice(0, 10)} ` : "with old data: transform enriched (no whole build on record). ");
   });
 
   test("the notice in plain text opens with the words an alert does not have", async () => {
@@ -433,6 +461,65 @@ describe("the after command", () => {
     const logs = await read(["logs", good.json!.data.runId]);
     expect(logs.stdout).toContain(`── after · ${good.json!.data.runId}\n`);
     expect(logs.stdout).toContain("croft: the after command finished");
+  });
+
+  // Killed croft records nothing: the run stays "succeeded", and only the missing ping would tell.
+  test("one croft never saw finish is reported by status and logs, once neither croft nor the command runs", async () => {
+    const root = project();
+    writeFileSync(join(root, "publish.hangs"), "");
+    const { proc, done } = startCli(root, ["run", "--unattended", "--json"], env());
+    const sleeper = () => (existsSync(join(root, "sleeper.pid")) ? Number(readFileSync(join(root, "sleeper.pid"), "utf8")) : 0);
+    await until(sleeper);
+    const runs = RunsDb.open(join(root, ".croft"));
+    const runId = runs.listRuns({ limit: 1 })[0]!.id;
+    runs.close();
+    const status = async () => (await cli(root, ["status", "--json"], env())).json!;
+    expect((await status()).data.afterFailed, "croft is at work").toBeUndefined();
+    proc.kill("SIGKILL");
+    await done;
+    const command = (JSON.parse(readFileSync(join(root, ".croft", "logs", runId, "_after.started"), "utf8")) as { child: { pid: number } }).child.pid;
+    try {
+      expect(alive(command)).toBe(true);
+      expect((await status()).data.afterFailed, "the command is at work").toBeUndefined();
+      expect((await cli(root, ["logs", runId], env())).stdout).not.toContain("failed (AFTER_FAILED)");
+    } finally {
+      process.kill(sleeper(), "SIGKILL");
+    }
+    await until(() => !alive(command));
+    const after = await status();
+    expect(after.data).toMatchObject({ healthy: false, afterFailed: { runId, code: "AFTER_FAILED" } });
+    expect(after.data.afterFailed.message).toContain("never finished as far as croft saw");
+    expect(after.next).toContainEqual({ command: `croft logs ${runId}`, reason: "the after command failed" });
+    const logs = await cli(root, ["logs", runId], env());
+    expect(logs.stdout).toContain(`── after · ${runId} · failed (AFTER_FAILED)`);
+    expect(logs.stdout).toContain("publishing with [redacted:DEPLOY_TOKEN]");
+    noSecrets(root, logs);
+    // The next one that finishes clears it.
+    rmSync(join(root, "publish.hangs"));
+    expect((await unattended(root)).code).toBe(0);
+    expect((await status()).data.afterFailed).toBeUndefined();
+  }, 30_000);
+
+  // By hand it runs with the shell's variables and works; the failure has to say what it did not get.
+  test("a failure names what was withheld, never a value, and points to after.secrets", async () => {
+    const root = project();
+    writeFileSync(join(root, ".env"), "FROM_FILE=value-in-the-file\n");
+    writeFileSync(join(root, "publish.fails"), "");
+    const r = await unattended(root, [], { SSH_AUTH_SOCK: "/tmp/agent-socket-value" });
+    const p = r.json!.problems.find((x: { code: string }) => x.code === "AFTER_FAILED");
+    expect(p.hint).toContain("a variable it lacks goes in after.secrets (the log names what was left out)");
+    const log = readFileSync(join(root, p.details.log), "utf8");
+    const line = log.split("\n").find((l) => l.startsWith("croft: not handed to the command (after.secrets lists what it needs): "))!;
+    const names = line.slice(line.indexOf(": ", 7) + 2).split(", ");
+    for (const n of ["SSH_AUTH_SOCK", "FROM_FILE", "API_KEY", "WEBHOOK_URL", "PING_URL"]) expect(names).toContain(n);
+    for (const n of ["PATH", "HOME", "DEPLOY_TOKEN", "CROFT_RUN_ID"]) expect(names).not.toContain(n);
+    expect(log).not.toContain("agent-socket-value");
+    expect(log).not.toContain("value-in-the-file");
+    noSecrets(root, r);
+    // One that finishes says nothing of it.
+    rmSync(join(root, "publish.fails"));
+    const good = await unattended(root);
+    expect(readFileSync(join(root, ".croft", "logs", good.json!.data.runId, "_after.log"), "utf8")).not.toContain("not handed to the command");
   });
 
   test("a flood of output is cut to its start and its end, and the time limit still holds", async () => {

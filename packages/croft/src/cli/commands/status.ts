@@ -71,7 +71,7 @@ import type { ResolvedAsset, ResolvedProject } from "../../project/resolve.ts";
 import { type Project, settingsWords, stateDirProblem, warehouseExists } from "../../project/root.ts";
 import { readServeRecord } from "../../read/locate.ts";
 import { deletedByCroft } from "../../safety/trash.ts";
-import { AFTER_LOG_FILE, afterProblem } from "../../run/after.ts";
+import { afterRecord } from "../../run/after.ts";
 import { type EngineChange, engineWords } from "../../run/engine-change.ts";
 import { lastGoodAt, sourceFailed, usingLastGoodOf } from "../../run/last-good.ts";
 import { editedProblem, engineChangeOf, staleReasons, type StaleView } from "../../run/staleness.ts";
@@ -934,11 +934,16 @@ export async function runStatus(ctx: Ctx, deps: StatusDeps = {}): Promise<Comman
   return { data: state.data, problems: [...state.problems, ...state.edited, ...state.scheduling], next, ok: true, exit: check && unhealthy ? 1 : 0 };
 }
 
-/** The latest run that ran an after command, when that command failed; null when it did not, or none has. */
+/** The latest run whose after command is over, when it failed or croft never saw it finish; null when it went well, or
+ *  none has run. */
 function lastAfterFailure(db: RunsDb, stateDir: string): { runId: string; at: string; code: string; message: string } | null {
-  const last = db.listRuns({ limit: 500 }).find((r) => existsSync(join(logDir(stateDir, r.id), AFTER_LOG_FILE)));
-  const p = last && afterProblem(last.summary);
-  return p ? { runId: last.id, at: last.finishedAt ?? last.startedAt, code: p.code, message: p.message } : null;
+  for (const r of db.listRuns({ limit: 500 })) {
+    const after = afterRecord(logDir(stateDir, r.id), r.id, r.summary);
+    if (!after || after.running) continue;
+    const p = after.error;
+    return p ? { runId: r.id, at: r.finishedAt ?? r.startedAt, code: p.code, message: p.message } : null;
+  }
+  return null;
 }
 
 /** next[] of the status envelope: the failed assets' logs, a dry run for the stale ones, a run for the held ones.
