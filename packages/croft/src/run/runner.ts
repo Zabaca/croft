@@ -85,7 +85,7 @@ import { deletedByCroft } from "../safety/trash.ts";
 import { canonicalPath } from "../db/connect.ts";
 import { lakeOption } from "../db/lake.ts";
 import { openWarehouse, type DuckWarehouse } from "../db/warehouse.ts";
-import { allCatalog, type CatalogAsset, getCatalog } from "../history/catalog.ts";
+import { allCatalog, type CatalogAsset, cursorState, getCatalog } from "../history/catalog.ts";
 import { acquire, release, tryAcquire, holderOf } from "../history/leases.ts";
 import { logDir, logPath, NOT_STARTED_RECORD, openLog, type LogWriter, writeRunRecord } from "../history/logs.ts";
 import { reconcile } from "../history/reconcile.ts";
@@ -447,7 +447,10 @@ function inputsOf(step: PlannedStep): string[] {
 
 function cursorTypes(runs: RunsDb): Record<string, CursorType> {
   const out: Record<string, CursorType> = {};
-  for (const c of allCatalog(runs)) if (c.cursor?.type) out[c.asset] = c.cursor.type;
+  for (const c of allCatalog(runs)) {
+    const type = cursorState(c)?.type;
+    if (type) out[c.asset] = type;
+  }
   return out;
 }
 

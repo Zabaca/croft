@@ -41,7 +41,9 @@ import { join } from "node:path";
 import { CroftError } from "../core/errors.ts";
 import { formatInstant, now as clockNow, parseInstant } from "../core/time.ts";
 import type { CursorType, DryRunConfirmation, DryRunData, DryRunStep, DryRunWindow, Impact, Problem } from "../core/types.ts";
-import { allCatalog, type CatalogAsset } from "../history/catalog.ts";
+import { allCatalog, type CatalogAsset, cursorState } from "../history/catalog.ts";
+import { fillMirror } from "../history/lake-mirror.ts";
+import { ProjectEnv } from "../project/env.ts";
 import { listLeases } from "../history/leases.ts";
 import { RUNS_DB_FILE, RunsDb } from "../history/runs-db.ts";
 import { changeCommand } from "../load/config-change.ts";
@@ -73,6 +75,8 @@ export interface DryRunInput {
   /** The clock --from's relative values and `today` are read with (CROFT_NOW). */
   now?: Date;
   importTimeoutMs?: number;
+  /** The project's secrets, for a lake's login. Default: loaded from the project. */
+  env?: ProjectEnv;
 }
 
 export interface Next { command: string; reason: string }
@@ -128,6 +132,8 @@ function readHistory(project: Project, now: Date): History {
 export async function dryRun(i: DryRunInput): Promise<DryRunOutcome> {
   const { project } = i;
   const now = i.now ?? clockNow();
+  // A lake project: what any machine built, before the mirror is read. An unreachable lake is a warning.
+  const memory = await fillMirror(project, () => i.env ?? ProjectEnv.load(project.root));
   const history = readHistory(project, now);
   const entries = new Map(history.catalog.map((c) => [c.asset, c]));
   const planned = await planRun({
@@ -145,7 +151,7 @@ export async function dryRun(i: DryRunInput): Promise<DryRunOutcome> {
   // (UNKNOWN_TABLE with a did-you-mean edit fix).
   const plan = await withProjectChecks(planned, project);
   const steps: DryRunStep[] = [];
-  const problems: Problem[] = [...plan.problems];
+  const problems: Problem[] = [...(memory.problem ? [memory.problem] : []), ...plan.problems];
   /** Steps that would fail before they run, or are skipped because an input would: the runner skips what reads
    *  them. (A step skipped for --from does not block its readers: they read its table as it is.) */
   const blocked = new Map<string, string>();
@@ -262,8 +268,8 @@ export async function dryRun(i: DryRunInput): Promise<DryRunOutcome> {
 export function windowOf(step: PlannedStep, entry: CatalogAsset | null, o: { timezone: string; now: Date; from?: string }): DryRunWindow | null {
   const inc = step.incremental;
   if (inc.kind !== "cursor") return null;
-  const saved = entry?.cursor?.value ?? null;
-  const savedType = entry?.cursor?.type ?? null;
+  const saved = cursorState(entry)?.value ?? null;
+  const savedType = cursorState(entry)?.type ?? null;
   if (o.from !== undefined) {
     const since = fromSince(step, o.from, { value: saved, type: savedType }, { timezone: o.timezone, now: o.now });
     if (since.value === undefined) return null;
@@ -431,7 +437,9 @@ export function pendingEstimate(step: PlannedStep, entry: CatalogAsset | null,
       continue;
     }
     if (!e.lastLoadedAt || !later(e.lastLoadedAt, seen.seenLoadedAt)) continue;
-    const written = (c.history.writes.get(input) ?? []).filter((w) => later(w.finishedAt, seen.seenLoadedAt!)).reduce((n, w) => n + w.rows, 0);
+    // The lake's own record of the writes not yet processed, whichever machine made them; else this machine's history.
+    const writes = e.lake?.writes?.map((w) => ({ finishedAt: w.at, rows: w.rows })) ?? c.history.writes.get(input) ?? [];
+    const written = writes.filter((w) => later(w.finishedAt, seen.seenLoadedAt!)).reduce((n, w) => n + w.rows, 0);
     total += Math.min(e.rows, Math.max(1, written));
   }
   return { rows: total, unknown };

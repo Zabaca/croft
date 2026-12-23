@@ -4,6 +4,7 @@
 // unknown asset, another rename not finished), applyRename takes the leases and the write lock and moves
 // everything in a crash-safe order; the same command again finishes a rename that stopped. croft never edits user
 // code: the references come back in data.references and as file:line lines. Spec in commands/index.ts.
+import { fillMirror } from "../../history/lake-mirror.ts";
 import { CroftError } from "../../core/errors.ts";
 import type { LockHolder } from "../../core/types.ts";
 import { applyRename, planRename, type RenameReference, type RenameResult } from "../../project/rename.ts";
@@ -38,6 +39,8 @@ export const rename: CommandImpl<RenameData> = {
       });
     }
     const project = ctx.project;
+    // A lake project: what a rename moves, and what it may not overwrite, is what any machine built.
+    await fillMirror(project, () => ctx.env, { writes: true });
     const plan = await planRename(project.root, from, to, { project });
     const fault = ctx.processEnv.CROFT_FAULT;
     const result = await applyRename(project.root, plan, {

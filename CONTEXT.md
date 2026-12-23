@@ -36,10 +36,10 @@ _Avoid_: Database (alone), data lake (for the warehouse file)
 The `.croft/` folder croft owns: run history, trash, staging, previews, leases and generated types. Never edited by hand.
 
 **Bookkeeping**:
-croft's own records of each asset, column, input position, file and write, kept in the warehouse's `_croft` schema so they commit atomically with the data they describe. A copy of part of it lives in **Run history**.
+croft's own records of each asset, column, input position, file and write, kept in the warehouse's `_croft` schema so they commit atomically with the data they describe. A copy of part of it lives in **Run history**; in a **Lake** project that copy is filled from the lake before it is read, so every machine knows what any of them built.
 
 **Run history**:
-The local `runs.sqlite` in the **State folder**: runs, steps, leases, schedule state and settings.
+The local `runs.sqlite` in the **State folder**: runs, steps, leases, schedule state and settings. It stays on its machine, in a **Lake** project too: another machine sees the tables, never the runs or their logs.
 
 **Loaded-at**:
 The `_loaded_at` column croft adds to every table, recording when each row last changed. Unchanged rows keep theirs, so replacing a table does not wake what reads it.

@@ -65,6 +65,7 @@ import { lakeOption } from "../db/lake.ts";
 import { type DuckWarehouse, type LeaseSql, openWarehouse, type WarehouseOptions } from "../db/warehouse.ts";
 import type { CatalogAsset } from "../history/catalog.ts";
 import { putCatalog } from "../history/catalog.ts";
+import { fillMirror } from "../history/lake-mirror.ts";
 import { LogWriter } from "../history/logs.ts";
 import { newRunId, RunsDb } from "../history/runs-db.ts";
 import { requestBudget } from "../http/budget.ts";
@@ -191,6 +192,8 @@ export async function runPreview(i: PreviewInput): Promise<PreviewOutcome> {
   // Asset output that escapes its step's scope reaches stderr redacted with this project's .env (core/output.ts).
   setOutputRedactor((t) => env.redact(t));
   const stateDir = project.paths.stateDir;
+  // A lake project: the plan and the diff start from what any machine built (history/lake-mirror.ts).
+  await fillMirror(project, () => env, { writes: true });
   const mirror = readMirror(stateDir);
   // Every asset's secrets are hidden in samples, and a transform input that names no asset fails its step, as in
   // a run (runner.ts withProjectChecks).

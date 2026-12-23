@@ -54,8 +54,8 @@ export interface RunEntry {
 }
 
 export type LogsData =
-  | { mode: "logs"; target: { kind: "asset" | "run" | "latest"; value: string | null }; steps: StepLog[]; followed: boolean }
-  | { mode: "runs"; target: { kind: "asset" | "run" | "latest"; value: string | null }; runs: RunEntry[]; limit: number };
+  | { mode: "logs"; target: { kind: "asset" | "run" | "latest"; value: string | null }; steps: StepLog[]; followed: boolean; note?: string }
+  | { mode: "runs"; target: { kind: "asset" | "run" | "latest"; value: string | null }; runs: RunEntry[]; limit: number; note?: string };
 
 export const RUNS_LIMIT = 20;
 const FAILED = new Set<string>(FAILED_STATUSES);
@@ -154,6 +154,11 @@ function strip(s: StepLog & { size?: number; path?: string }): StepLog {
   return rest;
 }
 
+/** Why there is nothing to show in a lake project: the tables are shared, run history is this machine's own. */
+function elsewhereNote(project: Project): { note?: string } {
+  return project.config.lake ? { note: "a run's log, and how long it took, stay on the machine that ran it" } : {};
+}
+
 export const logs: CommandImpl<LogsData> = {
   async run(ctx) {
     const project = ctx.project;
@@ -163,14 +168,20 @@ export const logs: CommandImpl<LogsData> = {
     const db = openRunsDb(project.paths.stateDir);
     if (!db) {
       if (target.kind === "run") throw missingRun(target.value!);
+      const note = elsewhereNote(project);
       const data: LogsData = ctx.values.runs === true
-        ? { mode: "runs", target, runs: [], limit: RUNS_LIMIT }
-        : { mode: "logs", target, steps: [], followed: false };
-      return { data, problems: [], next: [{ command: target.kind === "asset" ? `croft run ${target.value}` : "croft run", reason: "nothing has run yet" }] };
+        ? { mode: "runs", target, runs: [], limit: RUNS_LIMIT, ...note }
+        : { mode: "logs", target, steps: [], followed: false, ...note };
+      const next = note.note ? [{ command: "croft status", reason: "see when each table was last written, by any machine" }]
+        : [{ command: target.kind === "asset" ? `croft run ${target.value}` : "croft run", reason: "nothing has run yet" }];
+      return { data, problems: [], next };
     }
     try {
       const { dead } = runningEntries(db, project.timezone);
-      if (ctx.values.runs === true) return { data: listRuns(ctx, db, target, failed, dead), problems: [], next: [] };
+      if (ctx.values.runs === true) {
+        const data = listRuns(ctx, db, target, failed, dead);
+        return { data: data.mode === "runs" && data.runs.length === 0 ? { ...data, ...elsewhereNote(project) } : data, problems: [], next: [] };
+      }
 
       const { steps } = stepsFor(db, target, failed, dead);
       const logsOut = steps.map((s) => stepLog(ctx, project, s, dead, lines));
@@ -178,7 +189,8 @@ export const logs: CommandImpl<LogsData> = {
       if (steps.length === 0 && target.kind === "asset") {
         next.push(failed
           ? { command: `croft logs ${target.value}`, reason: `no failed step of ${target.value}; this shows its last step` }
-          : { command: `croft run ${target.value}`, reason: `${target.value} has not run yet` });
+          : project.config.lake ? { command: "croft status", reason: `no run of ${target.value} on this machine; status shows when its table was last written` }
+            : { command: `croft run ${target.value}`, reason: `${target.value} has not run yet` });
       }
       if (logsOut.some((l) => l.truncated) && lines === DEFAULT_TAIL_LINES) {
         next.push({ command: `croft logs ${[ctx.positionals[0], failed ? "--failed" : ""].filter(Boolean).join(" ")} --lines 1000`.replace(/\s+/g, " "), reason: "earlier log lines were cut" });
@@ -187,16 +199,17 @@ export const logs: CommandImpl<LogsData> = {
         await followSteps(ctx, db, project, target, failed, logsOut, lines);
         return { data: { mode: "logs", target, steps: logsOut.map(strip), followed: true }, problems: [], next };
       }
-      return { data: { mode: "logs", target, steps: logsOut.map(strip), followed: false }, problems: [], next };
+      return { data: { mode: "logs", target, steps: logsOut.map(strip), followed: false, ...(logsOut.length === 0 ? elsewhereNote(project) : {}) }, problems: [], next };
     } finally {
       db.close();
     }
   },
   human(result) {
     const d = result.data;
-    if (d.mode === "runs") return formatRuns(d.runs);
+    const note = d.note ? `\n${d.note}` : "";
+    if (d.mode === "runs") return formatRuns(d.runs) + note;
     if (d.followed) return undefined;   // already printed as it arrived
-    return formatLogs(d);
+    return formatLogs(d) + note;
   },
 };
 

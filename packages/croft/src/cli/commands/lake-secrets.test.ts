@@ -52,12 +52,12 @@ console.log(Object.entries(secrets).map(([k, v]) => k + "=" + v).join("\\n"));
     // The first run creates the lake; the secrets come only from the command.
     const first = await times(["run", "--foreground", "--json"], 1);
     expect(first.exit, first.stdout.slice(0, 600)).toBe(0);
-    for (const argv of [["query", "select count(*) as n from orders", "--json"], ["describe", "orders", "--json"], ["context", "--json"], ["maintain", "--dry-run", "--json"], ["doctor", "--json"]]) {
+    for (const argv of [["query", "select count(*) as n from orders", "--json"], ["describe", "orders", "--json"], ["context", "--json"], ["status", "--json"], ["validate", "--json"], ["maintain", "--dry-run", "--json"], ["doctor", "--json"]]) {
       const r = await times(argv, 1);
       expect(r.exit, `croft ${argv[0]}: ${r.stdout.slice(0, 600)}`).toBe(0);
     }
     // A command that does not open the lake never runs it.
-    for (const argv of [["status", "--json"], ["validate", "--json"], ["logs", "--json"]]) await times(argv, 0);
+    for (const argv of [["logs", "--json"], ["validate", "--hook", "--json"]]) await times(argv, 0);
 
     // doctor says that it ran it, once, and for what.
     const doctor = await cli(["doctor", "--json"], { cwd: p.root, env });

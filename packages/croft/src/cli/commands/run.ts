@@ -27,6 +27,8 @@ import { CroftError, isCode } from "../../core/errors.ts";
 import type { DryRunData, Problem, StepResult } from "../../core/types.ts";
 import { logDir } from "../../history/logs.ts";
 import { allCatalog } from "../../history/catalog.ts";
+import { fillMirror } from "../../history/lake-mirror.ts";
+import type { ProjectEnv } from "../../project/env.ts";
 import { isRunId, RunsDb } from "../../history/runs-db.ts";
 import { discoverAssets } from "../../project/discover.ts";
 import type { Project } from "../../project/root.ts";
@@ -94,7 +96,9 @@ interface PlanFlags { selectors: readonly string[]; only: boolean; upstream: boo
 
 /** The run's plan, from the catalog mirror in runs.sqlite (never the warehouse). A run by hand holds what is inside
  *  a known wait (D105). */
-async function planFor(project: Project, f: PlanFlags, now: Date): Promise<RunPlan> {
+async function planFor(project: Project, env: () => ProjectEnv, f: PlanFlags, now: Date, o: { fill: boolean }): Promise<RunPlan> {
+  // A lake project plans from what any machine built (history/lake-mirror.ts): the mirror is filled first.
+  if (o.fill) await fillMirror(project, env, { writes: true });
   if (f.due) return duePlan(project, f.selectors, f.due.now);
   const catalog = readMirror(project.paths.stateDir);
   return planRun({
@@ -215,7 +219,7 @@ export const run: CommandImpl<RunData | DryRunData> = {
     if (v["dry-run"] === true) {
       // Always in this process: it reads runs.sqlite and the asset files, and never waits.
       if (dispatchOf(ctx)?.confirmToken !== undefined) refuseToken();
-      const out = await dryRun({ project, ...flags, allowShrink, now: ctx.now() });
+      const out = await dryRun({ project, ...flags, allowShrink, now: ctx.now(), env: ctx.env });
       return { data: out.data, problems: out.problems, next: out.next, exit: out.exit, ok: out.exit === 0 };
     }
     const runIdFlag = str(v["run-id"]);
@@ -256,7 +260,7 @@ export const run: CommandImpl<RunData | DryRunData> = {
     let planned: RunPlan | undefined;
     if (!foreground) {
       // Report usage problems here, at once, rather than from a child nobody is watching.
-      const plan = planned = await planFor(project, flags, ctx.now());
+      const plan = planned = await planFor(project, () => ctx.env, flags, ctx.now(), { fill: true });
       checkRunFlags(plan, { selectors, ...(from !== undefined ? { from } : {}), allowShrink, rebuild, ...(confirmToken !== undefined ? { confirmToken } : {}) });
       const willRun = plan.steps.some((s) => s.action !== "skip" && !s.hold && loadErrors(s).length === 0);
       if (willRun) {
@@ -284,7 +288,8 @@ export const run: CommandImpl<RunData | DryRunData> = {
     // records its own.
     let plan: RunPlan;
     try {
-      plan = planned ?? await planFor(project, flags, ctx.now());
+      // A detached child of a run by hand: its parent filled the mirror a moment ago.
+      plan = planned ?? await planFor(project, () => ctx.env, flags, ctx.now(), { fill: due || !detachedChild });
     } catch (e) {
       if (detachedChild && runIdFlag !== undefined) {
         const err = croftError(e) ?? new CroftError("INTERNAL_ERROR", { message: String(e), hint: "report this croft bug" });

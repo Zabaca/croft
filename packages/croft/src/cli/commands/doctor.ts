@@ -1119,6 +1119,9 @@ async function checkAssets(r: Report, d: DoctorDeps, project: Project, bindingOk
   let assets: number;
   try {
     const { validateProject } = await import("./validate.ts");
+    // A lake project: validate what any machine built. An unreachable lake is the lake checks' finding, not this one's.
+    const { fillMirror } = await import("../../history/lake-mirror.ts");
+    await fillMirror(project, () => envOf(r, d, project));
     const report = await validateProject({ project, env: envOf(r, d, project), importTimeoutMs: 5000, modeFiles: false });
     problems = report.problems;
     assets = report.data.assets.length;

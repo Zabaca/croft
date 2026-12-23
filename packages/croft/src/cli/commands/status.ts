@@ -61,6 +61,7 @@ import { assessCopyPolicy, type CloneProbe, copyCostlyProblem, notClonedProblem,
 import { failedPassProblem, type MaintenanceView, maintenanceView, readState } from "../../db/lake-maintenance-state.ts";
 import { readCopyStatus, readCopyView, type ReadCopyView, readCopyWords } from "../../db/readcopy.ts";
 import { allCatalog, type CatalogAsset } from "../../history/catalog.ts";
+import { fillMirror } from "../../history/lake-mirror.ts";
 import { readMoveRecord } from "../../history/mirror-home.ts";
 import { type DriftEntry, driftNote, recentDrift } from "../../history/drift.ts";
 import { logDir, tail } from "../../history/logs.ts";
@@ -94,7 +95,16 @@ export interface RunningEntry {
   rowsFetched: number | null;
 }
 
-export interface LastRun { runId: string; at: string; status: string; code: string | null }
+export interface LastRun {
+  /** null in a lake project for a write this machine's run history does not have (elsewhere). */
+  runId: string | null;
+  at: string;
+  status: string;
+  code: string | null;
+  /** Lake projects: another machine wrote the table last. `at` is the lake's record of that write; its log and how
+   *  long it took stayed on that machine. */
+  elsewhere?: true;
+}
 
 /** One row of `croft status`. `status` is the one-word state the STATUS column starts with. */
 export interface StatusAsset {
@@ -585,7 +595,7 @@ async function schedulerView(root: string, now: Date, rec: SchedulingRecord, vie
  * Everything `status` shows, from files, the catalog mirror and runs.sqlite only. `resolved` passes asset files
  * already resolved (resolveAssets); otherwise they are resolved here.
  */
-export async function collectStatus(project: Project, now: Date, o: { resolved?: ResolvedProject | null } & StatusDeps = {}): Promise<ProjectState> {
+export async function collectStatus(project: Project, now: Date, o: { resolved?: ResolvedProject | null; filled?: boolean } & StatusDeps = {}): Promise<ProjectState> {
   const tz = project.timezone;
   const discovery = await discoverAssets(project.root, { assetsDir: project.paths.assetsDir });
   const resolution = o.resolved !== undefined ? { resolved: o.resolved, problems: [] } : await resolveAssets(project);
@@ -621,12 +631,17 @@ export async function collectStatus(project: Project, now: Date, o: { resolved?:
       const cat = byName.get(name) ?? null;
       const def = definitions.get(name) ?? null;
       const kind = kindOf(def, cat, file, sniffKind);
-      // Its latest step, or the one before a skip for an input that has been fixed since (shownSteps).
-      const step = shown?.(name) ?? null;
+      // Its latest step, or the one before a skip for an input that has been fixed since (shownSteps). In a lake
+      // project another machine may have done better or other since: then this machine's step is history.
+      const own = shown?.(name) ?? null;
+      const superseded = own !== null && writtenSince(own, cat, o.filled === true, dead);
+      const step = superseded ? null : own;
       const stepStatus = step ? effectiveStatus(step, dead) : null;
       let lastRun: LastRun | null = null;
       if (step) {
         lastRun = { runId: step.runId, at: zoned(step.finishedAt ?? step.startedAt, tz)!, status: stepStatus!, code: step.error?.code ?? null };
+      } else if (cat?.lake?.writtenAt && (superseded || cat.lake.elsewhere || !cat.lastRunId)) {
+        lastRun = { runId: null, at: zoned(cat.lake.writtenAt, tz)!, status: "ok", code: null, elsewhere: true };
       } else if (cat?.lastRunId) {
         lastRun = { runId: cat.lastRunId, at: zoned(cat.lastLoadedAt, tz) ?? "", status: "ok", code: null };
       }
@@ -654,7 +669,8 @@ export async function collectStatus(project: Project, now: Date, o: { resolved?:
       // A skipped step is no run of the code: the table still holds what the last step that ran built.
       let edited = false;
       if (file && status !== "running") {
-        const ran = step && step.status !== "skipped" && step.attempt >= 1 ? step : db ? lastRanStep(db, name) : null;
+        // Superseded: the lake's code hash is what built the table; this machine's last run is older.
+        const ran = step && step.status !== "skipped" && step.attempt >= 1 ? step : db && !superseded ? lastRanStep(db, name) : null;
         const current = def?.codeHash;
         const ranWith = ran?.codeHash ?? cat?.codeHash ?? null;
         // A code hash that differs only because croft.json's timezone or DuckDB changed is no edit (resolve.ts
@@ -805,6 +821,22 @@ export async function renamedProblems(project: Project, discovered: readonly Dis
   }
 }
 
+/**
+ * Whether this machine's latest step of an asset says nothing about its table any more (lake projects only): another
+ * machine wrote the table after the step ended, or removed it. A step still running is news either way. `filled`: the
+ * mirror says what the lake says now, so an asset without an entry has no table there.
+ */
+function writtenSince(step: StepRecord, cat: CatalogAsset | null, filled: boolean, dead: Set<string>): boolean {
+  const status = effectiveStatus(step, dead);
+  if (status === "running") return false;
+  // A delete's own step stays: it says where the table went (croft restore).
+  if (!cat) return filled && (status === "ok" || status === "unchanged") && step.reason !== "deleted";
+  // The table is as this very run left it: whatever the clocks of two machines say, it is not behind.
+  if (cat.lastRunId === step.runId) return false;
+  const written = cat.lake?.writtenAt;
+  return !!written && epochMs(written) > Date.parse(step.finishedAt ?? step.startedAt);
+}
+
 /** Whether instant `a` is later than `b` (microseconds count; text order when either does not parse). */
 function later(a: string, b: string): boolean {
   try {
@@ -911,10 +943,13 @@ export const status: CommandImpl<StatusData> = {
 
 export async function runStatus(ctx: Ctx, deps: StatusDeps = {}): Promise<CommandResult<StatusData>> {
   const project = ctx.project;
+  // A lake project shows what the lake records, whichever machine wrote it; unreachable, the mirror with a warning.
+  const memory = await fillMirror(project, () => ctx.env);
   const state = await collectStatus(project, ctx.now(), {
-    home: deps.home ?? croftHome(ctx.processEnv), extensions: deps.extensions ?? { env: ctx.processEnv },
+    home: deps.home ?? croftHome(ctx.processEnv), extensions: deps.extensions ?? { env: ctx.processEnv }, filled: memory.filled,
     ...(deps.scheduleView ? { scheduleView: deps.scheduleView } : {}),
   });
+  if (memory.problem) state.problems.unshift(memory.problem);
   const check = ctx.values.check === true;
   const unhealthy = !state.data.healthy;
   const next = statusNext(state.data.assets);
@@ -1032,7 +1067,7 @@ export function formatStatus(d: StatusData, now: Date, o: { tz?: string; problem
   const rows = d.assets.map((a) => [
     a.asset,
     a.rows === null ? "—" : formatCount(a.rows),
-    a.lastRun ? ago(a.lastRun.at, now) : "—",
+    a.lastRun ? `${ago(a.lastRun.at, now)}${a.lastRun.elsewhere ? ", elsewhere" : ""}` : "—",
     nextText(a.next, tz, now),
     statusText(a, now, renamed.get(a.asset), config.get(a.asset)),
   ]);

@@ -96,13 +96,26 @@ A catalog database that holds another lake is LAKE_CATALOG_MISMATCH: another Duc
 another bucket folder than `lake.bucket` names. croft never migrates a lake and never overrides its data path; point
 `lake.catalog.database` at a database of croft's own.
 
+## What every machine sees, and what stays where it ran
+
+What croft knows of each table (that it is built, its rows and columns, when it was last written, the saved cursor, the
+code it was built with, how far a transform has read its inputs) is in the lake, and every machine reads it: `croft
+run`, `run --dry-run`, `status`, `context`, `describe`, `validate` and `new` take it from there, so a machine with an
+empty `.croft/` folder builds nothing that is built, and continues every cursor. Only the catalog is asked, not the
+bucket.
+
+Run history stays on the machine that ran: `croft logs`, a run's duration, the scheduler's approvals and state, and the
+trash. So `croft status` shows a write this machine's run history does not have (another machine made it, or `.croft/`
+is new) as `2 h ago, elsewhere`, with no run id. With the
+catalog unreachable, `status` and the dry run show what this machine last saw and say so; a run fails.
+
 ## One writing machine
 
 One machine writes a lake, one write at a time. croft takes a lock of its own on the machine (`.croft/lake-write.lock`)
 in place of the file's lock: a second `croft run` waits for the first, then gets DB_BUSY naming the holder; a writer
 that was killed is reclaimed by the next. Every write records which machine made it (`_croft.meta`, one row `writer.<machine>` each),
 and `croft doctor` warns with LAKE_OTHER_WRITER when another machine has written since this machine's last write. Writing from two machines is not
-supported: they would not know of each other's runs. Every machine keeps a record of its own, ordered by a counter that follows the
+supported: neither sees a run the other has in progress. Every machine keeps a record of its own, ordered by a counter that follows the
 lake's commit order (never by a machine's clock, which may run behind), so one machine's write does not hide another's.
 The warning stays for 7 days after the other machine's write (or after the write of this machine that found it), however
 many clean writes this machine makes meanwhile, and names the other machine and when it wrote. A machine is told apart by the platform's machine id; where that changes at every start (some

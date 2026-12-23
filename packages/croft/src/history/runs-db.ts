@@ -483,7 +483,10 @@ export class RunsDb {
               WHERE s.asset = ? AND s.status = 'ok' ORDER BY s.started_at DESC, s.attempt DESC LIMIT 1`)
       .get(asset) as { run_id: string; started_at: string | null; summary: string | null } | null;
     if (!row) return null;
-    const wrote = this.catalogGet<{ lastRunId?: unknown } | null>(asset)?.value?.lastRunId;
+    const entry = this.catalogGet<{ lastRunId?: unknown; lake?: { elsewhere?: unknown } } | null>(asset)?.value;
+    // A lake written from another machine since: its rows are not the ones that run checked.
+    if (entry?.lake?.elsewhere === true) return null;
+    const wrote = entry?.lastRunId;
     if (typeof wrote === "string" && wrote !== row.run_id && wrote !== o.runId) {
       const later = this.getRun(wrote);
       if (later && later.startedAt >= (row.started_at ?? "")) return null;

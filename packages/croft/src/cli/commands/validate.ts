@@ -56,7 +56,8 @@ import { catalogTls } from "../../db/catalog-tls.ts";
 import { storeCaFile } from "../../db/store-tls.ts";
 import { formatInstant } from "../../core/time.ts";
 import type { Check, Fix, Problem, ValidateAsset, ValidateData } from "../../core/types.ts";
-import { allCatalog, type CatalogAsset } from "../../history/catalog.ts";
+import { allCatalog, type CatalogAsset, cursorState } from "../../history/catalog.ts";
+import { fillMirror } from "../../history/lake-mirror.ts";
 import { RUNS_DB_FILE, RunsDb } from "../../history/runs-db.ts";
 import { quoteIdent } from "../../load/evolve.ts";
 import { missingSecret, type ProjectEnv } from "../../project/env.ts";
@@ -123,10 +124,14 @@ export const validate: CommandImpl<ValidateData> = {
   async run(ctx) {
     if (ctx.values.hook === true) return validateHook(ctx);
     const project = ctx.project;
+    // A lake project: the bind and the code checks see what any machine built. Not the edit hook, which runs after
+    // every edit and reads the mirror as it is.
+    const memory = await fillMirror(project, () => ctx.env);
     const report = await validateProject({
       project, env: ctx.env, selectors: ctx.positionals, types: ctx.values.types === true, processEnv: ctx.processEnv,
       now: ctx.now(),
     });
+    if (memory.problem) report.problems.unshift(memory.problem);
     // Every error validate finds is in the project as it is now (§4 "Exit codes": 2), a run's code among them: a
     // pending INGEST_CONFIG_CHANGED means the run would fail, not that it did.
     const invalid = report.problems.some((p) => p.severity === "error");
@@ -222,7 +227,10 @@ export async function validateProject(i: ValidateInput): Promise<ValidateReport>
   // preview gave it (.croft/preview/runs.sqlite, source "preview"). A live entry always wins, and only the bind
   // reads previews: a preview is no build (codeChanged, cursor types).
   const columns = [...catalog, ...readCatalog(previewDirectory(i.project.paths.stateDir)).filter((c) => !live.has(c.asset))];
-  const cursorTypes = Object.fromEntries(catalog.flatMap((c) => (c.cursor?.type ? [[c.asset, c.cursor.type]] : [])));
+  const cursorTypes = Object.fromEntries(catalog.flatMap((c) => {
+    const type = cursorState(c)?.type;
+    return type ? [[c.asset, type]] : [];
+  }));
   const resolved = await resolveProject({
     root, timezone, cursorTypes, builtHashes: (name) => live.get(name)?.codeHash ?? null,
     // A mistyped name's fix is validate again: it touches no data, and neither does its fix.

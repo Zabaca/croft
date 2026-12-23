@@ -34,7 +34,8 @@ import type { AssetKind, CursorType, Incremental, LockHolder, OnceColumn, Proble
 import { lakeOption } from "../../db/lake.ts";
 import { hasState } from "../../db/state.ts";
 import { type DuckWarehouse, type LeaseSql, openWarehouse } from "../../db/warehouse.ts";
-import { type CatalogAsset, readInputsSeen } from "../../history/catalog.ts";
+import { type CatalogAsset, cursorState, readInputsSeen } from "../../history/catalog.ts";
+import { fillMirror } from "../../history/lake-mirror.ts";
 import type { StepRecord } from "../../history/runs-db.ts";
 import { RESERVED } from "../../load/contract.ts";
 import { quoteIdent } from "../../load/evolve.ts";
@@ -252,13 +253,14 @@ export function behaviorOf(c: AssetConfig | null, cat: CatalogAsset | null): Beh
   const key = c?.key.length ? c.key : cat?.key ?? [];
   const write = cat?.write ?? (c ? inferWrite(c) : null);
   const inc = c?.incremental ?? (cat?.cursor ? { kind: "cursor" as const, field: cat.cursor.field, lookbackMs: 0, ...(cat.cursor.unit ? { unit: cat.cursor.unit } : {}) } : { kind: "none" as const });
+  const saved = cursorState(cat);
   const lookback = inc.kind === "cursor" && inc.lookbackMs > 0 ? durationWords(inc.lookbackMs) : null;
   const incremental: Behavior["incremental"] = inc.kind === "none" ? null : {
     kind: inc.kind,
     field: inc.kind === "cursor" ? inc.field : null,
-    cursorValue: cat?.cursor?.value ?? null,
-    cursorType: cat?.cursor?.type ?? null,
-    unit: inc.kind === "cursor" ? inc.unit ?? cat?.cursor?.unit ?? null : null,
+    cursorValue: saved?.value ?? null,
+    cursorType: saved?.type ?? null,
+    unit: inc.kind === "cursor" ? inc.unit ?? saved?.unit ?? null : null,
     lookback,
   };
   if (cat?.behavior) return { words: cat.behavior, write, key, incremental };
@@ -660,6 +662,8 @@ export const describe: CommandImpl<DescribeData> = {
     const tz = project.timezone;
     const discovery = await discoverAssets(project.root, { assetsDir: project.paths.assetsDir });
     const found = discovery.assets.find((a) => a.name === name) ?? null;
+    // A lake project: the mirror says what any machine built, for what is shown from it and for renamed files.
+    const memory = await fillMirror(project, () => ctx.env, project.config.lake ? { warehouse: readOnlyWarehouse(ctx, project) } : {});
     const runs = openRunsDb(project.paths.stateDir);
     let catalog: CatalogAsset | null = null;
     let catalogAll: CatalogAsset[] = [];
@@ -707,7 +711,7 @@ export const describe: CommandImpl<DescribeData> = {
     const configs = await declareProjectSecrets(ctx, project,
       resolved ? resolved.assets.map(configOf) : await loadConfigs(project, discovery.assets, { importTimeoutMs: 5000 }));
     const config = configs.find((c) => c.name === name) ?? null;
-    const problems = [...(config ? config.problems : []), ...resolution.problems];
+    const problems = [...(memory.problem ? [memory.problem] : []), ...(config ? config.problems : []), ...resolution.problems];
     const reads = readsOf(resolved, catalogAll);
     const inputs = config?.loaded ? config.inputs : catalog?.reads ?? [];
     const lookups = new Set(lookupsOf(resolved?.assets.find((a) => a.name === name)));

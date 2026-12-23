@@ -23,6 +23,7 @@ import {
 } from "../../agent/new.ts";
 import { CroftError } from "../../core/errors.ts";
 import { allCatalog, type CatalogAsset } from "../../history/catalog.ts";
+import { fillMirror } from "../../history/lake-mirror.ts";
 import { RUNS_DB_FILE, RunsDb } from "../../history/runs-db.ts";
 import { discoverAssets, nameProblem, sqlKeywordNames } from "../../project/discover.ts";
 import { resolveProject } from "../../project/resolve.ts";
@@ -123,6 +124,8 @@ export const newAsset: CommandImpl<NewData> = {
     const project = ctx.project;
     const { assetsDir, stateDir } = project.paths;
     const discovery = await discoverAssets(project.root, { assetsDir, keywords });
+    // A lake project: a name is taken by a table any machine built.
+    const memory = await fillMirror(project, () => ctx.env);
     const tables = new Map(readCatalog(stateDir).map((c) => [c.asset, c]));
     const files = new Map<string, string>();
     for (const a of discovery.assets) files.set(a.name, a.file);
@@ -177,7 +180,7 @@ export const newAsset: CommandImpl<NewData> = {
     const data: NewAssetData = {
       asset: name, kind, pagination: pagination ?? null, file: t.path, what: t.what, edit: t.edit, reads: t.reads ?? null, secrets, created,
     };
-    return { data, problems: [], next: nextSteps(t, name, secrets, csvFiles) };
+    return { data, problems: memory.problem ? [memory.problem] : [], next: nextSteps(t, name, secrets, csvFiles) };
   },
 
   human(result, ctx) {
