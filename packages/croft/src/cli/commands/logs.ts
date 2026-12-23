@@ -164,7 +164,7 @@ function stepLog(ctx: Ctx, project: Project, s: StepRecord, dead: Set<string>, l
 function afterLog(ctx: Ctx, project: Project, run: RunRecord | null, failed: boolean, lines: number): AfterLog | null {
   if (!run) return null;
   const dir = logDir(project.paths.stateDir, run.id);
-  const error = afterRecord(dir, run.id, run.summary)?.error ?? null;
+  const error = afterRecord(dir, run.id, run.summary, ctx.now())?.error ?? null;
   const path = join(dir, AFTER_LOG_FILE);
   const t = tail(path, lines, { redact: (x) => ctx.env.redact(x) });
   if (!error && (failed || !t.exists)) return null;

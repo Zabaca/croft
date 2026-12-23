@@ -13,7 +13,8 @@ last after command failed until one finishes. Both also report one that never fi
 (details.reason "never_finished"): croft was killed or the machine went down while it ran, and no alert went out.
 
 It works by hand and fails here? By hand it has your shell's variables. Here it gets only what a program needs to run
-and the names in after.secrets (croft docs unattended), and the log of a failed one names what was left out.
+and the names in after.secrets (croft docs unattended), and the log of a failed one names what was left out (the first
+20, .env's names and the SSH, git and proxy variables first).
 
 What to do: read it, fix the command or what it needs, then run the job again (croft run --unattended, with
 --job if it has one), or run the command by hand from the project folder. A command that publishes should be safe to

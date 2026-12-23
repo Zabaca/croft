@@ -56,7 +56,10 @@ address adds its own time). After SIGKILL nothing is sent, and a running after c
 
 A run killed while its after command runs (SIGKILL, that second Ctrl-C, the machine going down) stays "succeeded": only
 the missing ping tells at once. croft status and croft logs <runId> then say that the command never finished, once
-neither croft nor the command is running (the state folder has to have survived).
+neither croft nor the command is running (the state folder has to have survived). After a restart of the machine, or
+from another container on the same state folder, croft cannot look for the processes, so it says nothing until
+after.timeout and 5 more minutes have passed. status also drops the failure of a command you have since taken out of the
+settings; croft logs <runId> still shows it.
 
 ## The ping
 
@@ -93,8 +96,8 @@ same way, and each listed name must be set. Ones that are easy to miss:
   a shared lake's reader logins                  if it runs croft query
 
 Or set a plain one in the command: ["env", "NODE_ENV=production", "bun", "scripts/publish.ts"]. Run by hand, the
-command has your shell's variables, so it can work there and fail here: _after.log of a failed one names what was left
-out.
+command has your shell's variables, so it can work there and fail here: _after.log of a failed one names the first 20
+of what was left out, .env's names and the ones above first.
 
 This is no sandbox: it runs as you, in your folder, and can read the files there, and a bun script loads the project's
 .env by itself. Add --no-env-file to the command to stop that.
