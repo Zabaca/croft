@@ -10,6 +10,10 @@ issue names the file and line it is in. It is also this code when that file does
 when it names another warehouse and keeps croft.json's state folder (give it a "stateDir" of its own), when CROFT_ENV
 is no short lower-case name, and when .env sets CROFT_ENV.
 
+A "stateDir" that croft.<CROFT_ENV>.json sets in a folder croft uses for something else inside a state folder
+(.croft/preview, .croft/trash, .croft/staging, .croft/logs and the like) is this code too: croft empties and deletes
+those folders. In croft.json alone it is a warning, STATE_DIR_RESERVED.
+
 It also covers the scheduler's per-user files under ~/.croft: projects.json (the projects the scheduler serves) or
 its lock file, when they are damaged.
 

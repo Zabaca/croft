@@ -69,7 +69,7 @@ import { RUNS_DB_FILE, RunsDb, type RunRecord, type StepRecord } from "../../his
 import { discoverAssets, type DiscoveredAsset } from "../../project/discover.ts";
 import { bucketPath } from "../../project/lake-config.ts";
 import type { ResolvedAsset, ResolvedProject } from "../../project/resolve.ts";
-import { type Project, settingsWords, warehouseExists } from "../../project/root.ts";
+import { type Project, settingsWords, stateDirProblem, warehouseExists } from "../../project/root.ts";
 import { readServeRecord } from "../../read/locate.ts";
 import { deletedByCroft } from "../../safety/trash.ts";
 import { type EngineChange, engineWords } from "../../run/engine-change.ts";
@@ -787,7 +787,8 @@ export async function collectStatus(project: Project, now: Date, o: { resolved?:
       modeProblems.push(...files.problems);
     }
     // resolveProject's problems are discovery's (all of them: no selectors) and CYCLE.
-    const problems = [...(missing ? [missing] : []), ...(resolved ? resolved.problems : discovery.problems), ...resolution.problems, ...sourcesDown, ...renamed, ...configChanges, ...copyProblems, ...modeProblems];
+    const reserved = stateDirProblem(project);
+    const problems = [...(reserved ? [reserved] : []), ...(missing ? [missing] : []), ...(resolved ? resolved.problems : discovery.problems), ...resolution.problems, ...sourcesDown, ...renamed, ...configChanges, ...copyProblems, ...modeProblems];
     // The scheduler: stale (the diagnosis reads files only: no launchctl or crontab here), then the held assets.
     const schedulingProblems: Problem[] = [];
     const otherSettings = otherSettingsProblem(project, now);

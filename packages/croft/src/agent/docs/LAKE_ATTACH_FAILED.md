@@ -10,7 +10,8 @@ Which kind it is shows in details and in `retryable`:
 - `retryable: true`: the catalog is down, restarting or not reachable from this machine, or the network dropped. croft
   already tried again a few times; running the command again once the catalog is reachable is the fix.
 - `details.refused: true` (`retryable: false`): the catalog or the store answered and refused the login or the key (a
-  wrong password, a login that does not exist, a key the store does not know). Trying again will not change it. The
+  wrong password, a login that does not exist, a key the store does not know, or, before a lake is first made, a
+  writer key that may not list the lake's folder). Trying again will not change it. The
   secret is the user's to fix: ask for the right one. Never print a secret to look at it, and never write one into a
   file the project commits.
 - `details.tls: true` (`retryable: false`): the catalog's TLS check failed. Its certificate is not signed by a CA in

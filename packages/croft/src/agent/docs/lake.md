@@ -18,7 +18,8 @@ Whoever runs the Postgres and the bucket makes:
 - a Postgres database for the catalog, with two logins: a writer that owns it, and a read-only login (SELECT only);
 - a bucket and, in it, a folder that holds NOTHING BUT this lake: DuckLake's own cleanup deletes any file in the folder
   that it does not recognise, so never put anything else there (croft doctor says so);
-- two bucket keys: one that writes the folder, one that can only read it.
+- two bucket keys: one that writes the folder (it lists, reads, writes and deletes there; on AWS that includes
+  s3:ListBucket on the bucket), one that can only read it.
 
 The project names them in croft.json, by the NAMES of the secrets that hold the passwords and keys (never the values):
 
@@ -77,7 +78,11 @@ with `CROFT_ENV=server` (croft docs config); do not rewrite croft.json before a 
 
 croft makes a lake only in a folder that holds no file, and writes `croft-lake.txt` there: two catalog databases over one
 folder would each delete the other's files (LAKE_CATALOG_MISMATCH). A server file that names another catalog database
-needs its own `lake.bucket.folder`, and its own `stateDir`.
+needs its own `lake.bucket.folder`, and its own `stateDir`. A lake made by an earlier croft, or whose first run was
+cut off, gets the file at its next maintenance pass (`croft maintain`), a local lake at its next write. The writer's key
+must be able to list the folder for croft to look in it before it makes the lake.
+A machine that ran before its settings moved into the server file moves its state folder to the new `stateDir` first
+(croft docs config), or it starts as never run.
 
 The first `croft run` creates the lake, at DuckLake format 1.0 (so DuckDB 1.5 can read it too). croft never lets
 DuckLake migrate a catalog by itself. The writer's login and key are used only by commands that write; `croft serve`,

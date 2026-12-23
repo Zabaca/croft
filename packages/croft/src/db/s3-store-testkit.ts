@@ -38,8 +38,9 @@ const uploads = new Map<string, Map<number, Uint8Array>>();
 // Faults a test asks for over HTTP (POST /__control?failDeletes=N&status=500, GET /__control for the counts; no key needed, the
 // store is on 127.0.0.1 and a child of the test): the next N requests that delete objects (a bulk delete or a single one) answer
 // `status` and delete nothing, as R2 answered HTTP 500 to bulk deletes on a real lake. Counts say how many deletes were asked for
-// and how many objects went.
-const faults = { failDeletes: 0, status: 500 };
+// and how many objects went. POST /__control?denyLists=1 makes every listing 403 AccessDenied, as to a key that may read and write but
+// not list, until denyLists=0.
+const faults = { failDeletes: 0, status: 500, denyLists: 0 };
 const counts = { deleteRequests: 0, failedDeletes: 0, objectsDeleted: 0 };
 
 function listFiles(dir: string): string[] {
@@ -67,6 +68,7 @@ const server = Bun.serve({
       if (m === "POST") {
         faults.failDeletes = Number(url.searchParams.get("failDeletes") ?? faults.failDeletes);
         faults.status = Number(url.searchParams.get("status") ?? faults.status);
+        faults.denyLists = Number(url.searchParams.get("denyLists") ?? faults.denyLists);
       }
       return new Response(JSON.stringify({ ...faults, ...counts }), { headers: { "content-type": "application/json" } });
     }
@@ -94,6 +96,7 @@ const server = Bun.serve({
 
     if (!key) {
       if (m === "GET") {
+        if (faults.denyLists) return err(403, "AccessDenied", "Access Denied");
         const prefix = url.searchParams.get("prefix") ?? "";
         const delimiter = url.searchParams.get("delimiter");
         const maxKeys = Math.max(1, Number(url.searchParams.get("max-keys") ?? 1000));
