@@ -57,15 +57,16 @@ import { allCatalog, type CatalogAsset } from "../../history/catalog.ts";
 import { RUNS_DB_FILE, RunsDb } from "../../history/runs-db.ts";
 import { quoteIdent } from "../../load/evolve.ts";
 import { missingSecret, type ProjectEnv } from "../../project/env.ts";
+import { type DeclaredColumn, declaredShape } from "../../project/declared.ts";
 import { discoverAssets } from "../../project/discover.ts";
 import { buildGraph, type Graph } from "../../project/graph.ts";
 import { type ResolvedAsset, type ResolvedProject, resolveProject, selectorWords } from "../../project/resolve.ts";
 import { findRoot, type Project } from "../../project/root.ts";
 import type { LoadedSqlAsset } from "../../project/sql-asset.ts";
-import { didYouMean } from "../../project/suggest.ts";
+import { didYouMean, editDistance } from "../../project/suggest.ts";
 import { parseJsonc, toValue } from "../../project/init-tsconfig.ts";
 import { type GeneratedType, generateInputTypes, TYPES_DIR, type TypeSource, type TypesResult } from "../../project/types-gen.ts";
-import { pendingBehavior, resolvedSide } from "../../run/plan.ts";
+import { INPUT_INDEPENDENT, pendingBehavior, resolvedSide } from "../../run/plan.ts";
 import { previewDirectory } from "../../run/preview.ts";
 import { nextFires } from "../../schedule/types.ts";
 import { ShadowCatalog, type ShadowColumn } from "../../sql/bind.ts";
@@ -268,7 +269,7 @@ export async function validateProject(i: ValidateInput): Promise<ValidateReport>
       .map((p) => (p.asset ? p : { ...p, asset: name })));
     assets.push({
       name, kind: a.kind, inputs: inputsOf(a),
-      outputColumns: a.kind === "sql" ? bound.outputs.get(name)?.map((c) => ({ name: c.name, type: c.type })) ?? null : null,
+      outputColumns: a.kind === "sql" && !bound.open.has(name) ? bound.outputs.get(name)?.map((c) => ({ name: c.name, type: c.type })) ?? null : null,
       behavior: a.behavior,
       // A time zone or DuckDB change alone is no code change (project/resolve.ts timeZoneChanged, engineChanged).
       codeChanged: !!(a.codeHash && built?.codeHash && a.codeHash !== built.codeHash && !a.timeZoneChanged && !a.engineChanged),
@@ -284,7 +285,8 @@ export async function validateProject(i: ValidateInput): Promise<ValidateReport>
     // The input row types first, with each bound SQL asset's output as its code is now, so tsc checks the TS
     // transforms against the code that the next run will build. Its blocking not_null checks narrow a column
     // where the last run vouches for it too (D107).
-    const generated = writeInputTypes(i.project, [...bound.outputs].flatMap(([name, columns]) => {
+    // Columns that are not certain would make tsc report a field the built table may well have.
+    const generated = writeInputTypes(i.project, [...bound.outputs].filter(([name]) => !bound.open.has(name)).flatMap(([name, columns]) => {
       const a = byName.get(name);
       const notNull = a?.checks.filter((c) => c.blocking && c.kind === "not_null").flatMap((c) => checkColumns(c) ?? []) ?? [];
       return a ? [{ asset: name, from: "code" as const, file: a.file, key: a.key, columns, notNull }] : [];
@@ -499,6 +501,9 @@ export interface BoundProject {
   problems: Map<string, Problem[]>;
   /** SQL assets whose loader SQL_SYNTAX the bind's QUOTE_IDENTIFIER replaces. */
   quoted: Set<string>;
+  /** SQL assets that bound whose output columns are not certain: they pass on columns an input may have beyond the
+   *  ones it declares. */
+  open: Set<string>;
 }
 
 /** Why an SQL asset's output columns are unknown: inputs never built (the roots to preview), or SQL assets
@@ -511,7 +516,7 @@ interface Unknown { roots: Set<string>; broken: Set<string> }
  */
 export async function bindProject(assets: readonly ResolvedAsset[], order: readonly string[], scope: ReadonlySet<string>,
   catalog: readonly CatalogAsset[], timezone: string): Promise<BoundProject> {
-  const out: BoundProject = { outputs: new Map(), planInputs: new Map(), problems: new Map(), quoted: new Set() };
+  const out: BoundProject = { outputs: new Map(), planInputs: new Map(), problems: new Map(), quoted: new Set(), open: new Set() };
   const byName = new Map(assets.map((a) => [a.name, a]));
   const sqlAssets = order.map((n) => byName.get(n)).filter((a): a is ResolvedAsset & { sql: LoadedSqlAsset } =>
     !!a && a.kind === "sql" && !!a.sql && scope.has(a.name));
@@ -534,6 +539,22 @@ export async function bindProject(assets: readonly ResolvedAsset[], order: reado
       if (p.length) pending[c.asset] = p;
     }
     const assetFiles = Object.fromEntries(assets.map((a) => [a.name, a.file]));
+    // A never-built ingest or transform that declares `columns` binds against those (project/declared.ts). Its
+    // table is open: the run may bring more columns, so what a reader misses there is no error.
+    const open: OpenTables = new Map();
+    for (const a of assets) {
+      if (a.kind === "sql" || defined.has(a.name)) continue;
+      const shape = declaredShape(a);
+      if (!shape) continue;
+      try {
+        await shadow.define(a.name, shape);
+      } catch (e) {
+        if (e instanceof CroftError) continue;
+        throw e;
+      }
+      defined.add(a.name);
+      open.set(a.name, { roots: new Set([a.name]), columns: shape });
+    }
     const unknown = new Map<string, Unknown>();
     const markUnknown = (name: string, u: Unknown) => { if (!defined.has(name)) unknown.set(name, u); };
 
@@ -560,6 +581,8 @@ export async function bindProject(assets: readonly ResolvedAsset[], order: reado
         if (found.some((p) => p.code === "QUOTE_IDENTIFIER")) out.quoted.add(a.name);
         else found = found.filter((p) => p.code !== "SQL_SYNTAX");     // the loader reported it already
       }
+      const roots = openRoots(a.inputs, open);
+      if (roots.size) found = found.map((p) => (INPUT_INDEPENDENT.has(p.code) || p.code === "INPUT_NOT_BUILT" ? p : unsure(p, roots, openColumns(a.inputs, open), byName)));
       problems.push(...found);
       if (r.outputColumns) {
         await shadow.define(a.name, r.outputColumns);
@@ -567,16 +590,100 @@ export async function bindProject(assets: readonly ResolvedAsset[], order: reado
         unknown.delete(a.name);
         out.outputs.set(a.name, r.outputColumns);
         if (r.planInputs) out.planInputs.set(a.name, r.planInputs);
-        problems.push(...await bindChecks(shadow, a, a.sql, assetFiles));
+        if (roots.size && await passesOn(shadow, a.sql, a.inputs, open, r.outputColumns, assetFiles)) {
+          out.open.add(a.name);
+          open.set(a.name, { roots, columns: r.outputColumns });
+        }
+        let checked = await bindChecks(shadow, a, a.sql, assetFiles);
+        const tables = [a.name, ...a.checks.flatMap((c) => c.reads)];
+        const beside = openRoots(tables, open);
+        if (beside.size) checked = checked.map((p) => unsure(p, beside, openColumns(tables, open), byName));
+        problems.push(...checked);
       } else {
         const input = found.find((p) => p.code === "INPUT_NOT_BUILT")?.details?.input;
-        markUnknown(a.name, typeof input === "string" ? unknownOf([input], unknown, byName) : { roots: new Set(), broken: new Set([a.name]) });
+        // A warning over an open input is no broken file: what this asset gives is unknown until the input is built.
+        const soft = roots.size > 0 && !found.some((p) => p.severity === "error");
+        markUnknown(a.name, typeof input === "string" ? unknownOf([input], unknown, byName)
+          : soft ? { roots, broken: new Set() } : { roots: new Set(), broken: new Set([a.name]) });
       }
     }
   } finally {
     shadow.close();
   }
   return out;
+}
+
+/** Shadow tables that may lack columns: the never-built assets at the root of each. */
+type OpenTables = Map<string, { roots: Set<string>; columns: readonly DeclaredColumn[] }>;
+
+const openRoots = (tables: readonly string[], open: OpenTables): Set<string> =>
+  new Set(tables.flatMap((t) => [...(open.get(t)?.roots ?? [])]));
+
+const openColumns = (tables: readonly string[], open: OpenTables): string[] =>
+  [...new Set(tables.flatMap((t) => open.get(t)?.columns.map((c) => c.name) ?? []))];
+
+/** The name a bind error could not find: a column, or a struct read as `column.field`. */
+function missingName(p: Problem): string | null {
+  if (p.code === "UNKNOWN_COLUMN") return typeof p.details?.column === "string" ? p.details.column : null;
+  return /Referenced table "(.+?)" not found/.exec(p.message)?.[1] ?? null;
+}
+
+/** A missing name this close to a declared column reads as a misspelling of it. Closer than `did you mean` asks:
+ *  a source's own columns often resemble the declared ones (ProjectName beside ProjectId). */
+function misspelled(name: string, declared: readonly string[]): string | undefined {
+  const want = name.toLowerCase();
+  const near = didYouMean(name, declared);
+  return near !== undefined && editDistance(want, near.toLowerCase()) <= (want.length <= 5 ? 1 : 2) ? near : undefined;
+}
+
+/**
+ * A bind error over an open input, as far as it can be trusted. The run may bring columns `columns` does not
+ * declare, so none of these is an error:
+ * - a missing name that reads as a misspelling of a declared column is a warning (with no edit: the name may be right);
+ * - any other missing name is INPUT_NOT_BUILT (info), as an input that declares nothing is;
+ * - anything else the declared columns cannot bind (a type that does not fit) is a warning.
+ */
+function unsure(p: Problem, roots: ReadonlySet<string>, declared: readonly string[], byName: ReadonlyMap<string, ResolvedAsset>): Problem {
+  if (p.severity !== "error") return p;
+  const names = [...roots].sort();
+  const files = listed(names.map((r) => byName.get(r)?.file ?? r));
+  const missing = missingName(p);
+  const near = missing === null ? undefined : misspelled(missing, declared);
+  const { fix: _fix, ...rest } = p;
+  if (missing !== null && near === undefined) {
+    const { line, column, asset, file } = p;
+    return problem("INPUT_NOT_BUILT", {
+      message: `"${missing}" is not among the declared columns of ${listed(names)}, not yet built; bind check skipped`,
+      hint: `add ${missing} to columns in ${files} to have it checked without a run, or croft preview ${names.join(" ")}`,
+      asset, file, ...(line !== undefined ? { line } : {}), ...(column !== undefined ? { column } : {}),
+      fix: previewFix(names),
+      details: { input: names[0], inputs: names, notBuilt: names, column: missing },
+    });
+  }
+  return {
+    ...rest, severity: "warning",
+    message: `${p.message} (checked against the declared columns of ${listed(names)}, not yet built)`,
+    hint: `${near !== undefined ? `did you mean "${near}"? If` : "if"} the source does send what is missing, add it to columns in ${files}; croft preview ${names.join(" ")} checks against the real columns`,
+    details: { ...p.details, declaredOnly: names },
+  };
+}
+
+/** Whether what this SELECT gives depends on columns its open inputs do not declare: `*` and its kin, or a column
+ *  whose type is a guess from its name. Found by binding again with one more column in each of those inputs. */
+async function passesOn(shadow: ShadowCatalog, sql: LoadedSqlAsset, inputs: readonly string[], open: OpenTables,
+  outputs: readonly ShadowColumn[], assetFiles: Record<string, string>): Promise<boolean> {
+  // These choose columns by a pattern, which the probe's one column may not match.
+  if (/\bcolumns\s*\(|\bunpivot\b/i.test(sql.body)) return true;
+  const read = inputs.flatMap((name) => (open.has(name) ? [{ name, columns: open.get(name)!.columns }] : []));
+  const words = new Set((sql.body.match(/[\p{L}\p{M}\p{Nd}_]+/gu) ?? []).map((w) => w.toLowerCase()));
+  if (read.some((t) => t.columns.some((c) => c.guessed && words.has(c.name.toLowerCase())))) return true;
+  for (const t of read) await shadow.define(t.name, [...t.columns, { name: "__croft_undeclared", type: "VARCHAR" }]);
+  try {
+    const again = await shadow.bind(sql, { assetFiles });
+    return JSON.stringify(again.outputColumns) !== JSON.stringify(outputs);
+  } finally {
+    for (const t of read) await shadow.define(t.name, t.columns);
+  }
 }
 
 /** Why these inputs have no columns: the never-built assets at the root of each, and SQL inputs whose errors

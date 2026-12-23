@@ -698,3 +698,96 @@ describe("the CA files a lake's settings name (the second real-lake trial)", () 
     expect(both.map((x) => x.code)).toEqual(["CONFIG_INVALID", "CONFIG_INVALID"]);
   });
 });
+
+// ---------------------------------------------------------------------------------------------------------
+
+describe("the bind check over assets never built (declared columns)", () => {
+  const ORDERS_TS = `import { ingest } from "@zabaca/croft";
+export default ingest({ key: "id", columns: { customer: "VARCHAR", amount: "DECIMAL(10,2)", placed_at: "TIMESTAMPTZ" }, async *rows() { yield []; } });
+`;
+  const DAILY = "-- check: revenue >= 0\nSELECT placed_at::DATE AS day, sum(amount) AS revenue FROM orders GROUP BY day\n";
+  const project = (files: Record<string, string>) => makeProject({ files: { "assets/orders.ts": ORDERS_TS, ...files } });
+  const found = (r: Awaited<ReturnType<typeof check>>, asset: string) =>
+    r.problems.filter((p) => p.asset === asset && p.severity !== "info").map((p) => [p.code, p.severity]);
+  const outputs = (r: Awaited<ReturnType<typeof check>>, asset: string) =>
+    r.data.assets.find((a) => a.name === asset)!.outputColumns?.map((c) => c.name) ?? null;
+
+  test("SQL over an ingest that declares columns binds, and so does SQL over that", async () => {
+    const p = project({ "assets/daily.sql": DAILY, "assets/top.sql": "SELECT day, revenue FROM daily WHERE revenue > 10\n" });
+    const r = await check(p);
+    expect(codes(r.problems)).not.toContain("INPUT_NOT_BUILT");
+    expect(r.problems.filter((x) => x.severity !== "info")).toEqual([]);
+    expect(outputs(r, "daily")).toEqual(["day", "revenue"]);
+    expect(outputs(r, "top")).toEqual(["day", "revenue"]);
+  });
+
+  test("a column missing from SQL over SQL is an error, with its fix: the SELECT before it says what there is", async () => {
+    const p = project({
+      "assets/daily.sql": DAILY,
+      "assets/top.sql": "SELECT day, revenu FROM daily\n",
+      "assets/bad_check.sql": "-- check: reveue >= 0\nSELECT day, revenue FROM daily\n",
+    });
+    const r = await check(p);
+    expect(found(r, "top")).toEqual([["UNKNOWN_COLUMN", "error"]]);
+    expect(r.problems.find((x) => x.asset === "top")!.fix).toMatchObject({ kind: "edit", replace: { from: "revenu", to: "revenue" } });
+    expect(found(r, "bad_check")).toEqual([["UNKNOWN_COLUMN", "error"]]);
+  });
+
+  test("a misspelling of a declared column is a warning with no edit: the source may send it", async () => {
+    const p = project({ "assets/daily.sql": "SELECT custmer, amount FROM orders\n", "assets/next.sql": "SELECT amount FROM daily\n" });
+    const r = await check(p);
+    expect(found(r, "daily")).toEqual([["UNKNOWN_COLUMN", "warning"]]);
+    const w = r.problems.find((x) => x.asset === "daily")!;
+    expect(w.fix).toBeUndefined();
+    expect(w.message).toContain("declared columns of orders");
+    expect(w.hint).toContain('did you mean "customer"');
+    expect(w.hint).toContain("assets/orders.ts");
+    // What daily gives is unknown, so its reader waits, as before.
+    const waits = r.problems.find((x) => x.asset === "next")!;
+    expect([waits.code, waits.severity]).toEqual(["INPUT_NOT_BUILT", "info"]);
+    expect(waits.message).toContain("orders");
+  });
+
+  test("a column that resembles no declared one is one the source may well send: info, as before", async () => {
+    const p = project({ "assets/a.sql": "SELECT coupon_code FROM orders\n", "assets/b.sql": "SELECT meta.name AS n FROM orders\n" });
+    const r = await check(p);
+    expect(found(r, "a")).toEqual([]);
+    expect(found(r, "b")).toEqual([]);
+    const note = r.problems.find((x) => x.asset === "a")!;
+    expect([note.code, note.severity]).toEqual(["INPUT_NOT_BUILT", "info"]);
+    expect(note.message).toContain('"coupon_code" is not among the declared columns of orders');
+  });
+
+  test("SQL that passes its input's columns on stays open: what reads it gets warnings, not errors", async () => {
+    const p = project({
+      "assets/everything.sql": "SELECT * FROM orders\n",
+      "assets/row.sql": "SELECT to_json(o) AS j, struct_pack(o) AS s FROM orders o\n",
+      "assets/picked.sql": "SELECT COLUMNS('am.*') FROM orders\n",
+      "assets/reads_all.sql": "SELECT amout FROM all_orders\n",
+    });
+    writeFiles(p.root, { "assets/all_orders.sql": "SELECT * EXCLUDE (customer) FROM orders\n" });
+    const r = await check(p);
+    expect(found(r, "reads_all")).toEqual([["UNKNOWN_COLUMN", "warning"]]);
+    expect([outputs(r, "everything"), outputs(r, "row"), outputs(r, "picked"), outputs(r, "all_orders")]).toEqual([null, null, null, null]);
+  });
+
+  test("a key the ingest does not declare is there, and its guessed type makes no error", async () => {
+    const p = project({ "assets/ids.sql": "SELECT id FROM orders\n", "assets/next.sql": "SELECT id + 1 AS n FROM ids\n" });
+    const r = await check(p);
+    expect(r.problems.filter((x) => x.severity === "error")).toEqual([]);
+    expect(outputs(r, "ids")).toBeNull();
+  });
+
+  test("a type error over declared columns is a warning, and an error no column could fix stays one", async () => {
+    const p = project({ "assets/sum.sql": "SELECT sum(customer) AS n FROM orders\n", "assets/syntax.sql": "SELECT amount FROM FROM orders\n" });
+    const r = await check(p);
+    expect(found(r, "sum")).toEqual([["QUERY_FAILED", "warning"]]);
+    expect(found(r, "syntax")).toEqual([["SQL_SYNTAX", "error"]]);
+  });
+
+  test("an ingest that declares no columns is as unknown as before", async () => {
+    const p = makeProject({ files: { "assets/charges.ts": CHARGES_TS, "assets/x.sql": "SELECT anything FROM charges\n" } });
+    const r = await check(p);
+    expect(codes(r.problems)).toEqual(["INPUT_NOT_BUILT"]);
+  });
+});

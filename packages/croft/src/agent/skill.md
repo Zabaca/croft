@@ -20,6 +20,12 @@ croft status                # failed, stale, held, never run, edited since its l
 3. `croft preview <name>`: read columns, checks, diff and samples.
 4. `croft run <name>`; then verify with `croft query "..."` (one SELECT, 50-row cap).
 
+## Test on made-up rows
+`import { build } from "@zabaca/croft/test"` in a `bun test` file: `build("x", { given: { orders: [...] } })` builds
+assets as a run does, and `rows`, `checks` and `columns` read them; `http`, `secrets`, `since` and `now` stand in for
+ctx. No warehouse, secret or network (croft docs testing). Never rebuild this by hand with your own DuckDB.
+Declare `columns` on an ingest: tests then type as production does, and validate checks its readers before any run.
+
 ## Conventions
 - One file in assets/ = one table with that name; SQL says `FROM github_issues`. Shared code goes in lib/.
 - SQL assets: `-- name: value` header lines (description, key, check, warn), then ONE SELECT (a trailing `;` is fine).

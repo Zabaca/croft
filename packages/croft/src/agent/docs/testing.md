@@ -1,0 +1,126 @@
+# Testing assets on made-up rows: build() from @zabaca/croft/test
+
+`bun test` builds assets from rows you make up, with no warehouse, secret or network, so it runs in a worktree and
+in CI. build() runs croft's own steps in a warehouse in a temporary folder that is deleted before it returns: the
+same SQL, time zone, column types, dependency order and checks as `croft run`. The project's warehouse, lake and
+run state are not touched, a lake project is not contacted, and .env is not read. The project needs no dependency
+beyond @zabaca/croft. Tests may run in parallel.
+
+## One example
+
+```ts example
+// assets/orders.ts
+import { ingest } from "@zabaca/croft";
+
+export default ingest({
+  key: "id",
+  columns: { id: "BIGINT", amount: "DECIMAL(10,2)", placed_at: "TIMESTAMPTZ" },
+  secrets: ["SHOP_TOKEN"],
+  async *rows({ http, secret }) {
+    const res = await http.get("https://shop.example.com/orders", { headers: { authorization: `Bearer ${secret("SHOP_TOKEN")}` } });
+    yield res.json<{ id: number; amount: number; placed_at: string }[]>();
+  },
+});
+```
+
+```sql example
+-- assets/daily_revenue.sql
+-- key: day
+-- check: revenue >= 0
+SELECT placed_at::DATE AS day, sum(amount) AS revenue
+FROM orders
+GROUP BY day
+ORDER BY day
+```
+
+```ts example
+// test/revenue.test.ts
+import { expect, test } from "bun:test";
+import { build } from "@zabaca/croft/test";
+
+const order = (id: number, amount: number, placed_at: string) => ({ id, amount, placed_at });
+
+test("revenue is by day in the project's time zone (America/Los_Angeles)", async () => {
+  const built = await build("daily_revenue", {
+    given: { orders: [order(1, 20, "2026-01-02T03:00:00Z"), order(2, 5, "2026-01-02T20:00:00Z")] },
+  });
+  expect(built.rows("daily_revenue")).toEqual([
+    { day: "2026-01-01", revenue: "20.00" },
+    { day: "2026-01-02", revenue: "5.00" },
+  ]);
+  expect(built.checks("daily_revenue").filter((c) => !c.ok)).toEqual([]);
+});
+
+test("a negative day fails its check", async () => {
+  const built = await build("daily_revenue", { given: { orders: [order(1, -3, "2026-01-02T12:00:00Z")] } });
+  expect(built.checks("daily_revenue")).toContainEqual(expect.objectContaining({ check: "revenue >= 0", ok: false, failing: 1 }));
+});
+
+test("the ingest sends its token and loads what the API answers", async () => {
+  const sent: string[] = [];
+  const built = await build("orders", {
+    secrets: { SHOP_TOKEN: "test-token" },
+    http: (request) => {
+      sent.push(`${request.method} ${request.url} ${request.headers.get("authorization")}`);
+      return [order(1, 20, "2026-01-02T12:00:00Z")];
+    },
+  });
+  expect(sent).toEqual(["GET https://shop.example.com/orders Bearer test-token"]);
+  expect(built.rows<{ id: number }>("orders").map((r) => r.id)).toEqual([1]);
+});
+```
+
+## build(assets, options)
+
+`assets` is a name or a list of names. croft builds them and the transforms between them and what is `given`.
+Every ingest the build reads must be in `given`; an ingest runs its own code only when `assets` names it.
+
+| Option | What it does |
+|--------|--------------|
+| `given` | made-up rows by asset: `[...]`, or `{ rows: [...], columns: { col: "TYPE" } }`. The asset's code does not run |
+| `http` | answers each request (`{ method, url, headers, body }`): return a `Response`, or any value to send as JSON with status 200. `undefined` means not expected |
+| `secrets` | what `ctx.secret()` returns |
+| `since` | `ctx.since` by ingest, handed over as written |
+| `now` | the time `new Date()` and `Date.now()` give in asset code, and `_loaded_at` |
+| `root` | a folder in the project; default the current one |
+
+It returns `rows(name)`, `checks(name)` (every check and warning, passed or failed: `check`, `ok`, `blocking`,
+`failing`, `sample`), `columns(name)` (`name`, `type`, `from`), `warnings(name)` and `log(name)`. Values are as
+`croft query --json` gives them: DECIMAL and HUGEINT (`sum()` of integers) as text, DATE as `"2026-01-31"`, TIMESTAMPTZ with the
+project's offset. `_loaded_at` and `_file` are not listed.
+
+## Column types of made-up rows
+
+In this order: the asset's `columns` (for a given SQL asset, what its SELECT gives over the declared columns of
+what it reads), then `columns` in `given`, then inferred from the values as a run infers them. `columns(name)`
+says which, in `from`.
+
+- **Inference is where a test can pass and production fail.** An amount the API sends as `"12.50"` is text,
+  whatever the made-up `12.5` says. Declare the columns that matter in the asset; then test and run agree.
+- A column that is NULL in every made-up row and typed by nothing is refused: a run would guess from its name.
+- A declared column no row carries is there, and NULL. A field the asset does not declare is kept, as a run
+  keeps it. So give every column the SQL reads, in a row or in `columns`: a made-up table has no others.
+- No rows: the table has the declared columns and the given ones.
+- A given SQL asset refuses a column its SELECT does not have, when croft can tell what it has.
+
+## Checks and failures
+
+A failed blocking check is in `checks()`, its rows are still readable, and what reads that asset is not built:
+`rows()` of it throws. A failed `min_rows` keeps nothing back. Everything else that would fail a run makes
+build() reject, with croft's error code first in the message (`UNKNOWN_COLUMN: ...`).
+
+## No request leaves
+
+ctx.http and fetch go to `http`. A request it does not answer fails the build, even where the code catches the
+error. node:http clients and raw sockets are refused, so an SDK that uses them cannot be stubbed: give that
+asset's rows in `given`. `Bun.connect`, `Bun.sql`, `WebSocket`, `node:http2` and subprocesses are not guarded.
+
+## Limits
+
+- `now` freezes the clock: code that waits for `Date.now()` to move never ends. SQL's `now()` and
+  `current_date` are DuckDB's and are not moved. `Bun.sleep` and timers take real time (`spyOn` them).
+- A build loads the whole project, as a run does: about a second on a project of 30 assets. Name several
+  assets in one build() rather than building each. Raise `bun test --timeout` if a test makes many.
+- Each build starts empty: no saved cursor, no earlier rows. So a merge over existing rows, `newRows()` after
+  a first run and `allowShrink` are not tested by it.
+- A file ingest that `assets` names reads the project's files/; given rows may carry `_file`.

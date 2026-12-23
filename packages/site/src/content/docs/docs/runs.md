@@ -46,9 +46,23 @@ From cheapest to most real.
 
 **`croft validate` touches no data.** It parses every asset, checks configs, schedules, secrets and every check expression, and binds each SQL asset against its inputs' columns in dependency order. A misspelled column is an error here, with DuckDB's own candidate list. `--types` also type-checks TypeScript transforms against the columns they read.
 
+An ingest that has never run is unknown to `validate` unless it declares `columns`; then the SQL over it is checked against those, with no warehouse. A source may send more than `columns` names, so a column missing there is a note, or a warning when it looks like a misspelling, never an error.
+
 **`croft preview <asset>` runs the code and changes nothing real.** It snapshots the inputs, builds the asset in a separate preview database, and diffs it against the live table: rows added, removed and changed by key, column changes, check results and a sample. An ingest really fetches, from its real cursor, but stops after `--rows` rows (1,000 by default); its cursor moves only in the preview. `croft query --preview` explores the result. `croft preview <asset> --rebuild` builds from scratch and compares, which is how to find drift or edits made outside croft.
 
 **`croft run` is real.** Checks run before the commit, so a failing check still writes nothing.
+
+**Tests on made-up rows.** `bun test` can build assets from rows you write, with croft's own SQL, types and checks and a stub for HTTP, so it needs no warehouse, key or network and runs in CI:
+
+```ts
+import { build } from "@zabaca/croft/test";
+
+const built = await build("revenue_by_region", { given: { orders: [{ region: "west", amount: 12.5 }] } });
+built.rows("revenue_by_region");   // the rows the SQL made
+built.checks("revenue_by_region"); // every check, passed or failed
+```
+
+`croft docs testing` has the whole interface.
 
 There are no named environments to promote between. For one person whose rebuilds take seconds, preview, all-or-nothing writes and the trash cover the same need with fewer states for an agent to get wrong.
 

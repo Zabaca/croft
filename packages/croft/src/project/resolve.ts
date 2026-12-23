@@ -89,6 +89,9 @@ export interface ResolveInput {
   /** The project keeps its warehouse in a lake: the gate refuses what reaches past the tables (sql/gate-core.ts LAKE_REFUSED_FUNCTIONS).
    *  Default: found from croft.json at `root`. */
   lake?: boolean;
+  /** Nothing of the project's run state is read: no engine change is looked for, and so runs.sqlite is not opened
+   *  (testing/index.ts, whose builds must leave it as it is). */
+  isolated?: boolean;
 }
 
 export interface ResolvedProject {
@@ -211,8 +214,8 @@ export async function resolveProject(input: ResolveInput): Promise<ResolvedProje
       for (const n of missing) await load(discovery.assets.find((a) => a.name === n)!);
     }
     const assets = discovery.assets.map((a) => byName.get(a.name)!);
-    await findTimeZoneChanges(assets, i, connection);
-    findEngineChanges(assets, i);
+    if (!i.isolated) await findTimeZoneChanges(assets, i, connection);
+    if (!i.isolated) findEngineChanges(assets, i);
     const { graph, problems: cycles } = buildGraph(nodesOf(assets));
     return {
       assets,
