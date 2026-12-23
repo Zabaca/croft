@@ -20,6 +20,11 @@ function daysAgo(days: number): number {
   return Date.now() - days * 86_400_000;
 }
 
+/** Whole days that reach back past `iso`. */
+function daysBackPast(iso: string): number {
+  return Math.ceil((Date.now() - Date.parse(iso)) / 86_400_000) + 1;
+}
+
 test("journey 9: --from -90d on a merge ingest (either outcome recorded), --from=-<n>d and --from <date>", async () => {
   const state = { issues: [1, 2, 3, 4, 5].map((id) => issue(id, id)), limited: 0 };
   githubRoute(api, state);
@@ -48,7 +53,7 @@ test("journey 9: --from -90d on a merge ingest (either outcome recorded), --from
 
   // 2. --from=-<n>d always works: since = now − n days, in the saved cursor's own form; everything is upserted. n reaches
   // back past the oldest issue, whose date is fixed: a fixed n would stop reaching it as that date ages.
-  const back = Math.ceil((Date.now() - Date.parse(at(1))) / 86_400_000) + 1;
+  const back = daysBackPast(at(1));
   const n1 = api.requests(path).length;
   const eq = await p.json(["run", "github_issues", `--from=-${back}d`]);
   expect(eq.code, show(eq)).toBe(0);
