@@ -35,6 +35,7 @@ import { quoteIdent, quoteLiteral } from "../load/evolve.ts";
 import { withTrashFile } from "../safety/trash.ts";
 import { ASSET_TABLES, bookkeepingOf, STATE_SPECS, type StateTableName } from "./bookkeeping.ts";
 import { LAKE_INEXACT_WHY, lakeCastFix, lakeInexactColumns, lakeInexactFix, type LakeInexactKind, lakeOption, lakeRefusedColumns, type LakeRefusedKind } from "./lake.ts";
+import { LAST_GOOD_KEY } from "../run/last-good.ts";
 import { ensureState } from "./state.ts";
 import { type DuckWarehouse, openWarehouse } from "./warehouse.ts";
 
@@ -401,6 +402,11 @@ export async function copyIntoLake(writer: DuckWarehouse, backupFile: string, in
         await bk.insertSelect(b.table, latestRows(`${quoteIdent(alias)}.`, b.table as Exclude<StateTableName, "meta">, sourceLog));
         bookkeepingRows += b.rows;
       }
+      // The rows of meta are the lake's own, but for each ingest's last good load (run/last-good.ts), which is the data's.
+      if (inv.formatVersion !== null) {
+        const marks = await sql.all<{ key: string; value: string }>(`SELECT key, value FROM ${quoteIdent(alias)}._croft.meta WHERE starts_with(key, $1)`, [LAST_GOOD_KEY]);
+        for (const m of marks) await bk.upsert("meta", { key: "$1", value: "$2" }, [m.key, m.value]);
+      }
       await bk.upsert("meta", { key: "$1", value: "$2" }, [MOVE_MARKER, JSON.stringify(marker)]);
       await sql.exec("COMMIT");
       return { tables: inv.tables.length, rows, bookkeepingRows, snapshotTag: marker.tag };
@@ -538,7 +544,7 @@ export async function undoCopy(writer: DuckWarehouse, marker: MoveMarker, o: { r
       }
       for (const t of marker.tables) await sql.exec(`DROP TABLE IF EXISTS main.${quoteIdent(t.name)}`);
       for (const t of ASSET_TABLES) await sql.exec(`DELETE FROM _croft.${t}_log`);
-      await sql.exec(`DELETE FROM _croft.meta WHERE key = ${quoteLiteral(MOVE_MARKER)}`);
+      await sql.exec(`DELETE FROM _croft.meta WHERE key = ${quoteLiteral(MOVE_MARKER)} OR starts_with(key, ${quoteLiteral(LAST_GOOD_KEY)})`);
       await sql.exec("COMMIT");
       return true;
     } catch (e) {

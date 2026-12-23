@@ -30,6 +30,7 @@ import type { AssetKind, Problem, Sql } from "../core/types.ts";
 import { bookkeepingOf } from "../db/bookkeeping.ts";
 import { inLake } from "../db/bookkeeping.ts";
 import { hasState } from "../db/state.ts";
+import { resetLastGood } from "../run/last-good.ts";
 import type { DuckWarehouse } from "../db/warehouse.ts";
 import { quoteIdent, readTableSchema } from "../load/evolve.ts";
 import { didYouMean } from "../project/suggest.ts";
@@ -266,6 +267,7 @@ export async function deleteTable(warehouse: DuckWarehouse, asset: string, o: De
       const bk = await bookkeepingOf(tx);
       await bk.remove("assets", `name = $1`, [asset]);
       for (const table of ["columns", "files", "inputs", "writes"] as const) await bk.remove(table, `asset = $1`, [asset]);
+      await resetLastGood(tx, asset, clockNow().toISOString());
     }
     return { down, kind };
   }, { runId: o.runId ?? "delete", asset, ...(o.signal ? { signal: o.signal } : {}) });

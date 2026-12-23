@@ -18,10 +18,8 @@ import { addProject, listProjects } from "../../schedule/registry.ts";
 import type { Command } from "../command.ts";
 import { COMMANDS } from "./index.ts";
 import { cleanup, cli, makeProject, type TestProject } from "./inspect-testkit.ts";
-import {
-  agoText, clockText, fireText, guardRealHome, homeShort, parseFor, passwdHome, readScheduling, runSchedule, schedule, type ScheduleDeps,
-  schedulingJson, SINCE_KEY, spanText, staleProblem,
-} from "./schedule.ts";
+import { agoText, clockText, fireText, guardRealHome, homeShort, parseFor, passwdHome, readScheduling, runSchedule, schedule, type ScheduleDeps, schedulingJson, SINCE_KEY, staleProblem } from "./schedule.ts";
+import { spanText } from "../../core/time.ts";
 
 afterAll(async () => {
   cleanupChildren();

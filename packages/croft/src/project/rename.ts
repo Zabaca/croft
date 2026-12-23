@@ -61,6 +61,7 @@ import { loadProject, type Project, warehouseExists } from "./root.ts";
 import { lexSql } from "../sql/lex.ts";
 import { parseSqlHeader } from "./sql-asset.ts";
 import { didYouMean } from "./suggest.ts";
+import { LAST_GOOD_KEY, renameLastGood } from "../run/last-good.ts";
 
 /** A place in the project's code that names the old asset. */
 export interface RenameReference {
@@ -904,6 +905,7 @@ async function renameInWarehouse(w: DuckWarehouse, runs: RunsDb, plan: RenamePla
         const bk = await bookkeepingOf(tx);
         for (const [table, column] of STATE_MOVES) await bk.rekey(table, column, from, to);
         await bk.rekey("inputs", "input", from, to);
+        await renameLastGood(tx, from, to, clockNow().toISOString());
       }
       let rows: number | null = null;
       if (fromRel === "table" || toRel === "table") {
@@ -984,6 +986,8 @@ async function rewriteTrashFile(w: DuckWarehouse, path: string, from: string, to
           if (has("_croft", table)) await sql.exec(`UPDATE ${t}._croft.${table} SET ${column} = $2 WHERE ${column} = $1`, [from, to]);
         }
         if (has("_croft", "inputs")) await sql.exec(`UPDATE ${t}._croft.inputs SET input = $2 WHERE input = $1`, [from, to]);
+        // The record of the version's last good load (run/last-good.ts).
+        if (has("_croft", "meta")) await sql.exec(`UPDATE ${t}._croft.meta SET key = $2 WHERE key = $1`, [`${LAST_GOOD_KEY}${from}`, `${LAST_GOOD_KEY}${to}`]);
         await sql.exec("COMMIT");
       } catch (e) {
         try {

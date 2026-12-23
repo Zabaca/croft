@@ -25,6 +25,9 @@ export interface CursorSpec {
 export interface IngestBase extends Common {
   schedule?: string;                         // "every hour" | "daily at 06:00" | 5-field cron (ingests only)
   allowShrink?: boolean;
+  /** The source may be down: when it fails, what reads this table builds from its last good load, the run goes on,
+   *  and the failure is a warning (SOURCE_FAILED). A check, a shrink or a mistake in the code still fails the run. */
+  allowFailure?: boolean;
 }
 export interface RowsIngest extends IngestBase {
   rows(ctx: IngestContext): RowSource;

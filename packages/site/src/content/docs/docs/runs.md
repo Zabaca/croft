@@ -38,6 +38,8 @@ Each asset's write is all-or-nothing: rows, schema changes, checks, cursor and b
 - what reads it is skipped, and says why (`skipped: input open_issues failed`);
 - everything else still runs.
 
+An ingest with `allowFailure: true` is the exception, for a source that is sometimes down. When its source fails, what reads it is built from the last good load, the run goes on and exits 0, and the warning `SOURCE_FAILED` says which source failed, why, and how old the data in use is, in the run's result, in `croft status` and in notifications. A failed check, a shrink or a mistake in the code still fails the run, and so does a source that has never loaded, or whose table holds part of a load that did not finish: nothing is built from a half-written load. See [SOURCE_FAILED](/docs/reference/errors/source-failed/).
+
 `croft status` shows what failed, and `croft logs <asset> --failed` shows why. A crash, even `kill -9`, never leaves half a write: the next command that writes reconciles what happened, and an ingest's cursor moves only when its rows commit, so nothing is skipped.
 
 ## Three ways to try a change

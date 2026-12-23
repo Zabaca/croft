@@ -196,6 +196,8 @@ export interface RunPlan {
   /** Directories of declared file ingests. The run's warehouse sandbox no longer needs them (files are read from
    *  snapshots in the state folder); kept for tools that want to know where an ingest reads. */
   fileDirs: string[];
+  /** allowFailure of every ingest whose definition the plan loaded, whether the run takes it or only reads it. */
+  allowFailure?: Record<string, boolean>;
 }
 
 export interface PlanInput {
@@ -637,6 +639,8 @@ export async function planRun(i: PlanInput): Promise<RunPlan> {
     order,
     problems: project.problems.filter((p) => p.code !== "CYCLE"),
     fileDirs: [...fileDirs].filter((d) => d !== join(i.root, "files")),
+    allowFailure: Object.fromEntries(project.assets.flatMap((a) =>
+      a.kind === "ingest" && a.ts?.spec ? [[a.name, a.ts.spec.allowFailure === true] as const] : [])),
   };
 }
 

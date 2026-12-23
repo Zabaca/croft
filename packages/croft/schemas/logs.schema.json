@@ -513,6 +513,9 @@
               },
               "logsCommand": {
                 "type": "string"
+              },
+              "usingLastGood": {
+                "$ref": "#/$defs/UsingLastGood"
               }
             },
             "required": [
@@ -612,6 +615,22 @@
         "lines",
         "truncated",
         "error"
+      ],
+      "additionalProperties": false
+    },
+    "UsingLastGood": {
+      "type": "object",
+      "properties": {
+        "loadedAt": {
+          "type": "string"
+        },
+        "ageSeconds": {
+          "type": "number"
+        }
+      },
+      "required": [
+        "loadedAt",
+        "ageSeconds"
       ],
       "additionalProperties": false
     }

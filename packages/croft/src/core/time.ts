@@ -281,3 +281,13 @@ function daysInMonth(year: number, month: number): number {
 function pad(n: number, width: number): string {
   return String(n).padStart(width, "0");
 }
+
+/** "3 min", "2 h", "3 days": how long, in rough words. */
+export function spanText(ms: number): string {
+  const s = Math.max(0, Math.round(ms / 1000));
+  if (s < 90) return `${s} s`;
+  if (s < 90 * 60) return `${Math.round(s / 60)} min`;
+  if (s < 36 * 3600) return `${Math.round(s / 3600)} h`;
+  const days = Math.round(s / 86_400);
+  return `${days} day${days === 1 ? "" : "s"}`;
+}

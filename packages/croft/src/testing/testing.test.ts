@@ -695,6 +695,27 @@ test.concurrent("fails while that builds", async () => {
   expect(run.stderr.toString()).toContain("(fail) fails while that builds");
 }, 60_000);
 
+test("allowFailure on an input ingest asks nothing of a build: no good load on record, no warning of a failed source", async () => {
+  const root = makeProject({
+    "assets/prices.ts": `import { ingest } from "@zabaca/croft";
+export default ingest({ allowFailure: true, key: "id", columns: { id: "BIGINT", price: "INTEGER" }, async *rows({ http }) { yield (await http.get("https://vendor.invalid/prices")).json(); } });
+`,
+    "assets/report.sql": "SELECT sum(price)::INTEGER AS total FROM prices\n",
+    "assets/doubled.ts": `import { transform } from "@zabaca/croft";
+export default transform({ inputs: ["prices"], async *rows({ rows }) { for await (const r of rows("prices")) yield { id: r.id, price: Number(r.price) * 2 }; } });
+`,
+  });
+  const given = await build(["report", "doubled"], { root, given: { prices: [{ id: 1, price: 2 }] } });
+  const run = await build(["prices", "report", "doubled"], { root, http: () => [{ id: 1, price: 2 }] });
+  for (const built of [given, run]) {
+    expect([built.rows("report"), built.rows("doubled")]).toEqual([[{ total: 2 }], [{ id: 1, price: 4 }]]);
+    expect(["report", "doubled"].flatMap((a) => built.warnings(a))).toEqual([]);
+  }
+  expect(run.warnings("prices")).toEqual([]);
+  // A source that fails fails the build: no test passes on the rows of a load before it, of which there are none.
+  await expect(build(["prices", "report"], { root, http: () => new Response("down", { status: 503 }) })).rejects.toMatchObject({ problem: { code: "HTTP_ERROR" } });
+});
+
 test("a package with a top-level await, however far in, ends no test run", () => {
   const root = makeProject({
     "node_modules/waits/package.json": `{ "name": "waits", "type": "module", "exports": "./index.js" }`,
