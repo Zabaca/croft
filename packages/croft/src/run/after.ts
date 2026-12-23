@@ -5,19 +5,32 @@
 // to AFTER_OUTPUT: a flood must neither fill the disk nor keep croft from its time limit.
 //
 // Its start is left in the run's log folder until its end is on record, so that one croft never saw finish (SIGKILL,
-// a second Ctrl-C, the machine going down) is told apart from one that went well (afterRecord).
+// a second Ctrl-C, the machine going down) is told apart from one that went well (afterRecord). From another boot or
+// pid namespace (a second container on the same state folder) its process ids mean nothing, so only time can tell.
 import { type ChildProcess, spawn } from "node:child_process";
-import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, readlinkSync, rmSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { problem } from "../core/errors.ts";
-import { bootId, currentIdentity, isAlive, type ProcessIdentity, procStart } from "../core/proc.ts";
+import { bootId, currentIdentity, isAlive, type ProcessIdentity, procStart, sameBoot } from "../core/proc.ts";
+import { now as clockNow } from "../core/time.ts";
 import type { Problem } from "../core/types.ts";
 import { commandText } from "../project/env.ts";
+import type { AfterConfig, CroftConfig } from "../project/root.ts";
 
 /** The after command's output in the run's log folder. Its name starts with "_", which no asset name can. */
 export const AFTER_LOG_FILE = "_after.log";
 /** Who is running the after command, while it runs. */
 export const AFTER_STARTED_FILE = "_after.started";
+/** How long past its time limit a command croft cannot look for is still taken to be running: clocks differ. */
+const UNSEEN_GRACE_MS = 5 * 60_000;
+
+/** The after command of `job` (null: none named), as the settings have it now. A job they no longer have has none. */
+export function afterFor(config: Pick<CroftConfig, "after" | "jobs">, job: string | null): AfterConfig | null {
+  if (job === null) return config.after;
+  if (!Object.hasOwn(config.jobs, job)) return null;
+  const own = config.jobs[job]!.after;
+  return own !== undefined ? own : config.after;
+}
 
 /** How much output is passed on as it comes. Past it only the last lines are, when the command ends. */
 export const AFTER_OUTPUT = { lines: 10_000, chars: 1024 * 1024 };
@@ -30,13 +43,32 @@ function afterProblem(summary: unknown): Problem | null {
   return (problems as Problem[]).find((p) => (p.code === "AFTER_FAILED" || p.code === "INTERRUPTED") && Array.isArray(p.details?.command)) ?? null;
 }
 
-interface Started { command: string[]; croft: ProcessIdentity; child?: ProcessIdentity }
+interface Started {
+  command: string[];
+  job: string | null;
+  /** When the command started, and how long it was given. */
+  at: string;
+  timeoutMs: number;
+  /** Where the process ids below mean something (Linux; null elsewhere), with `croft.bootId`. */
+  pidNamespace: string | null;
+  croft: ProcessIdentity;
+  child?: ProcessIdentity;
+}
+
+function pidNamespace(): string | null {
+  if (process.platform !== "linux") return null;
+  try {
+    return readlinkSync("/proc/self/ns/pid");
+  } catch {
+    return null;
+  }
+}
 
 /** Record, in the run's log folder, that this process starts `command` (already redacted). `child` adds the command's
  *  own process, which outlives a killed croft; `clear` once its end is on record. */
-export function markAfterStarted(dir: string, command: string[]): { child(pid: number): void; clear(): void } {
+export function markAfterStarted(dir: string, o: { command: string[]; job: string | null; timeoutMs: number }): { child(pid: number): void; clear(): void } {
   const path = join(dir, AFTER_STARTED_FILE);
-  const record: Started = { command, croft: currentIdentity() };
+  const record: Started = { ...o, at: clockNow().toISOString(), pidNamespace: pidNamespace(), croft: currentIdentity() };
   const save = () => {
     try {
       mkdirSync(dir, { recursive: true });
@@ -50,6 +82,7 @@ export function markAfterStarted(dir: string, command: string[]): { child(pid: n
     child(pid) {
       const start = procStart(pid);
       if (start === null) return;
+      record.at = clockNow().toISOString(); // its time limit counts from here
       record.child = { pid, procStart: start, bootId: bootId() };
       save();
     },
@@ -71,15 +104,22 @@ function startedIn(dir: string): Started | null {
   }
 }
 
+/** Whether croft, or the command it left behind, may still be at work. */
+function atWork(left: Started, now: Date): boolean {
+  if (sameBoot(left.croft.bootId) && left.pidNamespace === pidNamespace()) {
+    return isAlive(left.croft) || (left.child !== undefined && isAlive(left.child));
+  }
+  return now.getTime() < Date.parse(left.at) + left.timeoutMs + UNSEEN_GRACE_MS;
+}
+
 /** What became of a run's after command, from its log folder `dir` and its record; null when it ran none. `error`: why
  *  it failed, which is what the record says, or that croft never saw it finish. */
-export function afterRecord(dir: string, runId: string, summary: unknown): { running: boolean; error: Problem | null } | null {
+export function afterRecord(dir: string, runId: string, summary: unknown, now: Date): { running: boolean; error: Problem | null } | null {
   const recorded = afterProblem(summary);
   if (recorded) return { running: false, error: recorded };
   const left = startedIn(dir);
   if (!left) return existsSync(join(dir, AFTER_LOG_FILE)) ? { running: false, error: null } : null;
-  // Still at work: croft is, or the command it left behind.
-  if (isAlive(left.croft) || (left.child && isAlive(left.child))) return { running: true, error: null };
+  if (atWork(left, now)) return { running: true, error: null };
   return {
     running: false,
     error: problem("AFTER_FAILED", {
@@ -87,7 +127,7 @@ export function afterRecord(dir: string, runId: string, summary: unknown): { run
       hint: "what it publishes may be out in part, or not at all: check, then run the job again",
       runId,
       fix: { kind: "manual", description: "check what the after command published, then run the job again" },
-      details: { command: left.command, reason: "never_finished" },
+      details: { command: left.command, reason: "never_finished", ...(left.job !== null ? { job: left.job } : {}) },
     }),
   };
 }
