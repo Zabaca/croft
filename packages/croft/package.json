@@ -11,6 +11,10 @@
   "bin": { "croft": "bin/croft.mjs" },
   "exports": {
     ".": "./src/index.ts",
+    "./test": {
+      "types": "./src/testing/api.d.ts",
+      "default": "./src/testing/index.ts"
+    },
     "./read": { "types": "./dist/read.d.ts", "default": "./dist/read.js" }
   },
   "files": ["bin", "src", "dist", "schemas", "croft.schema.json", "!src/**/*.test.ts", "!src/**/testkit.ts", "!src/**/*-testkit.ts", "!src/**/fixtures"],

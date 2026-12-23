@@ -127,7 +127,8 @@ GROUP BY region
 
   croft validate --json      checks the header and the SELECT, and binds it against the columns of what it
                              reads; data.assets[].outputColumns lists what an asset reading this one can use.
-                             An input that never ran is INPUT_NOT_BUILT (info): run or preview it first.
+                             An input that never ran is checked against the `columns` it declares; with none it is
+                             INPUT_NOT_BUILT (info): run or preview it first.
   croft preview <name>       builds it from snapshots of its inputs and diffs it against the live table;
                              nothing real changes. croft query --preview "..." looks at the result.
   croft run <name>           builds it for real, with its checks.

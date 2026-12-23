@@ -26,6 +26,7 @@ export const GUIDES: [topic: string, label: string][] = [
   ["sql", "SQL transforms"],
   ["transforms", "TypeScript transforms"],
   ["checks", "Checks"],
+  ["testing", "Testing on made-up rows"],
   ["scheduling", "Scheduling"],
   ["secrets", "Secrets"],
   ["serve", "Apps and croft serve"],
