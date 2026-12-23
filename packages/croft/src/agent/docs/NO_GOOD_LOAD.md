@@ -26,4 +26,6 @@ are built from, so ask the user first:
   something replaced or removed the table (--rebuild, --allow-shrink, croft delete); a part load alone puts none
   there.
 
-Removing allowFailure is not a way out: a run that loads the ingest still fails, and skips what reads it.
+Removing allowFailure is not a safe way out. A run that tries to load the ingest still fails, and skips what
+reads it. But a run of only the report, or any run while a wait the source asked for is not over, then builds the
+report from the part-loaded table and exits 0 without saying so, as for any ingest without allowFailure.
