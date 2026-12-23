@@ -3,7 +3,7 @@ import { dirname, isAbsolute } from 'node:path'
 import { z } from 'zod'
 import { defineModule } from '../../src/define-module'
 
-// host-symlink — a pointer on this host into the checkout, declared instead of
+// host-symlink: a pointer on this host into the checkout, declared instead of
 // remembered.
 //
 // **Why a link and not a copy.** `host-file` materialises content, and for
@@ -11,13 +11,13 @@ import { defineModule } from '../../src/define-module'
 // It leaves two copies of one file, so an edit to the live one is drift that
 // nothing reports until the next apply silently reverts it. And it cannot
 // converge a link at all: `readFileSync` follows one, so a link already at the
-// path reads as content and compares *equal* — the module reports `unchanged`
-// having converged nothing — while a differing declaration makes `writeFileSync`
+// path reads as content and compares *equal* (the module reports `unchanged`
+// having converged nothing), while a differing declaration makes `writeFileSync`
 // write **through** the link and clobber the repo's own source file.
 //
 // The pattern this serves is already in CLAUDE.md: `services/claude-hooks` and
 // `watchdog.sh` are executed out of the checkout by absolute path, so the repo
-// is the single copy and editing one needs no apply — only the wiring is
+// is the single copy and editing one needs no apply: only the wiring is
 // applied. A hook's wiring is an entry in `settings.json`. For a file a tool
 // finds by scanning a fixed directory, the wiring *is* a symlink.
 //
@@ -28,7 +28,7 @@ import { defineModule } from '../../src/define-module'
 
 export type LinkPlan =
   | { action: 'noop' }
-  /** `replacing` is what the link pointed at before, when there was one — so an
+  /** `replacing` is what the link pointed at before, when there was one, so an
    *  apply says what it displaced and not only what it wrote. */
   | { action: 'link'; replacing?: string }
 
@@ -43,7 +43,7 @@ export type LinkPlan =
  *   tooling, and replacing one with a link would delete it and report a change.
  * - **A target that does not exist.** A dangling link is worse than no link:
  *   the path exists, `ls` shows it, and whatever reads the directory simply
- *   finds nothing there — no error, no apply that reports it.
+ *   finds nothing there: no error, no apply that reports it.
  */
 export const linkPlan = (path: string, target: string): LinkPlan => {
   // Checked first, and on every run rather than only when writing: a link and a
@@ -51,7 +51,7 @@ export const linkPlan = (path: string, target: string): LinkPlan => {
   // since been renamed. That state converges to `noop` on the path check alone.
   if (!existsSync(target)) {
     throw new Error(
-      `symlink target ${target} does not exist — refusing to leave a dangling link at ${path}, ` +
+      `symlink target ${target} does not exist: refusing to leave a dangling link at ${path}, ` +
         'which reads as present to a directory listing and as absent to everything that opens it',
     )
   }
@@ -65,7 +65,7 @@ export const linkPlan = (path: string, target: string): LinkPlan => {
 
   if (!entry.isSymbolicLink()) {
     throw new Error(
-      `${path} is a ${entry.isDirectory() ? 'directory' : 'regular file'}, not a symlink — ` +
+      `${path} is a ${entry.isDirectory() ? 'directory' : 'regular file'}, not a symlink: ` +
         `refusing to replace something this repo does not declare with a link to ${target}`,
     )
   }
@@ -78,7 +78,7 @@ export const hostSymlinkModule = defineModule({
   name: 'host-symlink',
   configSchema: z.object({
     // Where the link goes. Absolute, because a relative one is resolved against
-    // whatever cwd the apply ran in — and an apply that writes the link into a
+    // whatever cwd the apply ran in, and an apply that writes the link into a
     // worktree instead of `$HOME` succeeds, reports a change, and leaves the
     // real path untouched.
     path: z.string().refine(isAbsolute, 'a symlink path must be absolute'),

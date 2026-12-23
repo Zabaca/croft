@@ -23,7 +23,7 @@ import { dirPlan, hostDirModule, modeOf, renderChownCommand, renderOwnerQuery } 
 // look like success to anything that only asks `existsSync(path)`: a regular
 // file somebody else wrote, and a **symlink** to a directory somewhere else.
 // The symlink is the dangerous one here for the same reason `host-symlink`'s
-// header gives about `host-file` — `mkdirSync(…, { recursive: true })` no-ops
+// header gives about `host-file`: `mkdirSync(…, { recursive: true })` no-ops
 // on a link to a directory and `chmodSync` follows it, so an apply would report
 // a converged directory having modified somebody else's.
 
@@ -31,7 +31,7 @@ import { dirPlan, hostDirModule, modeOf, renderChownCommand, renderOwnerQuery } 
 //
 // One root per file, removed in `afterAll`, rather than a `mkdtempSync` per
 // test. `process.on('exit')` never fires under `bun test`, so per-test temp
-// directories are never reaped — roughly 50 files doing it that way had leaked
+// directories are never reaped: roughly 50 files doing it that way had leaked
 // 24 GB into /tmp before the discipline landed.
 const ROOT = mkdtempSync(join(tmpdir(), 'host-dir-'))
 afterAll(() => rmSync(ROOT, { recursive: true, force: true }))
@@ -121,7 +121,7 @@ describe('what the plan does with each state on disk', () => {
     // The case that decides whether this module is safe to point at a path in
     // `$HOME`. `mkdirSync(…, { recursive: true })` no-ops on a link to a
     // directory and `chmodSync` follows it, so every other assertion here would
-    // pass while the apply modified a directory this repo does not declare —
+    // pass while the apply modified a directory this repo does not declare,
     // and the store would then be written through a pointer nobody declared.
     const base = dir()
     const elsewhere = join(base, 'elsewhere')
@@ -149,14 +149,14 @@ describe('what a declaration has to look like', () => {
   test('a relative path is refused', () => {
     // It would be resolved against whatever cwd the apply happens to run in,
     // and an apply that creates the store's directory inside a worktree
-    // succeeds, reports a change, and leaves the real path untouched — the same
+    // succeeds, reports a change, and leaves the real path untouched, the same
     // shape `host-symlink` refuses.
     expect(() => parse({ path: '.local/share/app', owner: OWNER })).toThrow(/absolute/i)
   })
 
   test('a path carrying shell metacharacters is refused', () => {
     // The path is interpolated into `stat` and `chown`, so anything outside the
-    // allowed set is an injection seam rather than a typo — the reason
+    // allowed set is an injection seam rather than a typo, the reason
     // refuses metacharacters in a target.
     for (const path of [
       '/home/deploy/store; rm -rf /',
@@ -184,7 +184,7 @@ describe('what a declaration has to look like', () => {
 })
 
 // Everything above tests the half that *decides*. Nothing above runs the half
-// that writes — so gutting `apply` to `return { ...config, changed: false }`
+// that writes, so gutting `apply` to `return { ...config, changed: false }`
 // would leave it green, and a module whose effect no test invokes is an effect
 // nobody has checked.
 describe('the apply creates the directory, and not only a plan of one', () => {
@@ -282,7 +282,7 @@ describe('the apply creates the directory, and not only a plan of one', () => {
 
     expect(lstatSync(path).isDirectory()).toBe(false)
     expect(readFileSync(path, 'utf8')).toBe('somebody else wrote this\n')
-    // And it did not reach the machine at all — a refused plan must not have
+    // And it did not reach the machine at all: a refused plan must not have
     // already run a `chown` against the path it is refusing.
     expect(machine.commands).toEqual([])
   })
@@ -290,8 +290,8 @@ describe('the apply creates the directory, and not only a plan of one', () => {
 
 describe('the owner is converged through the one exec seam', () => {
   test('a directory owned by somebody else is chowned', async () => {
-    // The failure this closes: a store directory left owned by root — by a
-    // `mkdir` under sudo, or by a restore — is a store the user cannot write,
+    // The failure this closes: a store directory left owned by root (by a
+    // `mkdir` under sudo, or by a restore) is a store the user cannot write,
     // and nothing about `existsSync` says so.
     const machine = fakeMachine({ owner: 'root:root' })
     const path = join(dir(), 'store')
@@ -320,7 +320,7 @@ describe('the owner is converged through the one exec seam', () => {
   test('an ownership fix on its own is a change, even when the filesystem half is a no-op', async () => {
     // The one path where `changed` can only come from the chown. Without it,
     // dropping the owner from what `changed` reports survives every other test
-    // here — measured, because every other apply test that chowns is also
+    // here. Measured, because every other apply test that chowns is also
     // creating or re-moding, so its `changed: true` is already earned by the
     // filesystem half.
     const machine = fakeMachine({ owner: 'root:root' })
@@ -402,7 +402,7 @@ describe('modeOf', () => {
     // on a directory it will never converge.
     //
     // Set through a real `chmod`, and that is not incidental. `chmodSync`
-    // **cannot set these bits in this runtime** — `0o2755`, `0o755 | 0o2000`
+    // **cannot set these bits in this runtime**: `0o2755`, `0o755 | 0o2000`
     // and the string `'2755'` all land at `40755`, measured. An earlier version
     // of this test used `chmodSync(path, 0o2755)` and was therefore a
     // byte-identical repeat of the `0o755` case above: it asserted the mask

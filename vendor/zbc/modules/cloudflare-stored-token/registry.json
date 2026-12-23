@@ -1,0 +1,12 @@
+{
+  "name": "cloudflare-stored-token",
+  "modules": ["cloudflare-api", "cloudflare-token"],
+  "description": "A Cloudflare API token minted once by an action and kept in secrets.yaml, for a holder outside any apply; apply only proves it still works",
+  "files": [{ "path": "index.ts" }],
+  "dependencies": {
+    "zod": "^3.24.0"
+  },
+  "secrets": [],
+  "tokenUrl": "https://dash.cloudflare.com/?to=/:account/api-tokens",
+  "instructions": "For a token something outside an apply holds (a laptop, a job in another repository, a reader of one bucket). `cloudflare-token` rolls its value on every apply, which would break such a holder; this one is created once and never rolled by an apply.\n\nInstance example:\n\n  // packages/infra/environments/production/reader-token.ts\n  import { cloudflareStoredTokenModule } from '../../modules/cloudflare-stored-token'\n  export default cloudflareStoredTokenModule.instance({\n    name: 'reader-token',\n    config: {\n      accountId: '<account id>',\n      tokenName: 'myproject reader',\n      buckets: { names: ['myproject-files'], permissions: ['Workers R2 Storage Bucket Item Read'] },\n      store: { s3AccessKeyId: 'READER_S3_ACCESS_KEY_ID', s3SecretAccessKey: 'READER_S3_SECRET_ACCESS_KEY' },\n    },\n  })\n\nMint it once: `zbc run production reader-token mint`, then commit secrets.yaml. Minting needs a root token (account-owned, with 'Account API Tokens Write') under CLOUDFLARE_ROOT_TOKEN, or the key `rootTokenSecret` names, in secrets.yaml or in the environment of that one command; an apply never needs it. `zbc run production reader-token rotate --yes` rolls the value and stores the new one: whatever holds the old one stops working at once. `zbc apply` creates and rolls nothing; it fails if the stored keys are missing or no longer work. The module emits no credential: a holder reads the keys `store` names, with `zbc secret get` or by name in `workerSecrets`."
+}

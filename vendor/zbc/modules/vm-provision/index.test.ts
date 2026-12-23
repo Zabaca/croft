@@ -84,7 +84,7 @@ describe('renderProvisionScript', () => {
     expect(out.indexOf('apt-get')).toBeLessThan(out.indexOf('echo hi'))
   })
 
-  test('runs apt non-interactively — there is no tty in the guest', () => {
+  test('runs apt non-interactively: there is no tty in the guest', () => {
     expect(renderProvisionScript({ packages: ['git'], script: '' })).toContain(
       'DEBIAN_FRONTEND=noninteractive',
     )
@@ -167,7 +167,7 @@ describe('resolveVolatileEnv', () => {
     })
   })
 
-  test('passes an empty value through — "nothing to do" is a real answer', () => {
+  test('passes an empty value through: "nothing to do" is a real answer', () => {
     expect(
       resolveVolatileEnv(
         { TS_AUTHKEY: 'agent-vm-authkey.key' },
@@ -195,7 +195,7 @@ describe('resolveVolatileEnv', () => {
 
 // ── The machine, substituted ────────────────────────────────────────────────
 //
-// Everything above tests pure functions — the digest, the script text, how an
+// Everything above tests pure functions: the digest, the script text, how an
 // instance name is resolved. None of it runs `apply`, and gutting `apply` to
 // `return { instance: 'x', digest: 'y', changed: false }` left the whole suite
 // green until this file was extended.
@@ -219,7 +219,7 @@ describe('the machine is reached through the seam', () => {
 // is one script delivered on stdin, so the fake *executes* that script: it
 // exports the variables, installs the packages, and writes the marker the
 // script itself ends with. That last part is what makes the second apply
-// meaningful — the marker the first pass wrote is what the second pass reads,
+// meaningful: the marker the first pass wrote is what the second pass reads,
 // through the same `cat` the module runs, so "unchanged" is a converge that
 // settled rather than an apply that did nothing.
 //
@@ -240,7 +240,7 @@ const EXEC = (instance: string, endpoint?: IncusTarget) =>
 
 const BASH = (instance: string, endpoint?: IncusTarget) => `${EXEC(instance, endpoint)} -- bash -s`
 
-/** POSIX single-quoting, undone — the inverse of provision-core's `sq`. */
+/** POSIX single-quoting, undone: the inverse of provision-core's `sq`. */
 const unquote = (value: string): string =>
   value.startsWith("'") && value.endsWith("'") ? value.slice(1, -1).replaceAll("'\\''", "'") : value
 
@@ -265,7 +265,7 @@ interface FakeOptions {
    * which is every declaration in this repo.
    *
    * Enforced rather than tolerated: a command carrying the wrong invocation, or
-   * naming the guest without this endpoint's scope, is refused — because that
+   * naming the guest without this endpoint's scope, is refused, because that
    * is what a real misaddressed command does, and refusing is the only way a
    * test can tell "the remote form was rendered" from "a local command that
    * happened to work".
@@ -314,7 +314,7 @@ function fakeGuest(instance: string, options: FakeOptions = {}) {
 
     // `bash -s` reads the script from stdin. A payload that never arrived is a
     // guest that runs nothing, which is the failure the `input` option exists
-    // to prevent — so it is a refusal here rather than a silent success.
+    // to prevent, so it is a refusal here rather than a silent success.
     const payload = options_?.input
     if (payload === undefined) refuse('Error: bash: no script on stdin')
 
@@ -358,8 +358,8 @@ function fakeGuest(instance: string, options: FakeOptions = {}) {
 const VM_OUTPUTS = { name: 'agent-vm', type: 'container', sshUser: 'deploy', ipv4: '10.0.0.2' }
 
 /** Everything the vm module reports for a guest it converged on a remote. */
-const REMOTE: IncusTarget = { remote: 'build-host', project: 'zabaca' }
-const REMOTE_VM_OUTPUTS = { ...VM_OUTPUTS, name: 'dev-ws', target: REMOTE }
+const REMOTE: IncusTarget = { remote: 'build-host', project: 'tenant' }
+const REMOTE_VM_OUTPUTS = { ...VM_OUTPUTS, name: 'dev-box', target: REMOTE }
 
 const applyProvision = (
   daemon: { exec: Exec },
@@ -496,7 +496,7 @@ describe('a second apply is a no-op, having first provisioned', () => {
   test('a pending volatile value runs on an unchanged digest', async () => {
     // How a node that fell off the tailnet rejoins. The authkey module mints
     // only when the device is missing or offline, so a non-empty key is the
-    // signal that there is work the digest cannot see — and the key is never in
+    // signal that there is work the digest cannot see, and the key is never in
     // the digest, or every apply would re-run the whole toolchain install.
     const daemon = fakeGuest('agent-vm')
     const first = await applyProvision(
@@ -517,7 +517,7 @@ describe('a second apply is a no-op, having first provisioned', () => {
     expect(daemon.guest.env.TS_AUTHKEY).toBe('tskey-auth-minted')
   })
 
-  test('and an empty one does not — that is the steady state', async () => {
+  test('and an empty one does not: that is the steady state', async () => {
     const daemon = fakeGuest('agent-vm')
     await applyProvision(
       daemon,
@@ -539,7 +539,7 @@ describe('a second apply is a no-op, having first provisioned', () => {
 describe('the apply refuses to report success it did not have', () => {
   test('a guest that is not running is named as the problem', async () => {
     // The marker read is the first thing that touches the guest, so this is
-    // where a stopped guest surfaces — with the daemon's own words, rather than
+    // where a stopped guest surfaces, with the daemon's own words, rather than
     // as a bare non-zero exit somewhere later.
     const daemon = fakeGuest('agent-vm', { running: false })
 
@@ -568,7 +568,7 @@ describe('the apply refuses to report success it did not have', () => {
     // The run really got inside the guest and stopped there. Without this the
     // test passes for the wrong reason: a module that never delivered the
     // payload at all also throws and also leaves the marker alone, and this was
-    // measured — the mutation that drops `input` from the call site survived
+    // measured: the mutation that drops `input` from the call site survived
     // every other assertion here.
     expect(daemon.guest.env.PROVISION_USER).toBe('deploy')
   })
@@ -605,29 +605,29 @@ describe('a declaration whose vm names no target renders exactly what it rendere
 
 describe('a guest declared on a remote is provisioned on that remote', () => {
   test('both commands of a full provision, byte for byte', async () => {
-    const daemon = fakeGuest('dev-ws', { endpoint: REMOTE })
+    const daemon = fakeGuest('dev-box', { endpoint: REMOTE })
 
     await applyProvision(
       daemon,
       { packages: ['git'], script: 'install-the-toolchain' },
-      { imports: { 'dev-ws': REMOTE_VM_OUTPUTS } },
+      { imports: { 'dev-box': REMOTE_VM_OUTPUTS } },
     )
 
-    // Against the local list above: no `sudo`, `--project zabaca` before the
+    // Against the local list above: no `sudo`, `--project tenant` before the
     // subcommand, and the guest carrying `build-host:`.
     expect(daemon.commands).toEqual([
-      "incus --project zabaca exec build-host:dev-ws -- sh -c 'cat /var/lib/zbc-provision/default 2>/dev/null || true'",
-      'incus --project zabaca exec build-host:dev-ws -- bash -s',
+      "incus --project tenant exec build-host:dev-box -- sh -c 'cat /var/lib/zbc-provision/default 2>/dev/null || true'",
+      'incus --project tenant exec build-host:dev-box -- bash -s',
     ])
   })
 
-  test('the payload really reaches the guest — the strings alone prove nothing', async () => {
-    const daemon = fakeGuest('dev-ws', { endpoint: REMOTE })
+  test('the payload really reaches the guest: the strings alone prove nothing', async () => {
+    const daemon = fakeGuest('dev-box', { endpoint: REMOTE })
 
     const result = await applyProvision(
       daemon,
       { packages: ['jq'], script: 'install-the-toolchain', env: { NODE_VERSION: '22' } },
-      { imports: { 'dev-ws': REMOTE_VM_OUTPUTS } },
+      { imports: { 'dev-box': REMOTE_VM_OUTPUTS } },
     )
 
     expect([...daemon.guest.installed]).toEqual(['jq'])
@@ -637,9 +637,9 @@ describe('a guest declared on a remote is provisioned on that remote', () => {
   })
 
   test('a second apply against the remote is a no-op, having first provisioned', async () => {
-    const daemon = fakeGuest('dev-ws', { endpoint: REMOTE })
+    const daemon = fakeGuest('dev-box', { endpoint: REMOTE })
     const declaration = { packages: ['git'], script: 'install-the-toolchain' }
-    const imports = { imports: { 'dev-ws': REMOTE_VM_OUTPUTS } }
+    const imports = { imports: { 'dev-box': REMOTE_VM_OUTPUTS } }
 
     const first = await applyProvision(daemon, declaration, imports)
     expect(first.changed).toBe(true)
@@ -653,14 +653,14 @@ describe('a guest declared on a remote is provisioned on that remote', () => {
 
   test('the endpoint comes from the vm, and a target written here is not a second opinion', async () => {
     // Stated once per Guest. `target` is not in this module's schema, so zod
-    // drops it — and this pins that the drop is the behaviour rather than an
+    // drops it, and this pins that the drop is the behaviour rather than an
     // accident waiting to be "fixed" into a field that overrides the vm.
-    const daemon = fakeGuest('dev-ws', { endpoint: REMOTE })
+    const daemon = fakeGuest('dev-box', { endpoint: REMOTE })
 
     await applyProvision(
       daemon,
       { script: 'x', target: { remote: 'somewhere-else', project: 'wrong' } },
-      { imports: { 'dev-ws': REMOTE_VM_OUTPUTS } },
+      { imports: { 'dev-box': REMOTE_VM_OUTPUTS } },
     )
 
     expect(daemon.provisions).toHaveLength(1)
@@ -679,32 +679,32 @@ describe('a guest declared on a remote is provisioned on that remote', () => {
   })
 })
 
-describe('the addressed fake would notice — controls for the tests above', () => {
+describe('the addressed fake would notice: controls for the tests above', () => {
   test('a local guest refuses the remote form', async () => {
-    const daemon = fakeGuest('dev-ws')
+    const daemon = fakeGuest('dev-box')
 
     await expect(
-      applyProvision(daemon, { script: 'x' }, { imports: { 'dev-ws': REMOTE_VM_OUTPUTS } }),
-    ).rejects.toThrow(/reached as `sudo incus exec dev-ws`/)
+      applyProvision(daemon, { script: 'x' }, { imports: { 'dev-box': REMOTE_VM_OUTPUTS } }),
+    ).rejects.toThrow(/reached as `sudo incus exec dev-box`/)
   })
 
   test('a remote guest refuses the local form', async () => {
     const daemon = fakeGuest('agent-vm', { endpoint: REMOTE })
 
     await expect(applyProvision(daemon, { script: 'x' })).rejects.toThrow(
-      /reached as `incus --project zabaca exec build-host:agent-vm`/,
+      /reached as `incus --project tenant exec build-host:agent-vm`/,
     )
   })
 })
 
 describe('findVmOutputs', () => {
-  test('still recognises a vm that reports no target — every existing one does', async () => {
+  test('still recognises a vm that reports no target: every existing one does', async () => {
     // The guard predates `target` and must not start rejecting outputs without
     // it, or every provision instance in this repo would lose its guest.
     expect(findVmOutputs({ 'agent-vm': VM_OUTPUTS })).toEqual([VM_OUTPUTS])
   })
 
   test('and carries the target through when there is one', async () => {
-    expect(findVmOutputs({ 'dev-ws': REMOTE_VM_OUTPUTS })[0]?.target).toEqual(REMOTE)
+    expect(findVmOutputs({ 'dev-box': REMOTE_VM_OUTPUTS })[0]?.target).toEqual(REMOTE)
   })
 })

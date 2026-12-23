@@ -9,9 +9,12 @@ the command again. The run's data is committed and stays. The message says how:
 
 details: command, reason, status (of an exit), log (the file with what it printed, under .croft/logs/<runId>/).
 What it printed is on the machine only, never in the alert. croft logs <runId> shows it, and croft status says that the
-last after command failed until one finishes.
+last after command failed until one finishes. Both also report one that never finished as far as croft saw
+(details.reason "never_finished"): croft was killed or the machine went down while it ran, and no alert went out.
+
+It works by hand and fails here? By hand it has your shell's variables. Here it gets only what a program needs to run
+and the names in after.secrets (croft docs unattended), and the log of a failed one names what was left out.
 
 What to do: read it, fix the command or what it needs, then run the job again (croft run --unattended, with
 --job if it has one), or run the command by hand from the project folder. A command that publishes should be safe to
-run twice. It gets only what a program needs to run and the names in after.secrets (croft docs unattended), so a
-missing variable or credential there is the first thing to check.
+run twice.

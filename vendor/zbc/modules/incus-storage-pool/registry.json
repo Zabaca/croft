@@ -1,6 +1,6 @@
 {
   "name": "incus-storage-pool",
-  "description": "An incus storage pool, so the `dir` default — no reflinks, no quotas — is a choice a declaration records rather than an accident of whatever the daemon had",
+  "description": "An incus storage pool, so the `dir` default (no reflinks, no quotas) is a choice a declaration records rather than an accident of whatever the daemon had",
   "files": [
     {
       "path": "index.ts"

@@ -15,15 +15,15 @@ import { hostSymlinkModule, linkPlan } from './index'
 
 // A symlink is the whole point here: the file it names stays the repo's copy,
 // so editing the declared content needs no apply. Every state the path can be
-// found in has to be told apart, because the two dangerous ones — a regular
-// file somebody else wrote, and a link to a target that is not there — both
+// found in has to be told apart, because the two dangerous ones (a regular
+// file somebody else wrote, and a link to a target that is not there) both
 // look like success to anything that checks `existsSync(path)`.
 
 // A fixture root this file owns and removes.
 //
 // One root per file, removed in `afterAll`, rather than a `mkdtempSync` per
 // test. `process.on('exit')` never fires under `bun test`, so per-test temp
-// directories are never reaped — roughly 50 files doing it that way had leaked
+// directories are never reaped: roughly 50 files doing it that way had leaked
 // 24 GB into /tmp before the discipline landed.
 const ROOT = mkdtempSync(join(tmpdir(), 'host-symlink-'))
 afterAll(() => rmSync(ROOT, { recursive: true, force: true }))
@@ -128,7 +128,7 @@ describe('what a declaration has to look like', () => {
   test('a relative path is refused', () => {
     // It would be resolved against whatever cwd the apply happens to run in,
     // and an apply that writes a link into a worktree instead of `$HOME` is a
-    // silent success — the same shape `systemd-mask` refuses for a relative
+    // silent success, the same shape `systemd-mask` refuses for a relative
     // home.
     expect(() => parse({ path: '.claude/agents/x.md', target: '/home/deploy/repo/x.md' })).toThrow(
       /absolute/i,
@@ -146,13 +146,13 @@ describe('what a declaration has to look like', () => {
 })
 
 // Everything above tests `linkPlan`, which *decides*. Nothing above runs the
-// half that writes — so gutting `apply` to `return { ...config, changed: false }`
+// half that writes, so gutting `apply` to `return { ...config, changed: false }`
 // left this file green, and a module whose effect no test invokes is an effect
 // nobody has checked. These run the real `apply`.
 //
 // The harness is a fixture directory and nothing else, because `apply` touches
 // exactly the two absolute paths its own config names: `config.path` and
-// `config.target`. No test here can reach `~/.claude` — a mistake in one costs
+// `config.target`. No test here can reach `~/.claude`: a mistake in one costs
 // a temp directory, not the agent definitions on this box.
 const APPLY_CTX = { secrets: {}, imports: {}, projectRoot: '/tmp' }
 
@@ -211,8 +211,8 @@ describe('the apply writes the link, and not only a plan of one', () => {
     expect(readlinkSync(path)).toBe(target)
     expect(readFileSync(path, 'utf8')).toBe('the declared content\n')
     // `rmSync` on a symlink must remove the link and not follow it. Getting
-    // that wrong would delete the file the old declaration pointed at — in
-    // production, a file in a checkout — while every assertion above still
+    // that wrong would delete the file the old declaration pointed at (in
+    // production, a file in a checkout) while every assertion above still
     // passed.
     expect(readFileSync(stale, 'utf8')).toBe('an older copy\n')
   })

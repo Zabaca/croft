@@ -5,15 +5,15 @@ import { type Exec, exec, execStatus, withExec } from './index'
 //
 // A converted module's tests run its real `apply` against a fake machine, and
 // that is the point of this module. But those tests only ever exercise the
-// *substituted* half: `withExec` installs a fake, so `executeOnThisMachine` —
-// the branch that actually reaches the box — is never entered by them. An
+// *substituted* half: `withExec` installs a fake, so `executeOnThisMachine`
+// (the branch that actually reaches the box) is never entered by them. An
 // untested real path inside the seam is the same defect the seam exists to
 // remove, one level down, so it is entered here.
 //
 // The commands below are real. `printf`, `false`, `cat` and `sleep` are the
 // smallest things that can distinguish the choices this file makes from their
 // absence: what is captured, what is thrown, what stdin is connected to, and
-// whether a timeout is passed on at all. Nothing here touches machine state —
+// whether a timeout is passed on at all. Nothing here touches machine state;
 // that is exactly why these four and not, say, `tailscale`.
 
 describe('the real machine', () => {
@@ -46,8 +46,8 @@ describe('the real machine', () => {
 
   test('a command that reads stdin gets EOF instead of inheriting the caller’s', async () => {
     // **This has to be asked from a process that has an open stdin, and the test
-    // runner is not one.** The obvious version — `exec('cat', { timeout })` right
-    // here — is green for every value of `stdio[0]`, measured: `'ignore'`,
+    // runner is not one.** The obvious version (`exec('cat', { timeout })` right
+    // here) is green for every value of `stdio[0]`, measured: `'ignore'`,
     // `'inherit'` and `'pipe'` all give 11 pass / 0 fail. Bun hands a test process
     // a non-tty, already-at-EOF stdin (`process.stdin.isTTY` is `undefined`
     // under the runner), so `'inherit'` inherits an ended stream and `cat` exits
@@ -56,7 +56,7 @@ describe('the real machine', () => {
     // The case the setting exists for is an interactive `bun run apply` from the
     // canonical tree, where stdin *is* a terminal and a command that reads it
     // stops the converge dead. So the probe runs in a child whose stdin is a pipe
-    // nobody ever writes to or closes — the property under test is reachable
+    // nobody ever writes to or closes: the property under test is reachable
     // there and nowhere in this process.
     const probe = `const { exec } = await import(${JSON.stringify(`${import.meta.dir}/index.ts`)})
       try { console.log(JSON.stringify({ eof: true, out: exec('cat', { timeout: 2000 }) })) }
@@ -77,7 +77,7 @@ describe('the real machine', () => {
   // What the test above does **not** distinguish, on the record rather than
   // implied by its absence: `'ignore'` from `'pipe'`. `execSync` given
   // `stdio[0] = 'pipe'` and no `input` closes the write end at once, so the
-  // child sees EOF exactly as it does under `'ignore'` — measured the same way,
+  // child sees EOF exactly as it does under `'ignore'`, measured the same way,
   // and the reason the probe reports `eof: true` for both. The two are
   // indistinguishable for every command an apply runs, and the property actually
   // pinned is the one that can differ: stdin is not the caller's. If `input`
@@ -86,7 +86,7 @@ describe('the real machine', () => {
   test('a timeout kills a command that would otherwise outlast the apply', () => {
     // The kill is asserted, not just the throw. `sleep 30` exits 0 on its own,
     // so an `ExecOptions.timeout` that is accepted and never passed on produces
-    // no error at all — and any other failure would arrive without a signal.
+    // no error at all, and any other failure would arrive without a signal.
     // Converted modules pass a timeout precisely because a wedged `tailscale` or
     // `incus` call otherwise hangs an apply indefinitely.
     try {
@@ -131,7 +131,7 @@ describe('substituting the machine', () => {
     })
 
     expect(commands).toEqual(['inside'])
-    // A real command, and it really ran — the binding is not still pointing at
+    // A real command, and it really ran: the binding is not still pointing at
     // the fake, which would have swallowed this as another recorded string.
     expect(exec('printf outside')).toBe('outside')
   })
@@ -153,7 +153,7 @@ describe('substituting the machine', () => {
   test('the substitution outlives an await inside the body', async () => {
     // The half a set/restore pair gets wrong. A `withExec` that installed the
     // fake, called the body and restored without awaiting hands the machine back
-    // at the body's first suspension point — and for these modules "the machine"
+    // at the body's first suspension point, and for these modules "the machine"
     // means a real `tailscale serve` fired from a unit test. Every converted
     // apply is async and awaits, so this is the normal case, not an edge one.
     const { fake, commands } = record()
@@ -207,7 +207,7 @@ describe('input', () => {
   })
 
   test('stdin is still closed when no input is given', () => {
-    // The property the seam already had — asserted here beside its opposite so
+    // The property the seam already had, asserted here beside its opposite so
     // that adding `input` cannot quietly turn every other caller's stdin into
     // an open pipe nobody feeds. `cat` with a closed stdin exits at once; with
     // an open one it would hit the timeout and throw.
@@ -218,13 +218,13 @@ describe('input', () => {
 describe('maxBuffer', () => {
   // 2 MB, which is over Node's 1 MB default and under anything a real command
   // here produces. `incus init` streams an image-download progress bar to
-  // stderr — captured, so it counts — which is why `vm` ran with 64 MB from the
+  // stderr (captured, so it counts), which is why `vm` ran with 64 MB from the
   // day it was written.
   const twoMegabytes = 'head -c 2000000 /dev/zero | tr "\\0" x'
 
   test('a caller that does not ask for one keeps the 1 MB default', () => {
     // Not a silent truncation: the command is killed and `execSync` throws
-    // ENOBUFS. This is the test that made the option honest — measured on bun
+    // ENOBUFS. This is the test that made the option honest: measured on bun
     // 1.3.14, `maxBuffer: undefined` is *unbounded* rather than "the default",
     // so passing the option straight through would have removed the cap from
     // every caller that never mentions it, `host-dir`
@@ -242,7 +242,7 @@ describe('stream', () => {
   test('sends stdout and stderr to this process’s own instead of capturing them', async () => {
     // `vm-provision` runs apt-get and a toolchain script inside a guest, which
     // takes minutes. Under the seam's default both streams are captured and the
-    // operator watching `bun run apply` sees nothing until it ends — so the
+    // operator watching `bun run apply` sees nothing until it ends, so the
     // module keeps `inherit`, as it had under `execSync`.
     //
     // Asked from a child, for the same reason the stdin probe above is: this
@@ -274,7 +274,7 @@ describe('execStatus', () => {
   // call sites: `incus list` on a machine with no such guest, and two liveness
   // probes whose whole purpose is to fail until the guest answers. Written as a
   // throw-and-catch at every call site it would be four copies of the same
-  // unwrapping of `execSync`'s error — which is the Node detail this seam
+  // unwrapping of `execSync`'s error, which is the Node detail this seam
   // exists to keep out of modules.
 
   test('a command that succeeds reports code 0 and its stdout', () => {

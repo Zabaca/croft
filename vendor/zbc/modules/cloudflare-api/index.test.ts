@@ -122,7 +122,7 @@ async function thrown(opts?: Parameters<typeof cf>[4]): Promise<CfError> {
  * `cloudflare-email` and `r2` each carried a `cfFetch` of their own, and each
  * guarded a case this file did not: a body that is not JSON, and a `success`
  * that disagrees with the status. Folding the copies in meant absorbing both,
- * not just deleting them — a "shared" helper that loses a guard on the way over
+ * not just deleting them: a "shared" helper that loses a guard on the way over
  * is a regression wearing a refactor's clothes.
  */
 describe('a failure the envelope could not describe', () => {
@@ -140,7 +140,7 @@ describe('a failure the envelope could not describe', () => {
   })
 
   test('`success: true` under a 4xx is a failure, not a result', async () => {
-    // `success` is normally the whole verdict — but a 4xx body claiming
+    // `success` is normally the whole verdict, but a 4xx body claiming
     // success did not succeed, and unwrapping its `result` hands the caller a
     // shape it never checked.
     answer({ success: true, errors: [], result: { id: 'x' } }, 404)
@@ -162,7 +162,7 @@ describe('a failure the envelope could not describe', () => {
 })
 
 describe('hints name the scope, and nothing else changes', () => {
-  const scope = { hints: { 10000: 'rejected the token — it needs R2 Storage: Edit.' } }
+  const scope = { hints: { 10000: 'rejected the token; it needs R2 Storage: Edit.' } }
   const authFailure = {
     success: false,
     errors: [{ code: 10000, message: 'Authentication error' }],
@@ -173,7 +173,7 @@ describe('hints name the scope, and nothing else changes', () => {
     answer(authFailure, 403)
     const err = await thrown(scope)
     expect(err.message).toBe(
-      'Cloudflare API GET /zones/z/email/routing rejected the token — it needs R2 Storage: Edit.',
+      'Cloudflare API GET /zones/z/email/routing rejected the token; it needs R2 Storage: Edit.',
     )
     // Only the text is per-module: the status and codes are still the API's.
     expect(err.status).toBe(403)
@@ -190,7 +190,7 @@ describe('hints name the scope, and nothing else changes', () => {
   test('two hinted codes resolve the same way whatever order the API listed them', async () => {
     // The copies this replaced tested 10000 before 10105 unconditionally. A
     // scan over the errors array would instead hand the operator whichever
-    // Cloudflare happened to put first — a different instruction for the same
+    // Cloudflare happened to put first, a different instruction for the same
     // failure, decided by nothing.
     const both = {
       hints: { 10000: 'needs a scope.', 10105: 'needs a paid plan.' },
@@ -248,7 +248,7 @@ describe('resolveApiToken fails by name, not with `Bearer undefined`', () => {
 
   test('resolveRef names the FIELD, so a module with several references says which', () => {
     // `apiToken` is no longer the only `{from, output}` a Cloudflare module
-    // takes — cloudflare-access resolves a list of service tokens the same way.
+    // takes: cloudflare-access resolves a list of service tokens the same way.
     // A failure that says "apiToken" for the third service token sends the
     // reader to the wrong line of the instance.
     expect(() => resolveRef({ from: 'x', output: 'y' }, {}, 'serviceTokens[2]')).toThrow(

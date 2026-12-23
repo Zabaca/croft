@@ -12,7 +12,7 @@ that says "croft can't" is the finding, written down by the person who hit it.
 This reads that record and turns it into per-surface cases.
 
 **The deliverable is per croft surface, not per project.** Projects are where
-evidence lives; nobody acts on "here is what ceo-seo does". They act on "here
+evidence lives; nobody acts on "here is what one project does". They act on "here
 is what `ctx.http` is missing, from two projects that each paced CourtListener
 and DataForSEO by hand".
 
@@ -50,8 +50,8 @@ The verdict says their code differs. Only `main` says whether croft still
 lacks the capability. A gap closed since then is still worth a line, but in
 the *distribution* case: the fix exists and they don't have it.
 
-**Mistaking a project's own business for croft's.** leave-guide's `lib/law.ts`
-reads YAML specs from `../law`. That could be a missing file-ingest format or
+**Mistaking a project's own business for croft's.** One project's `lib/`
+reads YAML specs from a folder beside it. That could be a missing file-ingest format or
 just how that project is organised. The evidence decides: does an asset turn
 that data into rows, and would a `file:` ingest have done it?
 
@@ -59,7 +59,7 @@ that data into rows, and would a `file:` ingest have done it?
 
 ```bash
 bun scripts/consumer-survey.ts                  # every project in the registry
-bun scripts/consumer-survey.ts leave-guide      # or named ones, while iterating
+bun scripts/consumer-survey.ts <id>             # or named ones, while iterating
 bun test scripts/                               # the collector's own tests
 ```
 

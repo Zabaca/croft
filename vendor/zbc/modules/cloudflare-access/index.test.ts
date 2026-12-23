@@ -1,7 +1,9 @@
 import { afterEach, describe, expect, test } from 'bun:test'
+import { createTestContext } from '../../src/testing'
 import {
   type AccessPolicy,
   appBody,
+  assertAudience,
   cloudflareAccessModule,
   type DeclaredPolicy,
   emailIncludes,
@@ -11,6 +13,7 @@ import {
   planPolicies,
   policyBodyFor,
   policyEmails,
+  policyEveryone,
   policyServiceTokens,
   serviceTokenIncludes,
   serviceTokenPolicyNameFor,
@@ -43,7 +46,7 @@ const policy = (over: Partial<AccessPolicy> = {}): AccessPolicy => ({
   id: 'pol-1',
   name: 'allowed people',
   decision: 'allow',
-  include: [{ email: { email: 'james@zabaca.com' } }],
+  include: [{ email: { email: 'sam@example.com' } }],
   ...over,
 })
 
@@ -53,11 +56,11 @@ describe('who a live policy actually admits', () => {
       policyEmails({
         include: [
           { email: { email: 'Zoe@example.com' } },
-          { email: { email: 'james@zabaca.com' } },
-          { email: { email: 'james@zabaca.com' } },
+          { email: { email: 'sam@example.com' } },
+          { email: { email: 'sam@example.com' } },
         ],
       }),
-    ).toEqual(['james@zabaca.com', 'zoe@example.com'])
+    ).toEqual(['sam@example.com', 'zoe@example.com'])
   })
 
   test('a policy admitting anyone by anything else reads back as null', () => {
@@ -67,12 +70,12 @@ describe('who a live policy actually admits', () => {
     // policy differ, so it is rewritten rather than read as a match.
     for (const include of [
       [{ everyone: {} }],
-      [{ email: { email: 'james@zabaca.com' } }, { everyone: {} }],
-      [{ email: { email: 'james@zabaca.com' } }, { email_domain: { domain: 'zabaca.com' } }],
-      [{ email: { email: 'james@zabaca.com' } }, { ip: { ip: '0.0.0.0/0' } }],
+      [{ email: { email: 'sam@example.com' } }, { everyone: {} }],
+      [{ email: { email: 'sam@example.com' } }, { email_domain: { domain: 'example.com' } }],
+      [{ email: { email: 'sam@example.com' } }, { ip: { ip: '0.0.0.0/0' } }],
       [{ login_method: { id: 'x' } }],
       // A rule that names two things is not an email rule, whatever else it says.
-      [{ email: { email: 'james@zabaca.com' }, everyone: {} }],
+      [{ email: { email: 'sam@example.com' }, everyone: {} }],
       [{ email: { email: '' } }],
       [{ email: {} }],
     ]) {
@@ -86,7 +89,7 @@ describe('who a live policy actually admits', () => {
 })
 
 describe('what the next apply does to the policies', () => {
-  const emails = ['chris@example.com', 'james@zabaca.com']
+  const emails = ['alex@example.com', 'sam@example.com']
   const people: DeclaredPolicy = { name: 'allowed people', admits: 'emails', emails }
 
   /** The plan for the people policy, which is what nearly every case is about. */
@@ -107,8 +110,8 @@ describe('what the next apply does to the policies', () => {
     const plan = planFor([
       policy({
         include: [
-          { email: { email: 'James@Zabaca.com' } },
-          { email: { email: 'chris@example.com' } },
+          { email: { email: 'Sam@Example.com' } },
+          { email: { email: 'alex@example.com' } },
         ],
       }),
     ])
@@ -242,7 +245,7 @@ describe('a service token is declared, and everything else still is not', () => 
       [{ any_valid_service_token: {} }],
       [...serviceTokenIncludes(['tok-1']), { any_valid_service_token: {} }],
       [...serviceTokenIncludes(['tok-1']), { everyone: {} }],
-      [...serviceTokenIncludes(['tok-1']), { email: { email: 'james@zabaca.com' } }],
+      [...serviceTokenIncludes(['tok-1']), { email: { email: 'sam@example.com' } }],
       [{ service_token: { token_id: '' } }],
       [{ service_token: {} }],
       [{ service_token: { token_id: 'tok-1' }, everyone: {} }],
@@ -288,7 +291,7 @@ describe('a service token is declared, and everything else still is not', () => 
     // An instance that names no service token wants no way in for one. A live
     // policy admitting one is then undeclared, and undeclared is reported.
     const plan = planPolicies({
-      declared: [{ name: 'allowed people', admits: 'emails', emails: ['james@zabaca.com'] }],
+      declared: [{ name: 'allowed people', admits: 'emails', emails: ['sam@example.com'] }],
       actual: [livePolicy()],
     })
     expect(plan.plans).toHaveLength(1)
@@ -319,15 +322,15 @@ describe('the application is one application, however its domain is written', ()
 describe('what the schema refuses before an apply can run', () => {
   const base = {
     accountId: 'acc',
-    teamDomain: 'zabaca.cloudflareaccess.com',
+    teamDomain: 'example-team.cloudflareaccess.com',
     name: 'Admin',
     domain: 'app.example.com/admin',
-    emails: ['james@zabaca.com'],
+    emails: ['sam@example.com'],
     apiToken: { from: 'token', output: 'tokenValue' },
   }
 
   test('an application that declares no way in at all', () => {
-    // The generalised form of leeandco's "an empty allow list". Emails alone
+    // The generalised form of one consumer's "an empty allow list". Emails alone
     // are no longer the only principal, so the rule is about the UNION: an
     // application with neither a person nor a machine on it is one nobody can
     // reach, and it should be deleted rather than emptied.
@@ -347,6 +350,7 @@ describe('what the schema refuses before an apply can run', () => {
         ...base,
         emails: [],
         serviceTokenName: 'edge-worker',
+        serviceTokenSecret: 'DOOR_SECRET',
       }),
     ).not.toThrow()
     expect(() =>
@@ -362,9 +366,9 @@ describe('what the schema refuses before an apply can run', () => {
     // A scheme or a path here produces an issuer that matches no assertion ever
     // minted, and an application that refuses everybody for no visible reason.
     for (const teamDomain of [
-      'https://zabaca.cloudflareaccess.com',
-      'zabaca.cloudflareaccess.com/',
-      'zabaca',
+      'https://example-team.cloudflareaccess.com',
+      'example-team.cloudflareaccess.com/',
+      'example-team',
       'example.com',
       '',
     ]) {
@@ -376,21 +380,22 @@ describe('what the schema refuses before an apply can run', () => {
 
     // And the real one is accepted, so the rule is not just "refuse things".
     expect(cloudflareAccessModule.configSchema.parse(base).teamDomain).toBe(
-      'zabaca.cloudflareaccess.com',
+      'example-team.cloudflareaccess.com',
     )
   })
 
   test('teamDomain is OPTIONAL, because a machine-only application has no issuer', () => {
-    // leeandco requires it: its Worker verifies an assertion and derives the
+    // One consumer requires it: its Worker verifies an assertion and derives the
     // issuer from that string. A service-token application verifies nothing and
     // derives nothing, so requiring the field would make consumers write down a
-    // value that plays no part — and a value nobody uses is a value nobody
+    // value that plays no part, and a value nobody uses is a value nobody
     // keeps right.
     const parsed = cloudflareAccessModule.configSchema.parse({
       accountId: 'acc',
       name: 'ws',
       domain: 'ws.example.com',
       serviceTokenName: 'edge-worker',
+      serviceTokenSecret: 'DOOR_SECRET',
       apiToken: { from: 'token', output: 'tokenValue' },
     })
     expect(parsed.teamDomain).toBeUndefined()
@@ -400,7 +405,7 @@ describe('what the schema refuses before an apply can run', () => {
     // The rename PUT must carry `auth_domain` (Cloudflare has no PATCH for the
     // resource), and what makes that safe is that the value echoed has already
     // been compared against a declared one. With nothing declared there is
-    // nothing to compare, so the write would be choosing the issuer — the exact
+    // nothing to compare, so the write would be choosing the issuer: the exact
     // failure the comparison exists to prevent.
     expect(() =>
       cloudflareAccessModule.configSchema.parse({
@@ -408,24 +413,37 @@ describe('what the schema refuses before an apply can run', () => {
         name: 'ws',
         domain: 'ws.example.com',
         serviceTokenName: 'edge-worker',
-        orgName: 'Zabaca',
+        serviceTokenSecret: 'DOOR_SECRET',
+        orgName: 'Example',
         apiToken: { from: 'token', output: 'tokenValue' },
       }),
     ).toThrow(/teamDomain/)
   })
 
-  test('rotate without a service token to rotate is refused', () => {
+  test('rotate: true is refused wherever it is written: rotating is an action now', () => {
     expect(() => cloudflareAccessModule.configSchema.parse({ ...base, rotate: true })).toThrow(
-      /serviceTokenName/,
+      /zbc run/,
     )
+    expect(() =>
+      cloudflareAccessModule.configSchema.parse({ ...base, rotate: false }),
+    ).not.toThrow()
+  })
+
+  test('a minted token must say where its secret is kept, and only a minted one may', () => {
+    expect(() =>
+      cloudflareAccessModule.configSchema.parse({ ...base, serviceTokenName: 'edge-worker' }),
+    ).toThrow(/serviceTokenSecret/)
+    expect(() =>
+      cloudflareAccessModule.configSchema.parse({ ...base, serviceTokenSecret: 'DOOR_SECRET' }),
+    ).toThrow(/serviceTokenName/)
   })
 
   test('addresses are normalized and de-duplicated, so a diff is about people', () => {
     const config = cloudflareAccessModule.configSchema.parse({
       ...base,
-      emails: [' James@Zabaca.com ', 'james@zabaca.com', 'chris@example.com'],
+      emails: [' Sam@Example.com ', 'sam@example.com', 'alex@example.com'],
     })
-    expect(config.emails).toEqual(['chris@example.com', 'james@zabaca.com'])
+    expect(config.emails).toEqual(['alex@example.com', 'sam@example.com'])
   })
 
   test('deletion is off unless somebody turns it on', () => {
@@ -469,13 +487,13 @@ describe('the bodies that get written', () => {
       policyBodyFor({
         name: 'allowed people',
         admits: 'emails',
-        emails: ['james@zabaca.com'],
+        emails: ['sam@example.com'],
         sessionDuration: '24h',
       }),
     ).toEqual({
       name: 'allowed people',
       decision: 'allow',
-      include: [{ email: { email: 'james@zabaca.com' } }],
+      include: [{ email: { email: 'sam@example.com' } }],
       exclude: [],
       require: [],
       session_duration: '24h',
@@ -517,6 +535,9 @@ describe('the bodies that get written', () => {
       app_launcher_visible: false,
       enable_binding_cookie: false,
       http_only_cookie_attribute: true,
+      // Cloudflare's own default, written so a full-replace PUT and the
+      // comparison agree on it.
+      path_cookie_attribute: false,
     })
   })
 })
@@ -552,7 +573,7 @@ describe('how people sign in, which is the half the policies cannot supply', () 
     // the whole Zero Trust organisation, so an instance declaring one for a new
     // application is pointed at the provider set every other application in the
     // account already depends on. A converge loop that removed on sight would
-    // take the `cloudflare` provider — how an operator signs in — away from all
+    // take the `cloudflare` provider (how an operator signs in) away from all
     // of them, and would lock out whoever ran the apply.
     const plan = planIdentityProviders({ declared: ['onetimepin'], actual: [idp('cloudflare')] })
     expect(plan.undeclared.map((p) => p.type)).toEqual(['cloudflare'])
@@ -578,10 +599,10 @@ describe('how people sign in, which is the half the policies cannot supply', () 
 describe('what the schema says about the organisation and its providers', () => {
   const base = {
     accountId: 'acct-1',
-    teamDomain: 'zabaca.cloudflareaccess.com',
+    teamDomain: 'example-team.cloudflareaccess.com',
     name: 'Admin',
     domain: 'app.example.com/admin',
-    emails: ['james@zabaca.com'],
+    emails: ['sam@example.com'],
     apiToken: { from: 'access-token', output: 'tokenValue' },
   }
 
@@ -631,7 +652,7 @@ interface World {
 }
 
 const emptyWorld = (over: Partial<World> = {}): World => ({
-  org: { name: 'Zabaca', auth_domain: 'zabaca.cloudflareaccess.com' },
+  org: { name: 'Example', auth_domain: 'example-team.cloudflareaccess.com' },
   providers: [],
   tokens: [],
   apps: [],
@@ -703,7 +724,7 @@ function installFetch(world: World): void {
 
     // THE WHOLE BODY IS STORED, because the real API answers with every field
     // it was sent. A stub that kept only name, domain and session duration was
-    // fine while the module compared only those three — and the moment the
+    // fine while the module compared only those three, and the moment the
     // comparison was derived from the body instead, four "the second apply
     // changes nothing" tests went red against a fixture that could never have
     // matched. The stub was less faithful than the thing it models, and the
@@ -764,7 +785,11 @@ afterEach(() => {
   globalThis.fetch = realFetch
 })
 
-const ctx = { secrets: {}, imports: { tok: { tokenValue: 'api-token' } }, projectRoot: '/tmp' }
+const ctx = {
+  secrets: { DOOR_SECRET: 'held-secret' },
+  imports: { tok: { tokenValue: 'api-token' } },
+  projectRoot: '/tmp',
+}
 const apply = (over: Record<string, unknown> = {}, context: unknown = ctx) =>
   cloudflareAccessModule.apply(
     cloudflareAccessModule.configSchema.parse({
@@ -772,17 +797,43 @@ const apply = (over: Record<string, unknown> = {}, context: unknown = ctx) =>
       apiToken: { from: 'tok', output: 'tokenValue' },
       name: 'Admin',
       domain: 'app.example.com/admin',
-      emails: ['james@zabaca.com'],
+      emails: ['sam@example.com'],
       ...over,
     }) as never,
     context as never,
   )
 
+const parse = (over: Record<string, unknown> = {}) =>
+  cloudflareAccessModule.configSchema.parse({
+    accountId: ACCOUNT,
+    apiToken: { from: 'tok', output: 'tokenValue' },
+    name: 'Admin',
+    domain: 'app.example.com/admin',
+    emails: ['sam@example.com'],
+    ...over,
+  }) as never
+
+/** Run one of the module's actions as `zbc run` would: a context that may store. */
+async function act(
+  name: 'mint' | 'rotate',
+  over: Record<string, unknown> = {},
+  opts: { imports?: Record<string, unknown>; secrets?: Record<string, string> } = {},
+) {
+  const actionCtx = createTestContext({
+    action: true,
+    secrets: opts.secrets ?? {},
+    imports: { ...ctx.imports, ...opts.imports },
+  })
+  await cloudflareAccessModule.actions![name]!.run(parse(over), actionCtx)
+  return actionCtx
+}
+const mint = (over: Record<string, unknown> = {}) => act('mint', over)
+
 /**
  * THE SHAPE THIS MODULE REPLACES, pinned so the promotion cannot become a
  * replacement.
  *
- * `cloudflare-access` before this change built exactly one policy — always
+ * `cloudflare-access` before this change built exactly one policy: always
  * `non_identity`, always including a service token it minted itself, with
  * `serviceTokenName` required and `sessionDuration` defaulting to `0s`. One
  * consumer runs on it today. If the general module cannot express that config
@@ -791,25 +842,75 @@ const apply = (over: Record<string, unknown> = {}, context: unknown = ctx) =>
  */
 describe('the machine-only shape the vendored module could express', () => {
   const machine = {
-    name: 'cedarpad workspace (ryzen-9)',
+    name: 'example workspace (box)',
     domain: 'ws.cedarpad.com',
     emails: [],
     serviceTokenName: 'cedarpad-edge-worker',
+    serviceTokenSecret: 'DOOR_SECRET',
     sessionDuration: '0s',
   }
+
+  test('a token held elsewhere is admitted by name with no secret here, and is never minted or rotated here', async () => {
+    const elsewhere = { ...machine, serviceTokenSecret: undefined, serviceTokenHeldElsewhere: true }
+    const world = emptyWorld()
+    installFetch(world)
+
+    // Absent: the apply refuses and points away from this instance's actions.
+    await expect(apply(elsewhere)).rejects.toThrow(
+      /held elsewhere: mint it where its secret is kept/,
+    )
+    await expect(act('mint', elsewhere)).rejects.toThrow(/serviceTokenHeldElsewhere/)
+    await expect(act('rotate', elsewhere)).rejects.toThrow(/serviceTokenHeldElsewhere/)
+    expect(world.tokens).toHaveLength(0)
+
+    // Present (its owner minted it): the apply admits it and reads no secret.
+    world.tokens.push({ id: 'tok-1', name: 'cedarpad-edge-worker', client_id: 'cid.access' })
+    const bare = createTestContext({ secrets: {}, imports: ctx.imports })
+    const out = await apply(elsewhere, bare)
+    expect(out.clientId).toBe('cid.access')
+    expect(bare.secretsRead).not.toContain('DOOR_SECRET')
+    expect(world.policies[0]).toMatchObject({ decision: 'non_identity' })
+
+    // One or the other, and only about a named token.
+    expect(() => parse({ ...machine, serviceTokenHeldElsewhere: true })).toThrow(/keep one/)
+    expect(() => parse({ serviceTokenHeldElsewhere: true })).toThrow(/names none/)
+  })
+
+  test('a secret another environment of the project keeps is stored there by mint, and the apply reads none', async () => {
+    const forHost = {
+      ...machine,
+      serviceTokenSecret: { environment: 'host', key: 'BRIDGE_DOOR_SECRET' },
+    }
+    const world = emptyWorld()
+    installFetch(world)
+
+    const minted = await act('mint', forHost)
+    expect(Object.keys(minted.secretsStored)).toEqual(['host/BRIDGE_DOOR_SECRET'])
+    expect(world.tokens).toHaveLength(1)
+
+    const bare = createTestContext({ secrets: {}, imports: ctx.imports })
+    const out = await apply(forHost, bare)
+    expect(out.clientId).toBe('cid.access')
+    expect(bare.secretsRead).toEqual([])
+
+    const rotated = await act('rotate', forHost)
+    expect(Object.keys(rotated.secretsStored)).toEqual(['host/BRIDGE_DOOR_SECRET'])
+    expect(() => parse({ ...machine, serviceTokenSecret: { environment: 'host' } })).toThrow()
+  })
 
   test('one Service Auth policy, the minted token, no cookie and no people', async () => {
     const world = emptyWorld()
     installFetch(world)
+    await mint(machine)
     const out = await apply(machine)
 
     expect(world.tokens).toHaveLength(1)
     expect(world.tokens[0]!.name).toBe('cedarpad-edge-worker')
     expect(out.clientId).toBe('cid.access')
-    expect(out.clientSecret).toBe('SECRET-1')
-    expect(out.created).toBe(true)
+    expect(out).not.toHaveProperty('clientSecret')
+    expect(out.created).toBe(false)
 
-    // Exactly one policy, and it admits the token that was just minted.
+    // Exactly one policy, and it admits the token the action minted.
     expect(world.policies).toHaveLength(1)
     expect(world.policies[0]).toMatchObject({
       name: 'cedarpad-edge-worker service token',
@@ -817,7 +918,7 @@ describe('the machine-only shape the vendored module could express', () => {
       session_duration: '0s',
       include: [{ service_token: { token_id: out.serviceTokenId } }],
     })
-    // No people policy at all — not an empty one, which would be a policy
+    // No people policy at all, not an empty one, which would be a policy
     // admitting nobody sitting on the application waiting to be filled in.
     expect(world.policies.some((p) => p.decision === 'allow')).toBe(false)
     expect(out.emails).toEqual([])
@@ -833,39 +934,28 @@ describe('the machine-only shape the vendored module could express', () => {
     })
   })
 
-  test('the second apply does NOT rotate — the caller keeps the secret it holds', async () => {
+  test('the second apply does NOT rotate; the caller keeps the secret it holds', async () => {
     // The asymmetry with `cloudflare-token`, which rolls its value every apply.
     // An Access service token's consumer is somebody ELSE, deployed from a
     // different repo on a different cadence, so rolling on every apply would
     // take that consumer down until it was redeployed.
     const world = emptyWorld()
     installFetch(world)
+    await mint(machine)
     await apply(machine)
     const out = await apply(machine)
 
     expect(world.rotations).toBe(0)
-    expect(out.created).toBe(false)
-    expect(out.clientSecret).toBe('') // nothing to capture; the live one is unchanged
     expect(world.tokens).toHaveLength(1)
     expect(world.apps).toHaveLength(1)
     expect(world.policies).toHaveLength(1)
     expect(out.changed).toBe(false)
   })
 
-  test('rotate: true mints a new secret, deliberately', async () => {
-    const world = emptyWorld()
-    installFetch(world)
-    await apply(machine)
-    const out = await apply({ ...machine, rotate: true })
-
-    expect(world.rotations).toBe(1)
-    expect(out.clientSecret).toBe('SECRET-2')
-    expect(out.changed).toBe(true)
-  })
-
   test('a changed domain updates the app in place rather than making a second one', async () => {
     const world = emptyWorld()
     installFetch(world)
+    await mint(machine)
     await apply(machine)
     const out = await apply({ ...machine, domain: 'ws2.cedarpad.com' })
 
@@ -876,14 +966,15 @@ describe('the machine-only shape the vendored module could express', () => {
 
   test('an application already on the domain is converged, not duplicated', async () => {
     // The two modules being merged here disagreed on the converge identity: the
-    // vendored one found its application by NAME, and leeandco's by DOMAIN. Each
-    // is right about a different failure — a rename in the file must not orphan
+    // vendored one found its application by NAME, and a consumer's by DOMAIN. Each
+    // is right about a different failure: a rename in the file must not orphan
     // the live application, and two applications on one hostname and path is a
     // configuration nobody can reason about. So the domain is tried first and
     // the name second, and this is the half that would be lost by keeping only
     // the vendored rule.
     const world = emptyWorld()
     installFetch(world)
+    await mint(machine)
     await apply(machine)
     const out = await apply({ ...machine, name: 'cedarpad workspace' })
 
@@ -898,6 +989,7 @@ describe('the machine-only shape the vendored module could express', () => {
     // into looking broken.
     const world = emptyWorld()
     installFetch(world)
+    await mint(machine)
     const out = await apply(machine)
     expect(out.teamDomain).toBe('')
     expect(
@@ -906,23 +998,286 @@ describe('the machine-only shape the vendored module could express', () => {
   })
 })
 
+/**
+ * ADR-0023: Cloudflare shows a service token's secret once. `apply` used to
+ * create the token and print the pair; six consumers caught it from the log,
+ * from `--json` or by hand. Minting and rotating are actions now, which store
+ * the secret, and an apply neither creates the token nor sees its secret.
+ */
+describe('a CLI older than the engine cannot store into another environment', () => {
+  const forHost = {
+    emails: [],
+    serviceTokenName: 'northfield-door',
+    serviceTokenSecret: { environment: 'host', key: 'DOOR_SECRET' },
+    sessionDuration: '0s',
+  }
+  /** A context as a CLI from before `{ environment }` builds it: storeSecret takes two arguments. */
+  function oldCliContext() {
+    const stored: Record<string, string> = {}
+    const base = createTestContext({ action: true, secrets: {}, imports: ctx.imports })
+    return {
+      stored,
+      ctx: {
+        ...base,
+        storeSecret: async (key: string, value: string) => {
+          stored[key] = value
+        },
+      },
+    }
+  }
+
+  test('mint and rotate refuse before Cloudflare is asked for anything', async () => {
+    const world = emptyWorld()
+    installFetch(world)
+    const old = oldCliContext()
+    await expect(
+      cloudflareAccessModule.actions!.mint!.run(parse(forHost), old.ctx),
+    ).rejects.toThrow(/older than the engine[\s\S]*Nothing was created or rotated/)
+    expect(world.tokens).toEqual([])
+
+    // A token that exists: rotate must leave its secret alive.
+    await act('mint', forHost)
+    const before = JSON.stringify(world.tokens)
+    await expect(
+      cloudflareAccessModule.actions!.rotate!.run(parse(forHost), old.ctx),
+    ).rejects.toThrow(/older than the engine/)
+    expect(JSON.stringify(world.tokens)).toBe(before)
+    expect(old.stored).toEqual({})
+  })
+
+  test('a CLI from before actions stored anything is refused too, even for this environment', async () => {
+    const world = emptyWorld()
+    installFetch(world)
+    const here = { ...forHost, serviceTokenSecret: 'DOOR_SECRET' }
+    await act('mint', here)
+    const before = JSON.stringify(world.tokens)
+
+    // Its context has no storeSecret; the vendored engine adds one with no writer behind it.
+    const { storeSecret: _gone, ...ancient } = createTestContext({
+      secrets: {},
+      imports: ctx.imports,
+    })
+    await expect(
+      cloudflareAccessModule.actions!.rotate!.run(parse(here), ancient as never),
+    ).rejects.toThrow(/cannot store a secret[\s\S]*Nothing was created or rotated/)
+    expect(JSON.stringify(world.tokens)).toBe(before)
+  })
+
+  test('a secret kept in this environment is unaffected by the older CLI', async () => {
+    installFetch(emptyWorld())
+    const old = oldCliContext()
+    await cloudflareAccessModule.actions!.mint!.run(
+      parse({ ...forHost, serviceTokenSecret: 'DOOR_SECRET' }),
+      old.ctx,
+    )
+    expect(old.stored).toEqual({ DOOR_SECRET: 'SECRET-1' })
+  })
+})
+
+describe('the service token is minted and rotated by actions, and its secret is stored', () => {
+  const door = {
+    emails: [],
+    serviceTokenName: 'northfield-door',
+    serviceTokenSecret: 'DOOR_SECRET',
+    sessionDuration: '0s',
+  }
+  /** Everything printed while `run` runs. */
+  async function printed(run: () => Promise<unknown>): Promise<string> {
+    const lines: string[] = []
+    const real = console.log
+    console.log = (...args: unknown[]) => void lines.push(args.join(' '))
+    try {
+      await run()
+    } finally {
+      console.log = real
+    }
+    return lines.join('\n')
+  }
+
+  test('mint creates the token and stores its secret under the declared key, printing neither', async () => {
+    const world = emptyWorld()
+    installFetch(world)
+    let stored: Record<string, string> = {}
+    const out = await printed(async () => {
+      stored = (await mint(door)).secretsStored
+    })
+
+    expect(world.tokens.map((t) => t.name)).toEqual(['northfield-door'])
+    expect(stored).toEqual({ DOOR_SECRET: 'SECRET-1' })
+    expect(out).not.toContain('SECRET-1')
+    expect(out).toContain('DOOR_SECRET')
+    // The action makes the token and nothing else: the application is apply's.
+    expect(world.apps).toEqual([])
+    expect(world.policies).toEqual([])
+  })
+
+  test('a key for the client id gets the id beside the secret, from mint and from rotate', async () => {
+    const pair = { ...door, serviceTokenClientId: 'DOOR_CLIENT_ID' }
+    const world = emptyWorld()
+    installFetch(world)
+
+    expect((await mint(pair)).secretsStored).toEqual({
+      DOOR_SECRET: 'SECRET-1',
+      DOOR_CLIENT_ID: 'cid.access',
+    })
+    // The id does not change on rotate; storing it again repairs a file that lost it.
+    const rotated = (await act('rotate', pair)).secretsStored
+    expect(rotated.DOOR_CLIENT_ID).toBe('cid.access')
+    expect(Object.keys(rotated).toSorted()).toEqual(['DOOR_CLIENT_ID', 'DOOR_SECRET'])
+
+    // Another environment's secret takes its id with it.
+    const forHost = { ...pair, serviceTokenSecret: { environment: 'host', key: 'DOOR_SECRET' } }
+    installFetch(emptyWorld())
+    expect(Object.keys((await mint(forHost)).secretsStored).toSorted()).toEqual([
+      'host/DOOR_CLIENT_ID',
+      'host/DOOR_SECRET',
+    ])
+
+    // The apply reads the secret and not the id.
+    const applied = createTestContext({
+      secrets: { DOOR_SECRET: 'SECRET-1' },
+      imports: ctx.imports,
+    })
+    installFetch(world)
+    await apply(pair, applied)
+    expect(applied.secretsRead).not.toContain('DOOR_CLIENT_ID')
+
+    // With no secret stored there is nothing for the id to sit beside.
+    expect(() =>
+      parse({
+        serviceTokenName: 'northfield-door',
+        serviceTokenHeldElsewhere: true,
+        serviceTokenClientId: 'X',
+      }),
+    ).toThrow(/stores none/)
+  })
+
+  test('an apply before the mint creates nothing and says which action to run', async () => {
+    const world = emptyWorld()
+    installFetch(world)
+    const error = await apply(door).then(
+      () => undefined,
+      (e: Error) => e,
+    )
+    expect(error?.message).toContain('northfield-door')
+    expect(error?.message).toContain('mint')
+    expect(world.tokens).toEqual([])
+    expect(
+      world.calls.filter((c) => c.method === 'POST' && c.url.endsWith('/service_tokens')),
+    ).toEqual([])
+  })
+
+  test('an apply with the key missing from secrets.yaml fails before any call, naming the key', async () => {
+    const world = emptyWorld()
+    installFetch(world)
+    const error = await apply(door, { ...ctx, secrets: {} }).then(
+      () => undefined,
+      (e: Error) => e,
+    )
+    expect(error?.message).toContain('DOOR_SECRET')
+    expect(error?.message).toContain('serviceTokenSecret')
+    expect(world.calls).toEqual([])
+  })
+
+  test('an apply prints no secret', async () => {
+    const world = emptyWorld()
+    installFetch(world)
+    await mint(door)
+    const out = await printed(() => apply(door))
+    expect(out).not.toContain('SECRET-1')
+    expect(out).not.toContain('held-secret')
+    expect(out).not.toContain('CF_ACCESS_CLIENT_SECRET')
+  })
+
+  test('mint refuses a token that already exists: its secret cannot be read again', async () => {
+    const world = emptyWorld()
+    installFetch(world)
+    await mint(door)
+    const error = await mint(door).then(
+      () => undefined,
+      (e: Error) => e,
+    )
+    expect(error?.message).toContain('already exists')
+    expect(error?.message).toContain('rotate')
+    expect(world.tokens).toHaveLength(1)
+  })
+
+  test('rotate replaces the secret and stores the new one, and is marked irreversible', async () => {
+    const world = emptyWorld()
+    installFetch(world)
+    await mint(door)
+    const actionCtx = await act('rotate', door)
+
+    expect(world.rotations).toBe(1)
+    expect(actionCtx.secretsStored).toEqual({ DOOR_SECRET: 'SECRET-2' })
+    expect(cloudflareAccessModule.actions!.rotate!.irreversible).toBe(true)
+    expect(cloudflareAccessModule.actions!.mint!.irreversible).not.toBe(true)
+  })
+
+  test('rotate with no token to rotate says to mint', async () => {
+    const world = emptyWorld()
+    installFetch(world)
+    const error = await act('rotate', door).then(
+      () => undefined,
+      (e: Error) => e,
+    )
+    expect(error?.message).toContain('mint')
+    expect(world.rotations).toBe(0)
+  })
+
+  test('an instance that mints no token has nothing for either action to do', async () => {
+    installFetch(emptyWorld())
+    for (const name of ['mint', 'rotate'] as const) {
+      const error = await act(name).then(
+        () => undefined,
+        (e: Error) => e,
+      )
+      expect(error?.message).toContain('mints no service token')
+    }
+  })
+
+  test('a secret that could not be stored is said to be lost, with what to run next', async () => {
+    const world = emptyWorld()
+    installFetch(world)
+    const failing = {
+      ...createTestContext({ imports: ctx.imports }),
+      storeSecret: async () => {
+        throw new Error('sops set failed')
+      },
+    }
+    const error = await cloudflareAccessModule
+      .actions!.mint!.run(parse(door), failing as never)
+      .then(
+        () => undefined,
+        (e: Error) => e,
+      )
+    expect(error?.message).toContain('sops set failed')
+    expect(error?.message).toContain('will not show that secret again')
+    expect(error?.message).toContain('rotate')
+    expect(error?.message).not.toContain('SECRET-1')
+  })
+})
+
 describe('both shapes at once, which is what makes this one module', () => {
   test('people and a machine get separate policies with separate decisions', async () => {
     const world = emptyWorld()
     installFetch(world)
-    const out = await apply({
-      teamDomain: 'zabaca.cloudflareaccess.com',
-      emails: ['james@zabaca.com'],
-      serviceTokenName: 'agent-lab-cli',
+    const both = {
+      teamDomain: 'example-team.cloudflareaccess.com',
+      emails: ['sam@example.com'],
+      serviceTokenName: 'example-cli',
+      serviceTokenSecret: 'DOOR_SECRET',
       serviceTokenPolicyName: 'the CLI',
-    })
+    }
+    await mint(both)
+    const out = await apply(both)
 
     expect(world.policies).toHaveLength(2)
     const [people, cli] = world.policies
     expect(people).toMatchObject({
       name: 'allowed people',
       decision: 'allow',
-      include: [{ email: { email: 'james@zabaca.com' } }],
+      include: [{ email: { email: 'sam@example.com' } }],
     })
     expect(cli).toMatchObject({
       name: 'the CLI',
@@ -936,10 +1291,12 @@ describe('both shapes at once, which is what makes this one module', () => {
   test('a referenced token and a minted one both reach the same policy', async () => {
     const world = emptyWorld()
     installFetch(world)
+    await mint({ emails: [], serviceTokenName: 'minted-here', serviceTokenSecret: 'DOOR_SECRET' })
     const out = await apply(
       {
         emails: [],
         serviceTokenName: 'minted-here',
+        serviceTokenSecret: 'DOOR_SECRET',
         serviceTokens: [{ from: 'other', output: 'tokenId' }],
       },
       { ...ctx, imports: { ...ctx.imports, other: { tokenId: 'svc-elsewhere' } } },
@@ -970,10 +1327,10 @@ describe('the second apply of the people shape changes nothing', () => {
     const world = emptyWorld({ providers: [{ id: 'idp-cf', type: 'cloudflare', name: '' }] })
     installFetch(world)
     const config = {
-      teamDomain: 'zabaca.cloudflareaccess.com',
-      orgName: 'Zabaca',
+      teamDomain: 'example-team.cloudflareaccess.com',
+      orgName: 'Example',
       identityProviders: ['onetimepin'],
-      emails: ['james@zabaca.com'],
+      emails: ['sam@example.com'],
     }
     const first = await apply(config)
     expect(first.changed).toBe(true)
@@ -993,7 +1350,7 @@ describe('drift on the application is reported, and removed only on request', ()
   const withStranger = async (over: Record<string, unknown> = {}) => {
     const world = emptyWorld()
     installFetch(world)
-    await apply({ emails: ['james@zabaca.com'] })
+    await apply({ emails: ['sam@example.com'] })
     world.policies.push({
       id: 'pol-sneaky',
       appId: world.apps[0]!.id,
@@ -1001,7 +1358,7 @@ describe('drift on the application is reported, and removed only on request', ()
       decision: 'allow',
       include: [{ everyone: {} }],
     })
-    const out = await apply({ emails: ['james@zabaca.com'], ...over })
+    const out = await apply({ emails: ['sam@example.com'], ...over })
     return { world, out }
   }
 
@@ -1028,17 +1385,20 @@ describe('the organisation: `name` is converged, `auth_domain` never is', () => 
     const world = emptyWorld({
       org: {
         name: 'plain-brook-fb33.cloudflareaccess.com',
-        auth_domain: 'zabaca.cloudflareaccess.com',
+        auth_domain: 'example-team.cloudflareaccess.com',
       },
     })
     installFetch(world)
-    const out = await apply({ teamDomain: 'zabaca.cloudflareaccess.com', orgName: 'Zabaca Inc' })
+    const out = await apply({
+      teamDomain: 'example-team.cloudflareaccess.com',
+      orgName: 'Example Inc',
+    })
 
     const put = world.calls.find(
       (c) => c.method === 'PUT' && c.url.includes('/access/organizations'),
     )
     expect(put).toBeDefined()
-    expect(out.orgName).toBe('Zabaca Inc')
+    expect(out.orgName).toBe('Example Inc')
     expect(out.changed).toBe(true)
   })
 
@@ -1051,17 +1411,20 @@ describe('the organisation: `name` is converged, `auth_domain` never is', () => 
     const world = emptyWorld({
       org: {
         name: 'plain-brook-fb33.cloudflareaccess.com',
-        auth_domain: 'zabaca.cloudflareaccess.com',
+        auth_domain: 'example-team.cloudflareaccess.com',
       },
     })
     installFetch(world)
-    await apply({ teamDomain: 'zabaca.cloudflareaccess.com', orgName: 'Zabaca Inc' })
+    await apply({ teamDomain: 'example-team.cloudflareaccess.com', orgName: 'Example Inc' })
 
     const put = world.calls.find(
       (c) => c.method === 'PUT' && c.url.includes('/access/organizations'),
     )
-    expect(put!.body).toEqual({ name: 'Zabaca Inc', auth_domain: 'zabaca.cloudflareaccess.com' })
-    expect(world.org.auth_domain).toBe('zabaca.cloudflareaccess.com')
+    expect(put!.body).toEqual({
+      name: 'Example Inc',
+      auth_domain: 'example-team.cloudflareaccess.com',
+    })
+    expect(world.org.auth_domain).toBe('example-team.cloudflareaccess.com')
   })
 
   test('the echoed value comes from the ACCOUNT, not from the file', async () => {
@@ -1069,13 +1432,17 @@ describe('the organisation: `name` is converged, `auth_domain` never is', () => 
     // must be the account's. A file that disagrees is refused above rather than
     // applied, so the only way to observe the difference is a live value that
     // differs in case, which the compare normalizes and the write must not.
-    const world = emptyWorld({ org: { name: 'old', auth_domain: 'ZABACA.cloudflareaccess.com' } })
+    const world = emptyWorld({
+      org: { name: 'old', auth_domain: 'EXAMPLE-TEAM.cloudflareaccess.com' },
+    })
     installFetch(world)
-    await apply({ teamDomain: 'zabaca.cloudflareaccess.com', orgName: 'Zabaca Inc' })
+    await apply({ teamDomain: 'example-team.cloudflareaccess.com', orgName: 'Example Inc' })
     const put = world.calls.find(
       (c) => c.method === 'PUT' && c.url.includes('/access/organizations'),
     )
-    expect((put!.body as { auth_domain: string }).auth_domain).toBe('ZABACA.cloudflareaccess.com')
+    expect((put!.body as { auth_domain: string }).auth_domain).toBe(
+      'EXAMPLE-TEAM.cloudflareaccess.com',
+    )
   })
 
   test('an organisation with no auth_domain is never renamed, because that would invent one', async () => {
@@ -1083,7 +1450,7 @@ describe('the organisation: `name` is converged, `auth_domain` never is', () => 
     installFetch(world)
     let error: Error | undefined
     try {
-      await apply({ teamDomain: 'zabaca.cloudflareaccess.com', orgName: 'Zabaca Inc' })
+      await apply({ teamDomain: 'example-team.cloudflareaccess.com', orgName: 'Example Inc' })
     } catch (e) {
       error = e as Error
     }
@@ -1095,10 +1462,10 @@ describe('the organisation: `name` is converged, `auth_domain` never is', () => 
 
   test('a name that already matches is not written at all', async () => {
     const world = emptyWorld({
-      org: { name: 'Zabaca Inc', auth_domain: 'zabaca.cloudflareaccess.com' },
+      org: { name: 'Example Inc', auth_domain: 'example-team.cloudflareaccess.com' },
     })
     installFetch(world)
-    await apply({ teamDomain: 'zabaca.cloudflareaccess.com', orgName: 'Zabaca Inc' })
+    await apply({ teamDomain: 'example-team.cloudflareaccess.com', orgName: 'Example Inc' })
     expect(
       world.calls.some((c) => c.method === 'PUT' && c.url.includes('/access/organizations')),
     ).toBe(false)
@@ -1111,21 +1478,21 @@ describe('the organisation: `name` is converged, `auth_domain` never is', () => 
     const world = emptyWorld({
       org: {
         name: 'plain-brook-fb33.cloudflareaccess.com',
-        auth_domain: 'zabaca.cloudflareaccess.com',
+        auth_domain: 'example-team.cloudflareaccess.com',
       },
-      renameMovesAuthDomain: 'zabaca-inc.cloudflareaccess.com',
+      renameMovesAuthDomain: 'example-inc.cloudflareaccess.com',
     })
     installFetch(world)
 
     let error: Error | undefined
     try {
-      await apply({ teamDomain: 'zabaca.cloudflareaccess.com', orgName: 'Zabaca Inc' })
+      await apply({ teamDomain: 'example-team.cloudflareaccess.com', orgName: 'Example Inc' })
     } catch (e) {
       error = e as Error
     }
     expect(error).toBeDefined()
     expect(error!.message).toContain('refusing to apply')
-    expect(error!.message).toContain('zabaca-inc.cloudflareaccess.com')
+    expect(error!.message).toContain('example-inc.cloudflareaccess.com')
   })
 
   test('a team domain that disagrees still refuses before anything is written', async () => {
@@ -1135,7 +1502,7 @@ describe('the organisation: `name` is converged, `auth_domain` never is', () => 
     installFetch(world)
     let error: Error | undefined
     try {
-      await apply({ teamDomain: 'zabaca.cloudflareaccess.com', orgName: 'Zabaca Inc' })
+      await apply({ teamDomain: 'example-team.cloudflareaccess.com', orgName: 'Example Inc' })
     } catch (e) {
       error = e as Error
     }
@@ -1152,7 +1519,7 @@ describe('the organisation: `name` is converged, `auth_domain` never is', () => 
     installFetch(world)
     let error: Error | undefined
     try {
-      await apply({ teamDomain: 'zabaca.cloudflareaccess.com', orgName: 'Zabaca Inc' })
+      await apply({ teamDomain: 'example-team.cloudflareaccess.com', orgName: 'Example Inc' })
     } catch (e) {
       error = e as Error
     }
@@ -1163,7 +1530,7 @@ describe('the organisation: `name` is converged, `auth_domain` never is', () => 
   test('an instance declaring no orgName still only warns, so the guard stays optional', async () => {
     const world = emptyWorld({ orgUnreadable: true })
     installFetch(world)
-    const out = await apply({ teamDomain: 'zabaca.cloudflareaccess.com' })
+    const out = await apply({ teamDomain: 'example-team.cloudflareaccess.com' })
     expect(out.orgName).toBe('')
   })
 })
@@ -1173,7 +1540,7 @@ describe('identity providers, converged against a live organisation', () => {
     const world = emptyWorld({ providers: [{ id: 'idp-cf', type: 'cloudflare', name: '' }] })
     installFetch(world)
     const out = await apply({
-      teamDomain: 'zabaca.cloudflareaccess.com',
+      teamDomain: 'example-team.cloudflareaccess.com',
       identityProviders: ['onetimepin'],
     })
 
@@ -1187,12 +1554,12 @@ describe('identity providers, converged against a live organisation', () => {
 
   test('a provider already offered is never created a second time', async () => {
     // Matched by TYPE. `onetimepin` carries no name at all, so a name match
-    // would create a second one on every apply, forever — and each would work,
+    // would create a second one on every apply, forever, and each would work,
     // so nothing would fail and nothing would report it.
     const world = emptyWorld({ providers: [{ id: 'idp-otp', type: 'onetimepin', name: '' }] })
     installFetch(world)
     const config = {
-      teamDomain: 'zabaca.cloudflareaccess.com',
+      teamDomain: 'example-team.cloudflareaccess.com',
       identityProviders: ['onetimepin'],
     }
     await apply(config)
@@ -1203,7 +1570,7 @@ describe('identity providers, converged against a live organisation', () => {
     ).toBe(false)
     expect(world.providers).toHaveLength(1)
     // The second apply against an account that already offered it changes
-    // nothing at all — which is only an honest assertion because the first
+    // nothing at all, which is only an honest assertion because the first
     // apply above already created the application.
     expect(out.changed).toBe(false)
   })
@@ -1232,7 +1599,10 @@ describe('identity providers, converged against a live organisation', () => {
 
     let error: Error | undefined
     try {
-      await apply({ teamDomain: 'zabaca.cloudflareaccess.com', identityProviders: ['onetimepin'] })
+      await apply({
+        teamDomain: 'example-team.cloudflareaccess.com',
+        identityProviders: ['onetimepin'],
+      })
     } catch (e) {
       error = e as Error
     }
@@ -1247,14 +1617,14 @@ describe('identity providers, converged against a live organisation', () => {
  * Identity providers are ORGANISATION-level. An instance declaring one for a
  * new application is pointed at the provider set every other Access application
  * in the account already depends on, so a DELETE here does not affect this
- * application — it removes a way to sign in from all of them, including the
+ * application: it removes a way to sign in from all of them, including the
  * `cloudflare` provider that is how the operator running the apply gets back in.
  *
  * The test above covers the path a fake account exercises. This one covers the
  * paths it does not: a delete added behind a new flag, in a branch no fixture
  * reaches, or in a cleanup limb. A source scan is a blunt instrument and is
- * worth it here because the failure is account-wide and silent — and because
- * this property could NOT be confirmed against the live Zabaca organisation:
+ * worth it here because the failure is account-wide and silent, and because
+ * this property could NOT be confirmed against the live organisation:
  * the only Cloudflare credential at rest holds "Account API Tokens Write" and
  * nothing else, and a list endpoint answers a scopeless token with `[]` rather
  * than a 403, so a read there proves nothing.
@@ -1265,8 +1635,8 @@ describe('identity providers are never deleted, on any path', () => {
     const deletes = source
       .split('\n')
       .filter((line) => line.includes("'DELETE'") || line.includes('"DELETE"'))
-    // There IS one delete in this module — an undeclared POLICY, behind
-    // allowDelete — so an assertion of "no DELETE at all" would be wrong as
+    // There IS one delete in this module (an undeclared POLICY, behind
+    // allowDelete), so an assertion of "no DELETE at all" would be wrong as
     // well as brittle. What must hold is that none of them names a provider.
     expect(deletes.length).toBeGreaterThan(0)
     for (const line of deletes) {
@@ -1284,14 +1654,14 @@ describe('identity providers are never deleted, on any path', () => {
 /**
  * TWO REPORTING DEFECTS IN ONE FAMILY: the module saying something untrue about
  * what it just did. Neither misconfigures anything, and that is exactly why
- * both survived a release — nothing fails, somebody just reads a wrong line.
+ * both survived a release: nothing fails, somebody just reads a wrong line.
  */
 describe('what the apply says about signing in', () => {
   test('an instance declaring no provider reports the ones a person can use', () => {
     // The line answers "can a person sign in", not "what did this instance
     // declare". Declaring none is the RECOMMENDED configuration when the
-    // organisation already offers what is needed — declaring one converges
-    // nothing and needs write access over state four other applications share —
+    // organisation already offers what is needed (declaring one converges
+    // nothing and needs write access over state four other applications share),
     // so the recommended case was the one that read as an open contradiction of
     // the two lines printed just above it.
     expect(signInWith({ declared: [], undeclared: ['onetimepin', 'cloudflare'] })).toBe(
@@ -1308,7 +1678,7 @@ describe('what the apply says about signing in', () => {
   test('an organisation offering nothing still says so', () => {
     // The mirror case, and the reason this is not just "print more". If the
     // organisation really offers no provider, the line must still say nobody
-    // can sign in — otherwise the fix trades a false alarm for a false
+    // can sign in; otherwise the fix trades a false alarm for a false
     // reassurance, which is the worse of the two.
     expect(signInWith({ declared: [], undeclared: [] })).toBe('(nothing, so nobody can sign in)')
   })
@@ -1317,9 +1687,9 @@ describe('what the apply says about signing in', () => {
 describe('the summary line an apply actually prints', () => {
   // Exporting a correct helper and not calling it would leave every apply as
   // wrong as it was, so this drives the REAL apply and reads what it printed.
-  // The module's own history has this failure in it twice over — `announce`
+  // The module's own history has this failure in it twice over (`announce`
   // and `describeCfErrors` both needed a test at the call site rather than at
-  // the function — and a mutation that reverts the call site is otherwise
+  // the function), and a mutation that reverts the call site is otherwise
   // invisible.
   const printed: string[] = []
   const realLog = console.log
@@ -1340,7 +1710,7 @@ describe('the summary line an apply actually prints', () => {
     })
     installFetch(world)
     capture()
-    await apply({ emails: ['james@zabaca.com'] })
+    await apply({ emails: ['sam@example.com'] })
     console.log = realLog
 
     const line = printed.find((l) => l.includes('sign in with'))
@@ -1354,7 +1724,7 @@ describe('the summary line an apply actually prints', () => {
     const world = emptyWorld({ providers: [] })
     installFetch(world)
     capture()
-    await apply({ emails: ['james@zabaca.com'] })
+    await apply({ emails: ['sam@example.com'] })
     console.log = realLog
 
     expect(printed.find((l) => l.includes('sign in with'))).toContain('nobody can sign in')
@@ -1363,9 +1733,9 @@ describe('the summary line an apply actually prints', () => {
   test('the apply names the fields it changed, rather than a bare "changed"', async () => {
     const world = emptyWorld()
     installFetch(world)
-    await apply({ emails: ['james@zabaca.com'], appLauncherVisible: true })
+    await apply({ emails: ['sam@example.com'], appLauncherVisible: true })
     capture()
-    const out = await apply({ emails: ['james@zabaca.com'], appLauncherVisible: false })
+    const out = await apply({ emails: ['sam@example.com'], appLauncherVisible: false })
     console.log = realLog
 
     expect(out.changed).toBe(true)
@@ -1384,6 +1754,7 @@ describe('what the apply reports as changed about the application', () => {
     app_launcher_visible: true,
     enable_binding_cookie: false,
     http_only_cookie_attribute: true,
+    path_cookie_attribute: false,
   }
 
   test('a body identical to the live application differs in nothing', () => {
@@ -1393,7 +1764,7 @@ describe('what the apply reports as changed about the application', () => {
   test('EVERY field the body writes is compared, not a chosen three', () => {
     // The defect this replaces compared name, domain and session_duration and
     // nothing else. `app_launcher_visible` is written on every apply from a
-    // default, so flipping it was a change being MADE and not reported — which
+    // default, so flipping it was a change being MADE and not reported, which
     // is a different thing from drift being accepted, and the comment defending
     // the old subset only ever argued the latter.
     for (const [field, value] of [
@@ -1404,12 +1775,13 @@ describe('what the apply reports as changed about the application', () => {
       ['app_launcher_visible', false],
       ['enable_binding_cookie', true],
       ['http_only_cookie_attribute', false],
+      ['path_cookie_attribute', true],
     ] as Array<[string, unknown]>) {
       expect(appDiffers({ ...live, [field]: value }, live), field).toEqual([field])
     }
   })
 
-  test('the guard is not vacuous — it compares every key the body carries', () => {
+  test('the guard is not vacuous: it compares every key the body carries', () => {
     // Without this, a comparison that looked at nothing would pass every case
     // above by reporting `[]`, and the case above would only prove it reports
     // `[]` for a match.
@@ -1420,6 +1792,7 @@ describe('what the apply reports as changed about the application', () => {
       appLauncherVisible: true,
       enableBindingCookie: false,
       httpOnlyCookieAttribute: true,
+      pathCookieAttribute: false,
     })
     expect(Object.keys(desired).toSorted()).toEqual(Object.keys(live).toSorted())
   })
@@ -1442,15 +1815,15 @@ describe('app_launcher_visible defaults to what omitting it has always meant', (
     accountId: 'acc',
     name: 'Admin',
     domain: 'app.example.com',
-    emails: ['james@zabaca.com'],
+    emails: ['sam@example.com'],
     apiToken: { from: 'token', output: 'tokenValue' },
   }
 
   test('an instance declaring nothing leaves it as Cloudflare would', () => {
     // A PUT is a full replace, so "omit the field" and "send Cloudflare's own
     // default" are the same act and the module has no third option. Defaulting
-    // to `false` therefore made every migrating consumer's first apply a change
-    // — silently, since the field was not compared.
+    // to `false` therefore made every migrating consumer's first apply a change,
+    // silently, since the field was not compared.
     expect(cloudflareAccessModule.configSchema.parse(base).appLauncherVisible).toBe(true)
   })
 
@@ -1472,7 +1845,7 @@ describe('the measured 403, the whole way through apply', () => {
       const url = typeof input === 'string' ? input : input.toString()
       const method = init?.method ?? 'GET'
       if (url.includes('/access/organizations')) {
-        return ok({ auth_domain: 'zabaca.cloudflareaccess.com', name: 'Zabaca' })
+        return ok({ auth_domain: 'example-team.cloudflareaccess.com', name: 'Example' })
       }
       if (method === 'GET' && url.includes('/access/apps')) return ok([])
       if (method === 'POST' && url.includes('/access/apps')) {
@@ -1491,7 +1864,7 @@ describe('the measured 403, the whole way through apply', () => {
 
     let error: Error | undefined
     try {
-      await apply({ teamDomain: 'zabaca.cloudflareaccess.com' })
+      await apply({ teamDomain: 'example-team.cloudflareaccess.com' })
     } catch (e) {
       error = e as Error
     }
@@ -1527,5 +1900,323 @@ describe('the measured 403, the whole way through apply', () => {
     }
     expect(error!.message).toContain('Zero Trust organisation')
     expect(error!.message).toContain('no org')
+  })
+})
+
+// ── The deploy credential from secrets.yaml ─────────────────────────────────
+
+describe('apiToken: { secret } reads the environment deploy credential', () => {
+  const secretCtx = {
+    secrets: { CLOUDFLARE_API_TOKEN: 'deploy-token' },
+    imports: {},
+    projectRoot: '/tmp',
+  }
+
+  test('the named secrets.yaml key is the bearer of every call', async () => {
+    const world = emptyWorld()
+    let bearer: string | null = null
+    installFetch(world)
+    const stub = globalThis.fetch
+    globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
+      bearer = new Headers(init?.headers).get('Authorization')
+      return stub(input, init)
+    }) as typeof fetch
+
+    await apply(
+      { apiToken: { secret: 'CLOUDFLARE_API_TOKEN' }, emails: ['tessa@northfield.example'] },
+      secretCtx,
+    )
+    expect(bearer).toBe('Bearer deploy-token')
+    expect(world.apps).toHaveLength(1)
+  })
+
+  test('a key the secrets file does not hold fails by name before anything is called', async () => {
+    const world = emptyWorld()
+    installFetch(world)
+    const error = await apply({ apiToken: { secret: 'NOT_THERE' } }, secretCtx).then(
+      () => undefined,
+      (e: Error) => e,
+    )
+    expect(error?.message).toContain('NOT_THERE')
+    expect(error?.message).toContain('secrets.yaml')
+    expect(world.calls).toEqual([])
+  })
+
+  test('the reference form still reads an import, and a value of neither shape is refused', () => {
+    const base = {
+      accountId: ACCOUNT,
+      name: 'App',
+      domain: 'app.northfield.example',
+      emails: ['tessa@northfield.example'],
+    }
+    expect(() =>
+      cloudflareAccessModule.configSchema.parse({
+        ...base,
+        apiToken: { from: 'tok', output: 'tokenValue' },
+      }),
+    ).not.toThrow()
+    expect(() =>
+      cloudflareAccessModule.configSchema.parse({ ...base, apiToken: 'CLOUDFLARE_API_TOKEN' }),
+    ).toThrow()
+  })
+})
+
+// ── Cookie attributes for an application nested under another ──────────────
+
+describe('pathCookieAttribute and sameSiteCookieAttribute', () => {
+  const live = {
+    name: 'app',
+    domain: 'app.northfield.example',
+    type: 'self_hosted',
+    session_duration: '24h',
+    app_launcher_visible: true,
+    enable_binding_cookie: false,
+    http_only_cookie_attribute: true,
+  }
+  const body = (over: Record<string, unknown> = {}) =>
+    appBody({
+      name: 'app',
+      domain: 'app.northfield.example',
+      sessionDuration: '24h',
+      appLauncherVisible: true,
+      enableBindingCookie: false,
+      httpOnlyCookieAttribute: true,
+      ...over,
+    })
+
+  test('a path cookie off, against an application that never reported the flag, is not a change', () => {
+    // Cloudflare omits a flag that was never set, and an unset flag is off.
+    // Reading the absence as different would make the first apply of every
+    // existing application report a change it does not make.
+    expect(appDiffers(body(), live)).toEqual([])
+  })
+
+  test('turning the path cookie on is written and reported', () => {
+    const wanted = body({ pathCookieAttribute: true })
+    expect(wanted.path_cookie_attribute).toBe(true)
+    expect(appDiffers(wanted, live)).toEqual(['path_cookie_attribute'])
+    expect(appDiffers(wanted, { ...live, path_cookie_attribute: true })).toEqual([])
+  })
+
+  test('SameSite is neither written nor compared unless declared', () => {
+    expect('same_site_cookie_attribute' in body()).toBe(false)
+    expect(appDiffers(body(), { ...live, same_site_cookie_attribute: 'strict' })).toEqual([])
+  })
+
+  test('a declared SameSite is written, and an absent live value is Cloudflare’s `none`', () => {
+    const lax = body({ sameSiteCookieAttribute: 'lax' })
+    expect(lax.same_site_cookie_attribute).toBe('lax')
+    expect(appDiffers(lax, live)).toEqual(['same_site_cookie_attribute'])
+    expect(appDiffers(lax, { ...live, same_site_cookie_attribute: 'Lax' })).toEqual([])
+    expect(appDiffers(body({ sameSiteCookieAttribute: 'none' }), live)).toEqual([])
+  })
+
+  test('the schema defaults the path cookie off and refuses a SameSite Cloudflare has not got', () => {
+    const base = {
+      accountId: ACCOUNT,
+      apiToken: { from: 'tok', output: 'tokenValue' },
+      name: 'App',
+      domain: 'app.northfield.example',
+      emails: ['tessa@northfield.example'],
+    }
+    const parsed = cloudflareAccessModule.configSchema.parse(base)
+    expect(parsed.pathCookieAttribute).toBe(false)
+    expect(parsed.sameSiteCookieAttribute).toBeUndefined()
+    expect(() =>
+      cloudflareAccessModule.configSchema.parse({ ...base, sameSiteCookieAttribute: 'loose' }),
+    ).toThrow()
+  })
+
+  test('a nested application applies both, and its second apply changes nothing', async () => {
+    const world = emptyWorld()
+    installFetch(world)
+    const nested = {
+      domain: 'space.northfield.example/forms',
+      emails: ['tessa@northfield.example'],
+      pathCookieAttribute: true,
+      sameSiteCookieAttribute: 'lax',
+    }
+    await apply(nested)
+    expect(world.apps[0]).toMatchObject({
+      path_cookie_attribute: true,
+      same_site_cookie_attribute: 'lax',
+    })
+    const second = await apply(nested)
+    expect(second.changed).toBe(false)
+  })
+})
+
+// ── Bypass: a path whose Worker authenticates every request itself ──────────
+
+describe('bypass: an application that asks nobody to sign in', () => {
+  const base = {
+    accountId: ACCOUNT,
+    apiToken: { from: 'tok', output: 'tokenValue' },
+    name: 'Guest links',
+    domain: 'space.northfield.example/w/*',
+  }
+
+  test('the schema accepts a bypass with nobody named, which is otherwise "no way in"', () => {
+    expect(() => cloudflareAccessModule.configSchema.parse({ ...base, emails: [] })).toThrow(
+      /no way in/,
+    )
+    expect(cloudflareAccessModule.configSchema.parse({ ...base, bypass: true }).bypass).toBe(true)
+  })
+
+  test('a bypass that also names people, a token or a rotation is refused', () => {
+    for (const extra of [
+      { emails: ['tessa@northfield.example'] },
+      { serviceTokens: [{ from: 'tok', output: 'tokenId' }] },
+      { serviceTokenName: 'guest door', serviceTokenSecret: 'DOOR_SECRET' },
+    ]) {
+      expect(() =>
+        cloudflareAccessModule.configSchema.parse({ ...base, bypass: true, ...extra }),
+      ).toThrow(/bypass/)
+    }
+    expect(() =>
+      cloudflareAccessModule.configSchema.parse({ ...base, bypass: true, rotate: true }),
+    ).toThrow(/rotate/)
+  })
+
+  test('it declares one Bypass policy for everyone, with no session', () => {
+    const declared: DeclaredPolicy = { name: 'guests', admits: 'everyone' }
+    expect(policyBodyFor(declared)).toEqual({
+      name: 'guests',
+      decision: 'bypass',
+      include: [{ everyone: {} }],
+      exclude: [],
+      require: [],
+    })
+  })
+
+  test('a lone everyone rule is the only thing that reads as a bypass', () => {
+    expect(policyEveryone({ include: [{ everyone: {} }] })).toBe(true)
+    expect(policyEveryone({ include: [{ everyone: {} }, { geo: { country_code: 'US' } }] })).toBe(
+      false,
+    )
+    expect(policyEveryone({ include: [{ email: { email: 'tessa@northfield.example' } }] })).toBe(
+      false,
+    )
+    expect(policyEveryone({ include: [] })).toBe(false)
+    // And the other two readers still refuse it, so a bypass never passes for people.
+    expect(policyEmails({ include: [{ everyone: {} }] })).toBeNull()
+    expect(policyServiceTokens({ include: [{ everyone: {} }] })).toBeNull()
+  })
+
+  test('a bypass policy that grew a second rule, or a narrowing one, is rewritten', () => {
+    const declared: DeclaredPolicy[] = [{ name: 'guests', admits: 'everyone' }]
+    const live = (over: Partial<AccessPolicy>) =>
+      policy({ name: 'guests', decision: 'bypass', include: [{ everyone: {} }], ...over })
+    expect(planPolicies({ declared, actual: [live({})] }).plans[0]!.action).toBe('unchanged')
+    expect(
+      planPolicies({
+        declared,
+        actual: [live({ include: [{ everyone: {} }, { ip: { ip: '0.0.0.0/0' } }] })],
+      }).plans[0]!.action,
+    ).toBe('update')
+    expect(planPolicies({ declared, actual: [live({ decision: 'allow' })] }).plans[0]!.action).toBe(
+      'update',
+    )
+    expect(
+      planPolicies({
+        declared,
+        actual: [live({ require: [{ email: { email: 'x@northfield.example' } }] })],
+      }).plans[0]!.action,
+    ).toBe('update')
+  })
+
+  test('apply makes the application and its bypass, and the second apply changes nothing', async () => {
+    const world = emptyWorld()
+    installFetch(world)
+    const config = {
+      name: 'Guest links',
+      domain: 'space.northfield.example/w/*',
+      emails: [],
+      bypass: true,
+      policyName: 'guests pass',
+      sessionDuration: '24h',
+      appLauncherVisible: false,
+    }
+    const first = await apply(config)
+    expect(world.policies).toHaveLength(1)
+    expect(world.policies[0]).toMatchObject({
+      name: 'guests pass',
+      decision: 'bypass',
+      include: [{ everyone: {} }],
+    })
+    expect(world.policies[0]!.session_duration).toBeUndefined()
+    expect(first.emails).toEqual([])
+    expect(first.policyId).toBe('')
+    expect(first.aud).toBe('a'.repeat(64))
+
+    const second = await apply(config)
+    expect(second.changed).toBe(false)
+    expect(world.policies).toHaveLength(1)
+  })
+})
+
+// ── The audience a verifying Worker is deployed with ────────────────────────
+
+const liveApp = (aud: string | undefined) => ({
+  id: 'app-live',
+  ...(aud === undefined ? {} : { aud }),
+  name: 'Admin',
+  domain: 'app.example.com/admin',
+  type: 'self_hosted',
+})
+
+describe('the audience tag', () => {
+  test('64 lowercase hex characters pass', () => {
+    expect(() =>
+      assertAudience('0123456789abcdef'.repeat(4), 'app.northfield.example'),
+    ).not.toThrow()
+  })
+
+  test('a non-empty audience that is not 64 lowercase hex characters is refused, naming the host', () => {
+    for (const bad of ['abc', 'g'.repeat(64), 'A'.repeat(64), `${'a'.repeat(64)}0`]) {
+      expect(() => assertAudience(bad, 'app.northfield.example')).toThrow(
+        /app\.northfield\.example/,
+      )
+    }
+  })
+
+  test('an empty or absent audience is not refused here: the output is documented as empty', () => {
+    expect(() => assertAudience('', 'app.northfield.example')).not.toThrow()
+    expect(() => assertAudience(undefined, 'app.northfield.example')).not.toThrow()
+  })
+
+  test('apply refuses a malformed audience before writing a policy', async () => {
+    const world = emptyWorld({ apps: [liveApp('not-an-audience') as World['apps'][number]] })
+    installFetch(world)
+    const error = await apply({
+      emails: [],
+      serviceTokenName: 'northfield agent',
+      serviceTokenSecret: 'DOOR_SECRET',
+    }).then(
+      () => undefined,
+      (e: Error) => e,
+    )
+    expect(error?.message).toContain('app.example.com/admin')
+    expect(error?.message).toContain('64 hex')
+    expect(world.tokens).toEqual([])
+    expect(world.policies).toEqual([])
+  })
+
+  test('apply with no audience back still succeeds, emits it empty, and says what that means', async () => {
+    const world = emptyWorld({ apps: [liveApp(undefined) as World['apps'][number]] })
+    installFetch(world)
+    const lines: string[] = []
+    const realLog = console.log
+    console.log = (...args: unknown[]) => {
+      lines.push(args.join(' '))
+    }
+    let out: Awaited<ReturnType<typeof apply>>
+    try {
+      out = await apply()
+    } finally {
+      console.log = realLog
+    }
+    expect(out.aud).toBe('')
+    expect(lines.join('\n')).toMatch(/no audience tag/)
   })
 })

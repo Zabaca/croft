@@ -30,7 +30,7 @@ afp_0TQ2f10000 on /Volumes/Time Machine (afpfs, nodev, nosuid, mounted by me)
 nas:/export on /Users/me/nfs (nfs, nodev, nosuid, mounted by me)
 OrbStack:/OrbStack on /Users/me/OrbStack (nfs, nodev, nosuid, noatime, mounted by me)
 me@host:/srv on /Users/me/ssh (macfuse, nodev, nosuid, synchronous, mounted by me)
-/dev/disk4s1 on /Volumes/Fredrin 1 (hfs, local, nodev, nosuid, read-only, noowners, quarantine, mounted by me)
+/dev/disk4s1 on /Volumes/Installer 1 (hfs, local, nodev, nosuid, read-only, noowners, quarantine, mounted by me)
 `;
 
 function linux(o: Partial<FsProbe> = {}): FsProbe {
@@ -51,7 +51,7 @@ describe("parsing mount tables", () => {
   test("macOS mount: mount points with spaces, the type is the first option", () => {
     const m = parseMacMounts(MAC_MOUNT);
     expect(m.find((x) => x.point === "/Volumes/Time Machine")?.type).toBe("afpfs");
-    expect(m.find((x) => x.point === "/Volumes/Fredrin 1")?.type).toBe("hfs");
+    expect(m.find((x) => x.point === "/Volumes/Installer 1")?.type).toBe("hfs");
     expect(m.find((x) => x.point === "/System/Volumes/Data/home")?.source).toBe("map auto_home");
   });
 });

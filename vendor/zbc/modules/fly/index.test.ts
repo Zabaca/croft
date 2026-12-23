@@ -1,11 +1,20 @@
-import { describe, expect, test } from 'bun:test'
-import { certsToRequest, machineCount, machinesConverged, resolveFlyValue } from './index'
+import { afterEach, describe, expect, test } from 'bun:test'
+import * as fs from 'node:fs'
+import * as os from 'node:os'
+import * as path from 'node:path'
+import {
+  certsToRequest,
+  flyModule,
+  machineCount,
+  machinesConverged,
+  resolveFlyValue,
+} from './index'
 
 /**
  * The four sentences flyctl uses to say "the machines are up".
  *
- * The guard this covers knew three of them. The fourth — the rolling-update
- * line — is what every deploy after an app's first one prints, so the guard
+ * The guard this covers knew three of them. The fourth (the rolling-update
+ * line) is what every deploy after an app's first one prints, so the guard
  * was green exactly until walgit was deployed a second time, then red on a
  * deploy that had converged. The transcripts below are copied from real
  * flyctl output rather than paraphrased, because a paraphrase would have
@@ -58,7 +67,7 @@ Visit your newly deployed app at https://zbc-walgit.fly.dev/`),
  * `WALGIT_S3_ACCESS_KEY_ID`; the R2 credential it needs is filed under
  * `WAREHOUSE_R2_ACCESS_KEY_ID`, because Cloudflare derives one S3 credential
  * per API token and both apps share the account's. Without the alias the only
- * way to bridge those is a second copy of the credential under a second name —
+ * way to bridge those is a second copy of the credential under a second name,
  * which stays correct exactly until someone rotates one of them.
  */
 describe('resolveFlyValue', () => {
@@ -111,32 +120,32 @@ describe('resolveFlyValue', () => {
 /**
  * Real `fly certs list` output. The header row matters: its first field is
  * "Host", which must not be mistaken for a hostname that already has a
- * certificate — a made-up sample without one would let that bug through.
+ * certificate; a made-up sample without one would let that bug through.
  */
 const CERTS_LIST = `Host                    Added                    Status
-git.zabaca.com          2026-08-28T22:00:00Z     Ready
-old.zabaca.com          2026-01-02T10:00:00Z     Ready
+git.example.com          2026-08-28T22:00:00Z     Ready
+old.example.com          2026-01-02T10:00:00Z     Ready
 `
 
 describe('certsToRequest', () => {
   test('asks only for hostnames the app does not already have', () => {
-    expect(certsToRequest(CERTS_LIST, ['git.zabaca.com'])).toEqual([])
-    expect(certsToRequest(CERTS_LIST, ['new.zabaca.com'])).toEqual(['new.zabaca.com'])
-    expect(certsToRequest(CERTS_LIST, ['git.zabaca.com', 'new.zabaca.com'])).toEqual([
-      'new.zabaca.com',
+    expect(certsToRequest(CERTS_LIST, ['git.example.com'])).toEqual([])
+    expect(certsToRequest(CERTS_LIST, ['new.example.com'])).toEqual(['new.example.com'])
+    expect(certsToRequest(CERTS_LIST, ['git.example.com', 'new.example.com'])).toEqual([
+      'new.example.com',
     ])
   })
 
   test('an empty list asks for everything', () => {
     // A brand-new app: flyctl prints a header and nothing else.
-    expect(certsToRequest('Host Added Status\n', ['git.zabaca.com'])).toEqual(['git.zabaca.com'])
-    expect(certsToRequest('', ['git.zabaca.com'])).toEqual(['git.zabaca.com'])
+    expect(certsToRequest('Host Added Status\n', ['git.example.com'])).toEqual(['git.example.com'])
+    expect(certsToRequest('', ['git.example.com'])).toEqual(['git.example.com'])
   })
 
   test('a longer hostname containing a listed one is still requested', () => {
     // Substring matching would skip this and leave it without a certificate,
     // which no error anywhere would report.
-    expect(certsToRequest(CERTS_LIST, ['www.git.zabaca.com'])).toEqual(['www.git.zabaca.com'])
+    expect(certsToRequest(CERTS_LIST, ['www.git.example.com'])).toEqual(['www.git.example.com'])
   })
 })
 
@@ -163,5 +172,55 @@ describe('machineCount', () => {
   test('a non-app process group is not mistaken for the app', () => {
     const withWorker = SCALE_SHOW + ' worker │ 7     │ shared │ 1    │ 512 MB │ sjc\n'
     expect(machineCount(withWorker)).toBe(1)
+  })
+})
+
+describe('destroy', () => {
+  const realPath = process.env.PATH
+  const roots: string[] = []
+  afterEach(() => {
+    process.env.PATH = realPath
+    for (const root of roots.splice(0)) fs.rmSync(root, { recursive: true, force: true })
+  })
+
+  /** A `fly` of its own as the whole PATH, so no real app can be reached. */
+  async function destroy(exit: number, says: string): Promise<Error | undefined> {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'fly-stub-'))
+    roots.push(root)
+    fs.writeFileSync(
+      path.join(root, 'fly'),
+      `#!/bin/sh\nprintf '%s\\n' '${says}' >&2\nexit ${exit}\n`,
+      { mode: 0o755 },
+    )
+    process.env.PATH = root
+    return flyModule.destroy!(
+      flyModule.configSchema.parse({ workdir: '.', appName: 'proj-pr-7' }),
+      {
+        secrets: { FLY_API_TOKEN: 'tok' },
+        imports: {},
+        projectRoot: root,
+      },
+    ).then(
+      () => undefined,
+      (e: Error) => e,
+    )
+  }
+
+  test('destroys the app', async () => {
+    expect(await destroy(0, 'Destroyed app proj-pr-7')).toBeUndefined()
+  })
+
+  test('an app flyctl cannot find is already gone', async () => {
+    expect(await destroy(1, 'Error: Could not find App "proj-pr-7"')).toBeUndefined()
+  })
+
+  test.each([
+    ['a rejected token', 'Error: unauthorized'],
+    ['a network failure', 'Error: connection reset by peer'],
+  ])('%s is a failed destroy, and says the app stands', async (_what, output) => {
+    const error = await destroy(1, output)
+    expect(error?.message).toContain('Fly app proj-pr-7 was not destroyed')
+    expect(error?.message).toContain(output)
+    expect((error as never)?.[Symbol.for('zbc.destroy.leftStanding')]).toBe(true)
   })
 })

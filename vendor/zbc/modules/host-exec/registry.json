@@ -1,7 +1,7 @@
 {
   "name": "host-exec",
   "kind": "library",
-  "description": "The seam every host-converging module reaches the machine through — one `exec`, substitutable in a test with `withExec`, so an `apply` that shells out can be exercised instead of merely parsed",
+  "description": "The seam every host-converging module reaches the machine through: one `exec`, substitutable in a test with `withExec`, so an `apply` that shells out can be exercised instead of merely parsed",
   "files": [{ "path": "index.ts" }],
   "dependencies": {},
   "secrets": [],
