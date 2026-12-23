@@ -77,6 +77,13 @@ The stop (`LARGE_REPROCESS`) on an incremental TypeScript transform that makes r
 **Shrink guard**:
 The stop (`SHRINK_GUARD`) on an ingest whose new load would remove most of the table's rows.
 
+**Allowed failure**:
+The source's failure on an ingest with `allowFailure: true` whose table has a last good load: readers use that data, the run goes on, and the failure is the warning `SOURCE_FAILED`. A failed check or a mistake in the project is never one.
+_Avoid_: Soft failure, optional source
+
+**Last good load**:
+The latest load of an ingest that ended well since its table was last removed or rebuilt. Its age is how old the data is that readers use while the source is down.
+
 ### Running and safety
 
 **Run**:

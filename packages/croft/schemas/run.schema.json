@@ -804,6 +804,22 @@
         "error": {
           "$ref": "#/$defs/Problem"
         },
+        "usingLastGood": {
+          "type": "object",
+          "properties": {
+            "loadedAt": {
+              "type": "string"
+            },
+            "ageSeconds": {
+              "type": "number"
+            }
+          },
+          "required": [
+            "loadedAt",
+            "ageSeconds"
+          ],
+          "additionalProperties": false
+        },
         "created": {
           "type": "object",
           "properties": {

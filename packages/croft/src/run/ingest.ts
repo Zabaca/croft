@@ -31,6 +31,7 @@
 import { rmSync } from "node:fs";
 import { join } from "node:path";
 import { unfinishedChunk } from "../checks/run.ts";
+import { markLastGood } from "./last-good.ts";
 import { CODES, CroftError, isCode, problem } from "../core/errors.ts";
 import { captureOutput, type OutputSink, writeStderr } from "../core/output.ts";
 import type { Confirmation, CursorType, Impact, Problem, SchemaChange, Sql, StepResult } from "../core/types.ts";
@@ -672,6 +673,8 @@ export async function runIngest(i: IngestInput): Promise<IngestOutcome> {
         res.cursor = { ...res.cursor, after: since.holdCursor };
       }
       if (files) await recordFiles(tx, asset, files, res.loadedAt);
+      // allowFailure (run/last-good.ts): this load ended well, unless it is a part of one that goes on.
+      if (spec.allowFailure && part?.unfinished !== true) await markLastGood(tx, asset, res.loadedAt);
       // Read-only, but inside the transaction: a failed statement would abort it, so these stay simple.
       const keys = await jsonKeys(tx, batch, previous);
       const catalog = await readCatalog(tx, step, { runId, keys, ...(files?.gone.length ? { filesGone: files.gone } : {}) });

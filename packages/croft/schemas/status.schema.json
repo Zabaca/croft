@@ -981,6 +981,22 @@
             }
           ]
         },
+        "usingLastGood": {
+          "type": "object",
+          "properties": {
+            "loadedAt": {
+              "type": "string"
+            },
+            "code": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "loadedAt",
+            "code"
+          ],
+          "additionalProperties": false
+        },
         "next": {
           "$ref": "#/$defs/AssetNext"
         },

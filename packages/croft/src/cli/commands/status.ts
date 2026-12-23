@@ -72,6 +72,7 @@ import { type Project, warehouseExists } from "../../project/root.ts";
 import { readServeRecord } from "../../read/locate.ts";
 import { deletedByCroft } from "../../safety/trash.ts";
 import { type EngineChange, engineWords } from "../../run/engine-change.ts";
+import { lastGoodAt, sourceFailed } from "../../run/last-good.ts";
 import { editedProblem, engineChangeOf, staleReasons, type StaleView } from "../../run/staleness.ts";
 import type { AssetScheduleView, HoldCode } from "../../schedule/due.ts";
 import { croftHome, type CroftHome } from "../../schedule/home.ts";
@@ -105,6 +106,8 @@ export interface StatusAsset {
   /** null when never built, or when the warehouse file is missing. */
   rows: number | null;
   lastRun: LastRun | null;
+  /** Its last run failed and was allowed (allowFailure): what reads it uses the data of this load. */
+  usingLastGood?: { loadedAt: string; code: string };
   next: AssetNext;
   /** A bare `croft run` would update it: staleReasons is not empty. */
   stale: boolean;
@@ -606,6 +609,7 @@ export async function collectStatus(project: Project, now: Date, o: { resolved?:
     const files = new Map(discovery.assets.map((a) => [a.name, a]));
     const edits: Problem[] = [];
     const configChanges: Problem[] = [];
+    const sourcesDown: Problem[] = [];
     // What each asset reads: its definition's inputs and what its last build recorded reading.
     const inputsOf = (name: string): string[] => {
       const def = definitions.get(name);
@@ -684,6 +688,12 @@ export async function collectStatus(project: Project, now: Date, o: { resolved?:
         stale: reasons.length > 0, staleReasons: reasons, held: !!file && hold !== null && HUMAN_HOLDS.has(hold.code), edited,
       };
       if (file && hold) out.hold = { code: hold.code, reason: hold.reason };
+      // An allowed failure that is still the asset's latest run (runner.ts): which load its readers use, and how old.
+      const since = (step?.error?.details?.usingLastGood as { loadedAt?: unknown } | undefined)?.loadedAt;
+      if (file && status === "failed" && step?.error && typeof since === "string") {
+        out.usingLastGood = { loadedAt: since, code: step.error.code };
+        sourcesDown.push(sourceFailed({ asset: name, file: file.file, runId: step.runId, error: step.error, used: lastGoodAt(since, tz, now) }));
+      }
       const engine = view && reasons.includes("code_changed") ? engineChangeOf(view) : null;
       if (engine) out.engineChanged = engine;
       if (file && deleted && (status === "never_run" || status === "skipped")) out.deleted = true;
@@ -758,7 +768,7 @@ export async function collectStatus(project: Project, now: Date, o: { resolved?:
       modeProblems.push(...files.problems);
     }
     // resolveProject's problems are discovery's (all of them: no selectors) and CYCLE.
-    const problems = [...(missing ? [missing] : []), ...(resolved ? resolved.problems : discovery.problems), ...resolution.problems, ...renamed, ...configChanges, ...copyProblems, ...modeProblems];
+    const problems = [...(missing ? [missing] : []), ...(resolved ? resolved.problems : discovery.problems), ...resolution.problems, ...sourcesDown, ...renamed, ...configChanges, ...copyProblems, ...modeProblems];
     // The scheduler: stale (the diagnosis reads files only: no launchctl or crontab here), then the held assets.
     const schedulingProblems: Problem[] = [];
     if (rec.stale) {
@@ -963,6 +973,7 @@ export function statusText(a: StatusAsset, now: Date, renamed?: RenamedRow, conf
     default:
       head = "ok";
   }
+  if (a.usingLastGood) notes.push(`it may fail: using data from ${ago(a.usingLastGood.loadedAt, now)}`);
   // A table croft delete removed: the trash has it back; a run would build it from scratch (§6).
   if (a.deleted) head = `deleted (croft restore ${a.asset} brings it back)`;
   if (renamed) {

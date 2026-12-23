@@ -52,6 +52,7 @@
 import { existsSync, rmSync } from "node:fs";
 import { isAbsolute, join, relative, resolve, sep } from "node:path";
 import { CroftError, problem } from "../core/errors.ts";
+import { now as clockNow } from "../core/time.ts";
 import type { Confirmation, Impact, Problem, Sql, StepResult } from "../core/types.ts";
 import { bookkeepingOf } from "../db/bookkeeping.ts";
 import { hasState } from "../db/state.ts";
@@ -66,6 +67,7 @@ import { type ExtractInfo, isoMicros, shrinkGuardDisabled, wouldShrink } from ".
 import { plannedTrashPath, trashFailed, trashTable, type TrashEntry } from "../safety/trash.ts";
 import type { FileIngest } from "../types.ts";
 import { croftError, fault, type FreshStart } from "./ingest.ts";
+import { resetLastGood } from "./last-good.ts";
 import { type PlannedStep, rebuildCommand, type StepKind } from "./plan.ts";
 import type { ConfirmDecider, ConfirmRequest, StepOutcome } from "./step.ts";
 import { type GuardCount, pendingChunkDir, rebuildGuard } from "./transform.ts";
@@ -474,6 +476,7 @@ export async function resetInTx(tx: Sql, asset: string): Promise<void> {
   const bk = await bookkeepingOf(tx);
   await bk.remove("assets", `name = $1`, [asset]);
   for (const table of ["columns", "files", "inputs"] as const) await bk.remove(table, `asset = $1`, [asset]);
+  await resetLastGood(tx, asset, clockNow().toISOString());
 }
 
 const count = (n: number) => n.toLocaleString("en-US");

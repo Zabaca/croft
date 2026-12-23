@@ -45,6 +45,9 @@ export interface StepResult {
    *  has none (RunsDb.lastStepChecks, D107). */
   checks: { check: string; ok: boolean; blocking?: boolean; failing?: number; sample?: Row[] }[];
   trashed?: { path: string; rows: number }; logsCommand: string; durationMs: number; error?: Problem;
+  /** A failed ingest with allowFailure whose table has an earlier good load: what reads it uses that data, and the
+   *  failure is a warning (SOURCE_FAILED) rather than the run's. `loadedAt` is in the project zone. */
+  usingLastGood?: { loadedAt: string; ageSeconds: number };
   /** Present when this step created the table ("new table, 31 columns (7 JSON)", §4.2): its columns
    *  without croft's _loaded_at, and how many of them are JSON. */
   created?: { columns: number; jsonColumns: number };

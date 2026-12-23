@@ -39,6 +39,7 @@ import { checkRunFlags, executeRun, jsonSafe, lockWaitText, redactValue, type Ru
 import { type AssetFacts, duePlanning, dueWork, FACTS_SETTING, readPlanWaits } from "../../schedule/due.ts";
 import type { CommandImpl, CommandResult, Ctx } from "../command.ts";
 import { dispatchOf } from "../main.ts";
+import { spanWords } from "../../core/time.ts";
 import { formatCount, formatDuration } from "../render.ts";
 
 const HIDDEN_WITH_VALUE = new Set(["--run-id"]);
@@ -378,7 +379,9 @@ function stepLines(s: StepResult): string[] {
     // A multi-line error (CHECK_FAILED's sample rows, "also failing: …") keeps its lines under the step's text,
     // as §3f shows it; the attempt goes with its first line.
     const [first, ...more] = (e ? `${e.code}: ${e.message}` : "failed").split("\n");
-    return [head("failed", `${first}${attempt}${retry}`), ...more.map((l) => `${pad}${l}`), `${pad}${s.logsCommand}`];
+    const used = s.usingLastGood;
+    const went = used ? [`${pad}may fail: the run goes on with its data from ${used.loadedAt} (${spanWords(used.ageSeconds)} old)`] : [];
+    return [head(used ? "warning" : "failed", `${first}${attempt}${retry}`), ...more.map((l) => `${pad}${l}`), ...went, `${pad}${s.logsCommand}`];
   }
   if (s.status === "skipped") return [head("skipped", s.skippedBecause ?? s.reason)];
   if (s.status === "unchanged") return [head("ok", `unchanged · ${s.reason}`)];
@@ -430,8 +433,10 @@ export function formatRun(d: RunData, ctx?: Pick<Ctx, "render">): string {
   // the longest is the least the run took.
   const took = d.durationMs ?? d.steps.reduce((m, s) => Math.max(m, s.durationMs), 0);
   const updated = d.steps.filter((s) => s.status === "ok" && s.rows.added + s.rows.updated + s.rows.deleted > 0).length;
-  const failed = d.steps.filter((s) => s.status === "failed").length;
-  lines.push(`${d.status === "interrupted" ? "interrupted" : "done"} ${formatDuration(took)} · ${formatCount(updated)} updated · ${formatCount(failed)} failed`);
+  const failed = d.steps.filter((s) => s.status === "failed" && !s.usingLastGood).length;
+  const allowed = d.steps.filter((s) => s.usingLastGood).length;
+  const down = allowed ? ` · ${plural(allowed, "source")} failed, using the last good data` : "";
+  lines.push(`${d.status === "interrupted" ? "interrupted" : "done"} ${formatDuration(took)} · ${formatCount(updated)} updated · ${formatCount(failed)} failed${down}`);
   return lines.join("\n");
 }
 

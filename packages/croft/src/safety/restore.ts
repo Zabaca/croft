@@ -28,6 +28,7 @@ import { refuseUnfitLakeColumns } from "../db/lake.ts";
 import { ensureState, hasState } from "../db/state.ts";
 import type { DuckWarehouse } from "../db/warehouse.ts";
 import { quoteIdent, readTableSchema } from "../load/evolve.ts";
+import { markLastGood, resetLastGood } from "../run/last-good.ts";
 import { downstreamOf, replacedStamp, tableGeneration } from "./delete.ts";
 import { isoMicros, tableStats } from "./guards.ts";
 import { checkOutOfBand } from "./out-of-band.ts";
@@ -317,6 +318,12 @@ export async function restoreVersion(warehouse: DuckWarehouse, version: TrashEnt
         "assets", { row_count: "$2", max_loaded_at: "$3::TIMESTAMPTZ", last_replaced_at: "$4::TIMESTAMPTZ", updated_at: "$5::TIMESTAMPTZ" }, "name = $1",
         [asset, stats.rowCount, stats.maxLoadedAtUs === null ? null : isoMicros(stats.maxLoadedAtUs), isoMicros(stamp), at.toISOString()],
       );
+      // A whole table put back is as good as the load it was (run/last-good.ts): that load's instant is its age.
+      if (impact.kind === "table") {
+        const [a] = await sql.all<{ us: number | bigint | null }>(`SELECT epoch_us(last_loaded_at) AS us FROM _croft.assets WHERE name = $1`, [asset]);
+        if (a?.us === null || a?.us === undefined) await resetLastGood(sql, asset, at.toISOString());
+        else await markLastGood(sql, asset, isoMicros(BigInt(a.us)));
+      }
       await sql.exec("COMMIT");
       return { rows, skipped, rowsAfter: stats.rowCount, problems };
     } catch (e) {

@@ -233,6 +233,23 @@ without blocking); croft docs checks. A failing check writes nothing: the table 
 cursor does not move.
 While the table holds no rows, a load with none still makes the columns that columns declares, so SQL can select them.
 
+## A source that may be down
+
+allowFailure: true says this ingest's failing is no reason to stop the rest:
+
+  export default ingest({
+    description: "Charges from a vendor whose API is sometimes down",
+    allowFailure: true,
+    key: "id",
+    async *rows({ http }) { ... },
+  });
+
+When its source fails, its retries included, what reads the table is built from the last good load, the other
+assets run as usual, and the run exits 0 with the warning SOURCE_FAILED, which says why and how old the data is.
+status, the run's JSON and the notifications say the same until the source loads again. It covers only the source
+(no answer, 5xx, 429, a refused key, fail("SOURCE_UNAVAILABLE") for a client library or a database), never a
+failed check, a shrink or a mistake in the code, and it needs one earlier good load. croft docs SOURCE_FAILED.
+
 ## Changing an ingest that has data
 
 Editing rows() or map() changes what is fetched next; rows already loaded are not fetched again. Some edits change

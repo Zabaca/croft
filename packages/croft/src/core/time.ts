@@ -281,3 +281,12 @@ function daysInMonth(year: number, month: number): number {
 function pad(n: number, width: number): string {
   return String(n).padStart(width, "0");
 }
+
+/** A length of time in words: "12 s", "5 min", "26 h", "3 days". */
+export function spanWords(seconds: number): string {
+  const s = Math.max(0, Math.round(seconds));
+  if (s < 90) return `${s} s`;
+  if (s < 90 * 60) return `${Math.round(s / 60)} min`;
+  if (s < 36 * 3600) return `${Math.round(s / 3600)} h`;
+  return `${Math.round(s / 86_400)} days`;
+}

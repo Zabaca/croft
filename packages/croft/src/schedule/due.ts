@@ -61,7 +61,7 @@ import { dirname, join, relative, resolve, sep } from "node:path";
 import { version as duckdbVersion } from "@duckdb/node-api";
 import { CODES, isCode, problem } from "../core/errors.ts";
 import { recordAlive } from "../core/proc.ts";
-import { zonedParts } from "../core/time.ts";
+import { zonedParts, spanWords } from "../core/time.ts";
 import type { AssetKind, Hold, Incremental, Problem, Reason } from "../core/types.ts";
 import type { CatalogAsset } from "../history/catalog.ts";
 import { RUNS_DB_FILE, RunsDb, type ScheduleStateRow, type StepRecord } from "../history/runs-db.ts";
@@ -808,15 +808,6 @@ function retryable(p: Problem | null): boolean {
 
 const FAILED = new Set(["failed", "crashed", "interrupted"]);
 
-/** "12 min", "3 h", "2 days". */
-export function ago(fromMs: number, now: Date): string {
-  const s = Math.max(0, Math.round((now.getTime() - fromMs) / 1000));
-  if (s < 90) return `${s} s`;
-  if (s < 90 * 60) return `${Math.round(s / 60)} min`;
-  if (s < 36 * 3600) return `${Math.round(s / 3600)} h`;
-  return `${Math.round(s / 86_400)} days`;
-}
-
 const MONTHS = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
 const pad2 = (n: number) => String(n).padStart(2, "0");
 
@@ -942,7 +933,7 @@ export function scheduleHeld(o: {
     return { reason, problem: { ...p, severity: "warning" } };
   }
   const zone = o.approved !== null && o.loads && o.timeZoneChanged ? o.timeZoneChanged : null;
-  const edited = `${o.approved === null ? "new: " : ""}code edited${o.editedAt !== null ? ` ${ago(o.editedAt, o.now)} ago` : ""}`;
+  const edited = `${o.approved === null ? "new: " : ""}code edited${o.editedAt !== null ? ` ${spanWords((o.now.getTime() - o.editedAt) / 1000)} ago` : ""}`;
   const reason = zone
     ? `the project time zone changed (${zone.from} → ${zone.to}) since it was last run by hand; ${run} releases it`
     : o.loads

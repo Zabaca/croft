@@ -45,12 +45,17 @@
 //   no progress     no row yielded and no request completed for `timeout` (10 min) → TIMEOUT
 //   signals         the caller's AbortSignal (SIGINT/SIGTERM): the step is interrupted, its transaction
 //                   discarded, the run marked interrupted, exit 130
+//   allowFailure    an ingest with allowFailure whose source failed for good (last-good.ts isSourceFailure; not under
+//                   --from or --rebuild) and whose table has an earlier good load: the step stays failed, with
+//                   usingLastGood; the failure is the warning SOURCE_FAILED, not an error, so the run succeeds (exit 0
+//                   when nothing else failed) and the steps that read it run on the data it has
 //   finishRun       the whole command result goes into runs.summary, so a detached run's parent and
 //                   `croft wait` print exactly what an in-process run prints
 //   after the run   a run that committed a write refreshes the read copy (db/readcopy.ts); a run whose steps did not
 //                   all skip regenerates .croft/types, the input row types of TS transforms (project/types-gen.ts);
-//                   a scheduled run with failed steps notifies (schedule/notify.ts). Each is awaited and never fails
-//                   the run
+//                   a scheduled run with failed steps notifies (schedule/notify.ts), and so does a run nobody watches
+//                   (not at a terminal) that allowed a failure, to the webhook only: its exit code no longer says so.
+//                   Each is awaited and never fails the run
 //
 // A scheduled run (trigger "schedule", `croft run --due`, §8) differs: nobody is asked anything and no code is
 // approved (human false); the plan's holds (SCHEDULE_HELD, LARGE_REPROCESS, paused, leased) skip their steps, and
@@ -103,6 +108,7 @@ import {
   croftError, type FreshStart, fromSince, isRetryable, type ProgressSnapshot, runIngest, savedCursors, SHRINK_ACTION, shrinkCommand, StepProgress,
 } from "./ingest.ts";
 import { unknownInputs } from "./inputs.ts";
+import { isSourceFailure, lastGoodAt, lastGoodLoad, sourceFailed } from "./last-good.ts";
 import { backfillUnsupported, buildFirst, isGlob, loadErrors, planRun, type PlannedStep, rebuildSelectors, type RunPlan, skipProblem } from "./plan.ts";
 import { rebuildQuestion, Rebuilds, rebuildTrashes } from "./rebuild.ts";
 import { runSqlStep } from "./sql.ts";
@@ -616,14 +622,18 @@ async function afterRun(o: RunnerOptions, out: RunOutcome): Promise<void> {
       return maintainIfDue(o.project, o.env, { now, isTTY: false, ...retryKnob(process.env) });
     });
   };
-  if (o.trigger === "schedule") {
-    const failed = out.data.steps.filter((s) => s.status === "failed").map((s) => ({ asset: s.asset, error: s.error ?? null }));
-    if (failed.length > 0) {
-      // The run's own ProjectEnv: its declared secrets and what secret() handed out are redacted too.
-      await quietly(() => o.hooks?.notifyScheduledFailure
-        ? o.hooks.notifyScheduledFailure(root, { project: root, runId: out.data.runId, failed })
-        : notifyScheduledFailure(root, { project: root, runId: out.data.runId, failed }, { env: o.env }));
-    }
+  const scheduled = o.trigger === "schedule";
+  const failed = out.data.steps.filter((s) => s.status === "failed")
+    .map((s) => ({ asset: s.asset, error: s.error ?? null, ...(s.usingLastGood ? { usingLastGood: s.usingLastGood } : {}) }));
+  // A failure that was allowed leaves the exit code 0, so whatever waits on the run (cron, CI) learns it from the
+  // webhook alone. A person at a terminal reads it in the result.
+  const unwatched = !scheduled && o.interactive !== true && Boolean(o.project.config.notify.webhook) && failed.some((f) => f.usingLastGood);
+  if ((scheduled && failed.length > 0) || unwatched) {
+    const failure: ScheduledFailure = { project: root, runId: out.data.runId, failed, ...(scheduled ? {} : { scheduled: false }) };
+    // The run's own ProjectEnv: its declared secrets and what secret() handed out are redacted too.
+    await quietly(() => o.hooks?.notifyScheduledFailure
+      ? o.hooks.notifyScheduledFailure(root, failure)
+      : notifyScheduledFailure(root, failure, { env: o.env }));
   }
   await maintain();
 }
@@ -714,6 +724,8 @@ async function runSteps(o: RunnerOptions): Promise<RunOutcome> {
     const leasedBy = new Map<string, string>();
     /** A scheduled run: steps the cost guard held (LARGE_REPROCESS), instead of failing them. */
     const heldByGuard = new Set<string>();
+    /** Ingests with allowFailure that failed with no good load to fall back on: their readers' skip says so. */
+    const nothingToUse = new Set<string>();
     /** A scheduled run: steps held as they started (holdAtStart), and why. */
     const heldAtStart = new Map<string, string>();
     const confirms = new ConfirmState();
@@ -742,7 +754,8 @@ async function runSteps(o: RunnerOptions): Promise<RunOutcome> {
       const steps = order.map((n) => results.get(n)).filter((r): r is StepResult => r !== undefined);
       const interrupted = runSignal.aborted && (croftError(runSignal.reason)?.code ?? "INTERRUPTED") === "INTERRUPTED";
       if (interrupted && !problems.some((p) => p.code === "INTERRUPTED")) problems.push({ ...(croftError(runSignal.reason) ?? interruptedError()).problem, runId });
-      const failed = steps.some((s) => s.status === "failed") || problems.some((p) => p.severity === "error" && p.code !== "CONFIRMATION_REQUIRED");
+      // An allowed failure (usingLastGood) is a warning: it does not fail the run.
+      const failed = steps.some((s) => s.status === "failed" && !s.usingLastGood) || problems.some((p) => p.severity === "error" && p.code !== "CONFIRMATION_REQUIRED");
       const status: RunStatus = interrupted ? "interrupted" : failed ? "failed" : "succeeded";
       // Server mode past its copy limit (D121): the copy is still refreshed, and every run that changed data says what it costs.
       if (o.project.config.serverMode.enabled && o.project.config.readCopy && steps.some((s) => s.status === "ok")) {
@@ -973,6 +986,43 @@ async function runSteps(o: RunnerOptions): Promise<RunOutcome> {
         }
       };
 
+      /** The warning of an ingest whose readers use its last good load, and its step's record of that. */
+      const usingLastGood = (step: PlannedStep, result: StepResult, error: Problem, loadedAt: string): void => {
+        const used = lastGoodAt(loadedAt, project.timezone, clock());
+        result.usingLastGood = used;
+        runs.setStepError(runId, step.asset, result.attempt, redactValue(jsonSafe({ ...error, details: { ...error.details, usingLastGood: { loadedAt: used.loadedAt } } }), env));
+        const warning = sourceFailed({ asset: step.asset, file: step.file, runId, error, used });
+        problems.push(warning);
+        const log = openLog(paths.stateDir, runId, step.asset, { redact: (t) => env.redact(t) });
+        log.write(`${warning.code}: ${warning.message}`);
+        log.close();
+      };
+
+      /** A step that failed with no attempt left: its error is the run's, unless the asset allows it (last-good.ts). */
+      const failedForGood = async (step: PlannedStep, result: StepResult, error: Problem): Promise<void> => {
+        results.set(step.asset, result);
+        // --from and --rebuild: what a person asked for did not happen, which a warning would understate.
+        const allowed = step.spec?.allowFailure === true && !step.rebuild && o.from === undefined && !runSignal.aborted && isSourceFailure(error);
+        if (!allowed) {
+          problems.push(error);
+          return;
+        }
+        let loadedAt: string | null;
+        try {
+          loadedAt = await lastGoodLoad(warehouse!, runs, step.asset);
+        } catch {
+          // Not known, so not allowed: the failure stands as it is.
+          problems.push(error);
+          return;
+        }
+        if (loadedAt === null) {
+          nothingToUse.add(step.asset);
+          problems.push(error);
+          return;
+        }
+        usingLastGood(step, result, error, loadedAt);
+      };
+
       const runStep = async (step: PlannedStep): Promise<void> => {
         const maxAttempts = step.retries + 1;
         for (let attempt = 1; ; attempt++) {
@@ -991,19 +1041,13 @@ async function runSteps(o: RunnerOptions): Promise<RunOutcome> {
           }
           const lockBusy = a.error.code === "DB_BUSY" || a.error.code === "DB_HELD_BY_OTHER_PROGRAM";
           const retry = attempt < maxAttempts && isRetryable(a.error) && !runSignal.aborted && !(lockBusy && o.noWait);
-          if (!retry) {
-            results.set(step.asset, a.result);
-            problems.push(a.error);
-            return;
-          }
+          if (!retry) return failedForGood(step, a.result, a.error);
           // A server's Retry-After (HTTP_ERROR details.retryAfterMs, §3a) is honored: never retry inside its window.
           // A wait longer than a run holds on for ends the step now, saying when the server allows the next try.
           const asked = retryAfterOf(a.error);
           if (asked !== null && asked > (o.retryWaitLimitMs ?? RETRY_WAIT_LIMIT_MS)) {
             a.result.nextRetryAt = new Date(Date.now() + asked).toISOString();
-            results.set(step.asset, a.result);
-            problems.push(a.error);
-            return;
+            return failedForGood(step, a.result, a.error);
           }
           const delay = Math.max(delays[Math.min(attempt - 1, delays.length - 1)] ?? 0, asked ?? 0);
           const nextRetryAt = new Date(Date.now() + delay).toISOString();
@@ -1068,6 +1112,12 @@ async function runSteps(o: RunnerOptions): Promise<RunOutcome> {
             : `held: run ${leasedBy.get(asset)} holds it; it stays due`;
           skipped(step, held);
           if (hp) problems.push({ ...hp, asset: hp.asset ?? asset, runId });
+          // A wait that follows an allowed failure: its readers still use the old data, and the run still says how old.
+          const last = step.hold === "retry_after" && step.spec?.allowFailure ? runs.latestStep(asset) : null;
+          const since = (last?.error?.details?.usingLastGood as { loadedAt?: unknown } | undefined)?.loadedAt;
+          if (last?.error && typeof since === "string") {
+            problems.push(sourceFailed({ asset, file: step.file, runId, error: last.error, used: lastGoodAt(since, project.timezone, clock()) }));
+          }
           // A known wait (D105) keeps the asset's table as it is, which is what its readers read anyway; every other
           // hold stops them, since the held code may change what they would read.
           return step.hold === "retry_after" ? null : `input ${asset} is ${held}`;
@@ -1101,7 +1151,10 @@ async function runSteps(o: RunnerOptions): Promise<RunOutcome> {
           free();
         }
         const r = results.get(asset);
-        if (!r || r.status === "failed") return `input ${asset} failed (${runId})`;
+        if (!r || (r.status === "failed" && !r.usingLastGood)) {
+          const why = nothingToUse.has(asset) ? `; ${asset} may fail, but no load of it has succeeded, so there is nothing to use` : "";
+          return `input ${asset} failed (${runId})${why}`;
+        }
         if (r.status === "skipped" && heldAtStart.has(asset)) return `input ${asset} is ${heldAtStart.get(asset)}`;
         if (r.status === "skipped" && heldByGuard.has(asset)) return `input ${asset} is held (LARGE_REPROCESS)`;
         if (r.status === "skipped") {

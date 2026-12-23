@@ -61,6 +61,7 @@ import { loadProject, type Project, warehouseExists } from "./root.ts";
 import { lexSql } from "../sql/lex.ts";
 import { parseSqlHeader } from "./sql-asset.ts";
 import { didYouMean } from "./suggest.ts";
+import { renameLastGood } from "../run/last-good.ts";
 
 /** A place in the project's code that names the old asset. */
 export interface RenameReference {
@@ -904,6 +905,7 @@ async function renameInWarehouse(w: DuckWarehouse, runs: RunsDb, plan: RenamePla
         const bk = await bookkeepingOf(tx);
         for (const [table, column] of STATE_MOVES) await bk.rekey(table, column, from, to);
         await bk.rekey("inputs", "input", from, to);
+        await renameLastGood(tx, from, to, clockNow().toISOString());
       }
       let rows: number | null = null;
       if (fromRel === "table" || toRel === "table") {
