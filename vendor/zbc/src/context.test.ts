@@ -1,5 +1,8 @@
 import { describe, expect, test } from 'bun:test'
 import {
+  assertCanStore,
+  canStoreInEnvironment,
+  canStoreSecret,
   createApplyContext,
   ensureApplyContext,
   resolveOutput,
@@ -15,7 +18,7 @@ import { z } from 'zod'
  *
  * These used to be seventeen copies (`ctx.secrets['X']` + a throw) and six
  * (`ctx.imports[from]?.[output]` + two throws), which is how they came to
- * disagree about what "absent" means — `!value` calls an empty string missing,
+ * disagree about what "absent" means: `!value` calls an empty string missing,
  * `=== undefined` does not, and both spellings shipped.
  */
 describe('secret', () => {
@@ -29,7 +32,7 @@ describe('secret', () => {
     expect(() => resolveSecret(secrets, 'NOPE')).toThrow(/"NOPE".*secrets\.yaml/)
   })
 
-  test('`field` names what wanted it — with an alias the two spellings differ', () => {
+  test('`field` names what wanted it; with an alias the two spellings differ', () => {
     expect(() =>
       resolveSecret(secrets, 'NOPE', { field: 'flySecrets entry "WALGIT_S3_ACCESS_KEY_ID"' }),
     ).toThrow(/WALGIT_S3_ACCESS_KEY_ID.*NOPE/)
@@ -75,16 +78,16 @@ describe('output', () => {
 
   test('a non-string output is not coerced, and the message says what it is instead', () => {
     // "doesn't emit it" sent the reader to the emitting module to add an output
-    // it already emits. The fix is at the READING end — `outputValue`.
+    // it already emits. The fix is at the READING end: `outputValue`.
     expect(() => resolveOutput({ from: 'n', output: 'count' }, { n: { count: 3 } }, 'f')).toThrow(
-      /f references output "count" on instance "n", which emits a number, not a string — read it with ctx\.outputValue/,
+      /f references output "count" on instance "n", which emits a number, not a string; read it with ctx\.outputValue/,
     )
   })
 })
 
 describe('outputValue', () => {
   // varnick's `client-account` emits `nameServers: string[]` annotated "Ticket
-  // 05 consumes this" — and could not hand it across an imports edge at all.
+  // 05 consumes this", and could not hand it across an imports edge at all.
   const imports = { acct: { nameServers: ['a.ns.example', 'b.ns.example'], zero: 0, none: null } }
 
   test('returns a non-string output whole', () => {
@@ -182,7 +185,7 @@ describe('ensureApplyContext', () => {
 })
 
 /**
- * The normalization is what lets the engine — and a module's own test — hand
+ * The normalization is what lets the engine, and a module's own test, hand
  * `apply` the three raw fields and have the body still find the two rules.
  * Asserted through `defineModule` rather than through `ensureApplyContext`,
  * because it is `defineModule` doing it that every module in core relies on.
@@ -254,5 +257,126 @@ describe('secret over a YAML-shaped record', () => {
     const secrets = { KEY: null } as unknown as Record<string, string>
     expect(resolveSecret(secrets, 'KEY', { allowBlank: true })).toBe('')
     expect(() => resolveSecret(secrets, 'KEY')).toThrow(/is empty/)
+  })
+})
+
+describe('storeSecret', () => {
+  const input = (over: Partial<Parameters<typeof createApplyContext>[0]> = {}) => ({
+    secrets: {} as Record<string, string>,
+    imports: {},
+    projectRoot: '/p',
+    ...over,
+  })
+
+  test('with no writer it refuses, and says where a secret may be stored', async () => {
+    const ctx = createApplyContext(input())
+    await expect(ctx.storeSecret('ACCESS_CLIENT_SECRET', 'v')).rejects.toThrow(/outside an action/)
+    await expect(ctx.storeSecret('ACCESS_CLIENT_SECRET', 'v')).rejects.toThrow(/zbc run/)
+  })
+
+  test('with a writer it writes, and the same run then reads the value back', async () => {
+    const written: Array<[string, string]> = []
+    const ctx = createApplyContext(
+      input({ storeSecret: async (key, value) => void written.push([key, value]) }),
+    )
+    await ctx.storeSecret('ACCESS_CLIENT_SECRET', 'shown-once')
+    expect(written).toEqual([['ACCESS_CLIENT_SECRET', 'shown-once']])
+    expect(ctx.secret('ACCESS_CLIENT_SECRET')).toBe('shown-once')
+  })
+
+  test('a key no secrets.yaml would hold, or no value, is refused before the writer is asked', async () => {
+    const written: string[] = []
+    const ctx = createApplyContext(input({ storeSecret: async (key) => void written.push(key) }))
+    await expect(ctx.storeSecret('has space', 'v')).rejects.toThrow(/not a secrets.yaml key/)
+    await expect(ctx.storeSecret('9LIVES', 'v')).rejects.toThrow(/not a secrets.yaml key/)
+    await expect(ctx.storeSecret('EMPTY', '')).rejects.toThrow(/no value/)
+    expect(written).toEqual([])
+  })
+
+  test('a write that fails leaves the run reading what it read before', async () => {
+    const ctx = createApplyContext(
+      input({
+        secrets: { K: 'old' },
+        storeSecret: async () => {
+          throw new Error('sops said no')
+        },
+      }),
+    )
+    await expect(ctx.storeSecret('K', 'new')).rejects.toThrow(/sops said no/)
+    expect(ctx.secret('K')).toBe('old')
+  })
+
+  test('a full context from before storeSecret gains one that refuses', async () => {
+    const { storeSecret: _, ...older } = createApplyContext(input())
+    const ctx = ensureApplyContext(older as never)
+    await expect(ctx.storeSecret('K', 'v')).rejects.toThrow(/outside an action/)
+  })
+})
+
+describe('a storeSecret that honours { environment } says so, and one that does not is caught', () => {
+  test('the engine’s own context is marked, and stores where it is told', async () => {
+    const calls: unknown[][] = []
+    const ctx = createApplyContext({
+      secrets: {},
+      imports: {},
+      storeSecret: async (...args: unknown[]) => void calls.push(args),
+    } as never)
+    expect(canStoreInEnvironment(ctx)).toBe(true)
+    // Unchanged by normalization: the mark survives it.
+    expect(canStoreInEnvironment(ensureApplyContext(ctx))).toBe(true)
+    await ctx.storeSecret('KEY', 'v', { environment: 'host' })
+    expect(calls).toEqual([['KEY', 'v', { environment: 'host' }]])
+  })
+
+  test('a context from an older CLI keeps the secret and says which environment it really went to', async () => {
+    const stored: Record<string, string> = {}
+    const full = createApplyContext({ secrets: {}, imports: {} } as never)
+    const old = ensureApplyContext({
+      ...full,
+      storeSecret: async (key: string, value: string) => {
+        stored[key] = value
+      },
+    })
+    expect(canStoreInEnvironment(old)).toBe(false)
+
+    await old.storeSecret('HERE', 'a')
+    expect(stored).toEqual({ HERE: 'a' })
+
+    await expect(old.storeSecret('THERE', 'b', { environment: 'host' })).rejects.toThrow(
+      /older than the engine[\s\S]*NOT in "host"/,
+    )
+    // Shown once by its provider, so it is not dropped.
+    expect(stored.THERE).toBe('b')
+  })
+
+  test('a context with no writer at all is not marked as able to store anywhere', () => {
+    // An apply under this engine, and an action under a CLI from before actions stored.
+    const apply = createApplyContext({ secrets: {}, imports: {} } as never)
+    const { storeSecret: _gone, ...before } = apply
+    const ancient = ensureApplyContext(before as never)
+
+    for (const ctx of [apply, ancient]) {
+      expect(canStoreSecret(ctx)).toBe(false)
+      expect(canStoreInEnvironment(ctx)).toBe(false)
+      expect(() => assertCanStore(ctx)).toThrow(/cannot store a secret[\s\S]*Nothing was created/)
+      expect(() => assertCanStore(ctx, 'host')).toThrow(/cannot store a secret/)
+    }
+  })
+
+  test('assertCanStore passes what can store, and names the environment an older CLI cannot reach', () => {
+    const now = createApplyContext({
+      secrets: {},
+      imports: {},
+      storeSecret: async () => {},
+    } as never)
+    expect(() => assertCanStore(now)).not.toThrow()
+    expect(() => assertCanStore(now, 'host')).not.toThrow()
+
+    const older = ensureApplyContext({ ...now, storeSecret: async (_k: string, _v: string) => {} })
+    expect(canStoreSecret(older)).toBe(true)
+    expect(() => assertCanStore(older)).not.toThrow()
+    expect(() => assertCanStore(older, 'host')).toThrow(
+      /host environment[\s\S]*Nothing was created/,
+    )
   })
 })

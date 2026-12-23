@@ -16,7 +16,7 @@ export const systemdUnitModule = defineModule({
   name: 'systemd-unit',
   configSchema: z.object({
     // e.g. "transcribe.service". Restricted to systemd-legal name
-    // characters — the name is interpolated into shell commands below, so
+    // characters: the name is interpolated into shell commands below, so
     // whitespace/metacharacters are config errors, not injection vectors.
     unit: z.string().regex(/^[A-Za-z0-9:@_.\\-]+$/, 'not a plain systemd unit name'),
     content: z.string(),
@@ -44,7 +44,7 @@ export const systemdUnitModule = defineModule({
     if (user) sh(`loginctl enable-linger "${os.userInfo().username}" || true`)
     if (config.enableNow) {
       // enable is idempotent (exit 0 when already enabled). Static units (no
-      // [Install] section) are the one legitimate failure to tolerate — a bad
+      // [Install] section) are the one legitimate failure to tolerate; a bad
       // unit name or broken content must surface here, not as a worse error
       // from the start below.
       try {

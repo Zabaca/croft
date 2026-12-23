@@ -4,12 +4,12 @@ import { z } from 'zod'
 import { defineModule } from '../../src/define-module'
 import { exec } from '../host-exec'
 
-// host-dir — a directory that exists because this repo says so.
+// host-dir: a directory that exists because this repo says so.
 //
 // **Why the existing modules are all the wrong one.** Every module here that
-// creates a directory creates a *specific kind* of thing —
+// creates a directory creates a *specific kind* of thing:
 // `incus-storage-pool` creates a pool, not a directory you asked for. `host-file` comes closest and is the
-// dangerous near-miss — it calls `mkdirSync(dirname(config.path))` only on the
+// dangerous near-miss: it calls `mkdirSync(dirname(config.path))` only on the
 // way to writing file **contents**, so declaring a database's directory through
 // it would make every apply overwrite the database. That is worse than no
 // declaration at all.
@@ -21,8 +21,8 @@ import { exec } from '../host-exec'
 // database are work state and are not machine configuration; the directory,
 // its mode and its owner are.
 //
-// **No `destroy`** — removing something stays a
-// human act — and sharper here than there. `apt-get remove` takes reverse
+// **No `destroy`**: removing something stays a
+// human act, and sharper here than there. `apt-get remove` takes reverse
 // dependencies with it; removing this directory deletes the only copy of the
 // store. A teardown path would be code nothing exercises until the day
 // it matters, and on that day it deletes the thing it was written to manage.
@@ -35,7 +35,7 @@ import { exec } from '../host-exec'
 //
 // **Two seams, because the machine has two shapes here.** Creating a directory
 // and setting its mode are filesystem calls against the absolute path the
-// config names, and a filesystem has temp directories — so those run for real
+// config names, and a filesystem has temp directories, so those run for real
 // in tests, the way `host-symlink` does. Ownership is the
 // half a test cannot duplicate: a non-root process cannot chown to another
 // user, so there is no temp-directory equivalent. That half goes through
@@ -52,7 +52,7 @@ export type DirPlan =
  * A directory's permission bits, in the four-digit octal a declaration spells.
  *
  * Setuid, setgid and the sticky bit are masked off. This module does not manage
- * them — `mkdirSync` cannot even set them — so including them would make an
+ * them (`mkdirSync` cannot even set them), so including them would make an
  * apply report a drift on a directory it will never converge.
  */
 export const modeOf = (path: string): string =>
@@ -70,7 +70,7 @@ export const modeOf = (path: string): string =>
  * - **A symlink at the path.** This is the one worth the check.
  *   `mkdirSync(…, { recursive: true })` no-ops on a link to a directory and
  *   `chmodSync` follows it, so an apply would report a converged directory
- *   having modified one somewhere else that this repo does not declare — and
+ *   having modified one somewhere else that this repo does not declare, and
  *   the store would then be written through a pointer nobody declared. It is
  *   the same defect `host-symlink`'s header describes in the other direction,
  *   where `readFileSync` follows a link and reports `unchanged` having
@@ -86,14 +86,14 @@ export const dirPlan = (path: string, mode: string): DirPlan => {
 
   if (entry.isSymbolicLink()) {
     throw new Error(
-      `${path} is a symlink, not a directory — refusing to converge whatever it points at, ` +
+      `${path} is a symlink, not a directory: refusing to converge whatever it points at, ` +
         'which every check here would pass while the declared path stayed a pointer',
     )
   }
 
   if (!entry.isDirectory()) {
     throw new Error(
-      `${path} is a regular file, not a directory — ` +
+      `${path} is a regular file, not a directory: ` +
         'refusing to replace something this repo does not declare',
     )
   }
@@ -117,8 +117,8 @@ export const renderOwnerQuery = (path: string): string => `stat -c '%U:%G' ${pat
  *
  * Through `sudo`, matching the vm, systemd-unit and incus-storage-pool
  * convention on this host (passwordless sudo is set up
- * deliberately). Without it the one state a chown exists to fix — a directory
- * left owned by root, by a `mkdir` under sudo or by a restore — is the one
+ * deliberately). Without it the one state a chown exists to fix (a directory
+ * left owned by root, by a `mkdir` under sudo or by a restore) is the one
  * state it cannot fix.
  */
 export const renderChownCommand = (owner: string, path: string): string =>
@@ -130,16 +130,16 @@ export const hostDirModule = defineModule({
     path: z
       .string()
       // Absolute, because a relative one is resolved against whatever cwd the
-      // apply ran in — and an apply that creates the store's directory inside a
+      // apply ran in, and an apply that creates the store's directory inside a
       // worktree succeeds, reports a change, and leaves the real path
       // untouched.
       .refine(isAbsolute, 'a directory path must be absolute')
       // Interpolated into `stat` and `chown`, so anything outside this set is
-      // an injection seam rather than a typo — the same reason every module
+      // an injection seam rather than a typo, the same reason every module
       // here that interpolates config into a command validates it first.
       .refine(
         (path) => /^[A-Za-z0-9/._-]+$/.test(path),
-        'a directory path is interpolated into a shell command, so it may hold only [A-Za-z0-9/._-] — refusing shell characters',
+        'a directory path is interpolated into a shell command, so it may hold only [A-Za-z0-9/._-]: refusing shell characters',
       ),
     // `user:group`, the form `chown` takes and `stat -c '%U:%G'` returns.
     owner: z.string().regex(/^[a-z_][a-z0-9_-]*:[a-z_][a-z0-9_-]*$/, 'owner must be user:group'),
@@ -179,7 +179,7 @@ export const hostDirModule = defineModule({
       throw new Error(`${config.path} did not converge to ${config.mode}: ${JSON.stringify(after)}`)
     }
 
-    // Owner last, and asked for before it is set — the query is what makes a
+    // Owner last, and asked for before it is set: the query is what makes a
     // no-op a measurement rather than an assumption, and it is what keeps a
     // second apply from shelling out at all.
     const owner = exec(renderOwnerQuery(config.path)).trim()

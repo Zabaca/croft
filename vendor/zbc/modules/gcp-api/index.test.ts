@@ -40,7 +40,7 @@ test('a key whose newlines are escaped is unescaped, and the result signs', () =
     scope: 'https://www.googleapis.com/auth/cloud-platform',
     aud: 'https://oauth2.googleapis.com/token',
     iat: 100,
-    // Google rejects — rather than clamps — anything past one hour.
+    // Google rejects, rather than clamps, anything past one hour.
     exp: 3700,
   })
   const verified = createVerify('RSA-SHA256')

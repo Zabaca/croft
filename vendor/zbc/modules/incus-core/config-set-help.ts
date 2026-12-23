@@ -4,7 +4,7 @@
  * Not production code that runs during an apply: this is the anchor two
  * modules' tests share. It lives beside the transcript, in `incus-core`,
  * because more than one module renders a `config set` and they need
- * the same answer to the same question — and a second copy of the question is
+ * the same answer to the same question, and a second copy of the question is
  * how the two renderers would come to disagree with the binary separately.
  *
  * The transcript is `incus config set --help` captured verbatim from incus
@@ -26,7 +26,7 @@ export const readConfigSetHelp = (): string => fs.readFileSync(CONFIG_SET_HELP_P
  * Both are located by the prose around them rather than by line number, and
  * both throw when absent. A parser that returned `undefined` for a form it
  * could not find would make every assertion downstream vacuous on the day incus
- * rewords a heading — which is the one day this file most needs to fail.
+ * rewords a heading, which is the one day this file most needs to fail.
  */
 export function parseConfigSetForms(help: string): {
   documented: string
@@ -57,7 +57,7 @@ export function parseConfigSetForms(help: string): {
  *
  * A separate question from `parseConfigSetForms`, and the distinction is the
  * reason this exists. Both `Usage:` specs carry `[<remote>:][<instance>]`, so
- * neither says anything about the call that names no instance at all — and
+ * neither says anything about the call that names no instance at all, and
  * `incus config set <a> <b>` with two argv words and no `=` is not an instance
  * set but a *server* one. The Examples section is where the help states that
  * call in full, so it is the only part of the transcript that answers the
@@ -99,7 +99,7 @@ export function formShape(spec: string): ConfigArgForm {
 }
 
 /**
- * The shape of a rendered call's config arguments — everything after the
+ * The shape of a rendered call's config arguments: everything after the
  * subcommand and, where there is one, the instance reference.
  *
  * The same rule both guards apply, so a renderer cannot satisfy one and fail

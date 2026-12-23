@@ -5,5 +5,5 @@
   "files": [{ "path": "index.ts" }],
   "dependencies": {},
   "secrets": [],
-  "instructions": "The library `vm-provision` and `remote-provision` import as `../provision-core`. Pure — no exec, no filesystem — so it needs nothing installed and nothing substituted in a test."
+  "instructions": "The library `vm-provision` and `remote-provision` import as `../provision-core`. Pure (no exec, no filesystem), so it needs nothing installed and nothing substituted in a test."
 }
