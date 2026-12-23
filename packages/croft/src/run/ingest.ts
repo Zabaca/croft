@@ -54,6 +54,7 @@ import { type MonotoneTracker, monotoneTracker, PartialCommitFailed, stageInPart
 import { type KnownName, type StageManifestFile, writeStage } from "../load/stage.ts";
 import type { KnownColumn } from "../load/types.ts";
 import { writeBatch, type WriteResult } from "../load/write.ts";
+import { runResources } from "../project/root.ts";
 import { cursorTypeOfPin, trimStack } from "../project/ts-asset.ts";
 import { type ExtractInfo, isoMicros, readStoredColumns } from "../safety/guards.ts";
 import { plannedTrashPath, trashFailed, trashTable, type TrashEntry } from "../safety/trash.ts";
@@ -614,7 +615,7 @@ export async function runIngest(i: IngestInput): Promise<IngestOutcome> {
   const http = trackedHttp(createHttp({
     ...i.http, signal, redact: (t) => i.env.redact(t), log: (line) => log.write(line), ...(i.budget ? { budget: i.budget } : {}),
   }), progress, (t) => i.env.redact(t));
-  const own = new OwnTableQuery({ warehouse, asset, dir: stageDir, stateDir, timezone: project.timezone, signal, ...(fresh ? { absent: true } : {}) });
+  const own = new OwnTableQuery({ warehouse, asset, dir: stageDir, stateDir, timezone: project.timezone, signal, resources: runResources(project.config), ...(fresh ? { absent: true } : {}) });
   let manifest: Awaited<ReturnType<typeof writeStage>> | null = null;
   let files: FileExtract | null = null;
   // rows() and map() print to the step log (redacted), never to croft's stdout (core/output.ts); a callback
@@ -695,7 +696,9 @@ export async function runIngest(i: IngestInput): Promise<IngestOutcome> {
         return {
           manifest: null,
           files: await extractFiles({
-            asset, config: config as FileIngest, root: project.root, stateDir, runId, known: state.files, http, signal,
+            asset, config: config as FileIngest, root: project.root, stateDir, runId, http, signal, resources: runResources(project.config),
+            // A table with no column, though the asset declares some (D207): unchanged files are read again, so it gains them.
+            known: state.known.length === 0 && Object.keys(spec.pins).length > 0 ? [] : state.files,
             log: (...args: unknown[]) => log.log(...args),
             // The stored columns are the asset's header decision for later CSV files (§3b), and the stored
             // spellings for staged rows.

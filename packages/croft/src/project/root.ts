@@ -48,6 +48,9 @@ export interface HttpConfig {
   /** By host as ctx.http sees it in a URL ("api.example.com", or "127.0.0.1:8080" with a port), lower case. */
   budgets: Record<string, HostBudget>;
 }
+/** DuckDB's limits while croft builds (`run` in croft.json): `croft run`, `croft preview` and a lake's maintenance.
+ *  Null: DuckDB's own default. croft serve has limits of its own (db/connect.ts serveResources). */
+export interface RunConfig { memoryLimit: string | null; threads: number | null }
 export interface CroftConfig {
   database: string;                  // as written: relative to the root, or absolute after relocation
   timezone: string;
@@ -62,6 +65,7 @@ export interface CroftConfig {
   idleLake: LakeConfig | null;
   notify: NotifyConfig;
   concurrency: number;               // parallel extractions in one run
+  run: RunConfig;
   http: HttpConfig;
   serve: ServeConfig;
   stateDir: string | null;           // set when .croft/ was relocated off a synced folder
@@ -120,6 +124,8 @@ export const CONFIG_KEYS: { key: string; type: string; default: string; descript
   { key: "notify.desktop", type: "boolean", default: "true", description: "desktop notification when a scheduled run fails" },
   { key: "notify.webhook", type: "string | null", default: "null", description: "http(s) URL that receives the failure envelope of a scheduled run" },
   { key: "concurrency", type: "integer", default: String(DEFAULTS.concurrency), description: "extractions that run at the same time in one run (1-64)" },
+  { key: "run.memoryLimit", type: "string", default: "(DuckDB's own: 80% of the machine's memory)", description: "DuckDB's memory_limit for croft run, croft preview and a lake's maintenance, e.g. \"2GB\" or \"512MiB\"; set it when runs are killed for memory, as in a container. It bounds each DuckDB instance, not the whole process: besides the warehouse's, a step that reads through ctx.query or newRows(), or reads CSV or Parquet files, has a private one of its own, and Bun and asset code need memory too" },
+  { key: "run.threads", type: "integer", default: "(DuckDB's own: one per core)", description: "DuckDB's threads for the same commands (1-1024); fewer threads need less memory" },
   { key: "http.budgets", type: "object", default: "{}", description: "requests ctx.http may send to each host across runs and previews, e.g. {\"api.example.com\": {\"perHour\": 50, \"perDay\": 125}} (perMinute, perHour, perDay)" },
   { key: "serve.port", type: "integer", default: String(DEFAULTS.serve.port), description: "read server port" },
   { key: "serve.host", type: "string", default: `"${DEFAULTS.serve.host}"`, description: "read server address; anything but loopback must sit behind HTTPS" },
@@ -133,7 +139,11 @@ export const CONFIG_KEYS: { key: string; type: string; default: string; descript
   { key: "secretsFrom.command", type: "string[]", default: "null", description: "a command, run from the project folder without a shell, that prints the secrets the shell and .env lack as KEY=value lines, e.g. [\"sops\", \"-d\", \"--output-type\", \"dotenv\", \"secrets.enc.yaml\"] (croft docs secrets)" },
 ];
 
-const TOP_KEYS = ["$schema", "database", "timezone", "readCopy", "serverMode", "lake", "notify", "concurrency", "http", "serve", "stateDir", "secretsFrom"];
+const TOP_KEYS = ["$schema", "database", "timezone", "readCopy", "serverMode", "lake", "notify", "concurrency", "run", "http", "serve", "stateDir", "secretsFrom"];
+const RUN_KEYS = ["memoryLimit", "threads"];
+/** A size as DuckDB reads one, above zero: a number and KB, MB, GB, TB (1000^i) or KiB, MiB, GiB, TiB (1024^i). No
+ *  percentage: DuckDB 2.0 takes "80%" for 100 bytes. */
+const MEMORY_SIZE = /^(?=[0-9.]*[1-9])[0-9]+(\.[0-9]+)? ?[KkMmGgTt][Ii]?[Bb]$/;
 const SERVER_MODE_KEYS = ["enabled", "acceptFullCopyCost", "quackHost", "quackPort", "quackPlaintextOnNetwork", "quackMaxConcurrent"];
 /** A shared table is an asset's table: the asset naming rule (project/discover.ts NAME_PATTERN). */
 const SHARED_TABLE = /^[a-z][a-z0-9_]*$/;
@@ -284,6 +294,17 @@ export function validateConfig(raw: unknown, locate: Locate = () => undefined, p
 
   const readCopy = bool(raw, "readCopy", "readCopy", DEFAULTS.readCopy);
   const concurrency = int(raw, "concurrency", "concurrency", DEFAULTS.concurrency, 1, 64);
+
+  // run: DuckDB's limits for what builds (D208). Unset stays unset, so DuckDB keeps its own default.
+  const rc = obj("run", "run");
+  unknownKeys(rc, RUN_KEYS, "run");
+  const run: RunConfig = { memoryLimit: null, threads: null };
+  if (rc.memoryLimit !== undefined) {
+    if (typeof rc.memoryLimit === "string" && MEMORY_SIZE.test(rc.memoryLimit)) run.memoryLimit = rc.memoryLimit;
+    else add("run.memoryLimit", `"run.memoryLimit" must be a size with its unit, like "2GB" or "512MiB"; found ${show(rc.memoryLimit)}`,
+      `set "run.memoryLimit" to a number and KB, MB, GB, TB, KiB, MiB, GiB or TiB in double quotes, or remove it`);
+  }
+  if (rc.threads !== undefined) run.threads = int(rc, "run.threads", "threads", 4, 1, 1024);
 
   // serverMode (D119): off unless the project turns it on, and turning it on turns the read copy on.
   const sm = obj("serverMode", "serverMode");
@@ -437,7 +458,7 @@ export function validateConfig(raw: unknown, locate: Locate = () => undefined, p
   }
 
   if (issues.length) return { ok: false, issues };
-  return { ok: true, config: { database, timezone, readCopy: readCopy || (serverMode.enabled && !lake), serverMode, lake, idleLake, notify: { desktop, webhook }, concurrency, http: { budgets }, serve, stateDir, secretsFrom } };
+  return { ok: true, config: { database, timezone, readCopy: readCopy || (serverMode.enabled && !lake), serverMode, lake, idleLake, notify: { desktop, webhook }, concurrency, run, http: { budgets }, serve, stateDir, secretsFrom } };
 }
 
 /**
@@ -548,6 +569,13 @@ export interface ProjectPaths {
   assetsDir: string;
   libDir: string;
   envFile: string;
+}
+
+/** croft.json's `run` limits as openWarehouse() and openMemory() take them; nothing for an unset one, which leaves
+ *  DuckDB's default. Every command that builds passes them (D208). */
+export function runResources(config: CroftConfig): { memoryLimit?: string; threads?: number } {
+  const { memoryLimit, threads } = config.run;
+  return { ...(memoryLimit === null ? {} : { memoryLimit }), ...(threads === null ? {} : { threads }) };
 }
 
 export interface Project {

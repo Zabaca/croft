@@ -70,7 +70,7 @@ import { newRunId, RunsDb } from "../history/runs-db.ts";
 import { requestBudget } from "../http/budget.ts";
 import { isReservedColumn, normalizeType, quoteIdent, quoteLiteral } from "../load/evolve.ts";
 import { type ProjectEnv, secretsCommandHash } from "../project/env.ts";
-import { type Project, warehouseExists } from "../project/root.ts";
+import { type Project, runResources, warehouseExists } from "../project/root.ts";
 import { generateInputTypes } from "../project/types-gen.ts";
 import { isoMicros, wouldShrink } from "../safety/guards.ts";
 import { windowOf } from "./dry-run.ts";
@@ -211,7 +211,7 @@ export async function runPreview(i: PreviewInput): Promise<PreviewOutcome> {
   const dir = previewDirectory(stateDir);
   const pdb = openWarehouse({
     path: previewDatabasePath(stateDir), mode: "read_write", writeIntent: false, register: false, label: "the preview database",
-    timezone: tz, root: project.root, stateDir, isTTY: i.interactive === true,
+    timezone: tz, root: project.root, stateDir, ...runResources(project.config), isTTY: i.interactive === true,
     // Lock waits: 60 s on a terminal, 90 s off it (§5 "Default waits"), for writes too.
     waits: { ttyWriteMs: 60_000 },
     ...(i.onWait ? { onWait: (h: LockHolder, ms: number) => i.onWait!(h, ms, "the preview database") } : {}),
@@ -219,7 +219,7 @@ export async function runPreview(i: PreviewInput): Promise<PreviewOutcome> {
   const live = warehouseExists(project)
     ? openWarehouse({
       path: project.paths.database, mode: "read_only", timezone: tz, root: project.root, stateDir, isTTY: i.interactive === true,
-      ...lakeOption(project, env),
+      ...lakeOption(project, env), ...runResources(project.config),
       ...(i.onWait ? { onWait: (h: LockHolder, ms: number) => i.onWait!(h, ms, "the warehouse") } : {}),
       ...(i.lookupHolder ? { lookupHolder: i.lookupHolder } : {}),
     })

@@ -72,6 +72,8 @@ export interface OwnTableOptions {
   dir: string;
   stateDir: string;
   timezone: string;
+  /** croft.json's `run` limits, for the private DuckDB ctx.query runs in (project/root.ts runResources). */
+  resources?: { memoryLimit?: string; threads?: number };
   /** The step's signal: Ctrl-C ends the wait for the snapshot's read lease. */
   signal?: AbortSignal;
   /** --rebuild: the step builds the table from scratch, so ctx.query sees none of its own, as on a first load (its
@@ -123,7 +125,7 @@ export class OwnTableQuery {
     }
     this.#init ??= (async () => {
       const snap: SnapshotResult = this.o.absent ? { path: null, columns: [] } : await snapshotTable(this.o.warehouse, this.o.asset, this.o.dir, this.o.signal);
-      const db = await openMemory({ timezone: this.o.timezone, stateDir: this.o.stateDir });
+      const db = await openMemory({ timezone: this.o.timezone, stateDir: this.o.stateDir, ...this.o.resources });
       this.#db = db;
       const conn = await db.connect();
       if (snap.path) await conn.run(snapshotViewSql(this.o.asset, snap.path, snap.columns));

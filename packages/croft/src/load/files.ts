@@ -58,7 +58,7 @@ import { ensureState } from "../db/state.ts";
 import { LeaseSql } from "../db/warehouse.ts";
 import { excerpt, parseRetryAfter } from "../http/http.ts";
 import type { FileFormat, FileIngest, Http, HttpInit, HttpResponse, Row } from "../types.ts";
-import { buildTypedBatch, castExpr, lossExpr, realColumns, typedTableName, type TypedBatchResult } from "./cast.ts";
+import { buildTypedBatch, castExpr, declaredOnly, lossExpr, realColumns, typedTableName, type TypedBatchResult } from "./cast.ts";
 import { classify, classifyCsv, ident, sqlString, stageRaw } from "./classify.ts";
 import { RESERVED, type TypedBatch } from "./contract.ts";
 import { currentDatabase, isReservedColumn, normalizeType, readTableSchema, tableRef, tempRef } from "./evolve.ts";
@@ -129,6 +129,8 @@ export interface ExtractFilesInput {
   knownColumns?: readonly KnownName[];
   /** Project time zone for the private in-memory DuckDB (default UTC; nothing it reads depends on it). */
   timezone?: string;
+  /** croft.json's `run` limits, for that DuckDB (project/root.ts runResources). */
+  resources?: { memoryLimit?: string; threads?: number };
 }
 
 export interface FileExtract {
@@ -380,7 +382,7 @@ export async function extractFiles(input: ExtractFilesInput): Promise<FileExtrac
   try {
     let db: Sql | null = null;
     if (needsDb && read.length > 0) {
-      mem = await openMemory({ timezone: input.timezone ?? "UTC", stateDir });
+      mem = await openMemory({ timezone: input.timezone ?? "UTC", stateDir, ...input.resources });
       db = new LeaseSql(await mem.connect(), { mode: "ts", timezone: input.timezone ?? "UTC" }, null);
     }
 
@@ -1552,7 +1554,9 @@ async function typeRaw(tx: Sql, raw: RawRelation, o: TypeRawOptions): Promise<{ 
   });
 
   const pins = normalizePins(o.pins as Record<string, string | Pin> | undefined);
-  const plan = evolve(known, incoming, pins, { lake: await inLake(tx) });
+  const lake = await inLake(tx);
+  const plan = evolve(known, incoming, pins, { lake });
+  if (raw.rows === 0 || known.length === 0) plan.push(...declaredOnly(plan, pins, { lake }));
   const colOf = new Map(raw.columns.map((c) => [c.name.toLowerCase(), c]));
   const col = (d: ColumnDecision) => colOf.get(d.column.toLowerCase());
   const incomingOf = new Map(incoming.map((c) => [c.name.toLowerCase(), c]));

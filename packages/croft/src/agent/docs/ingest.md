@@ -231,6 +231,7 @@ retries, timeout (no-progress timeout, default "10m"), csv: { header, delimiter,
 (rules every load must pass, such as ["not_null(email)", "amount >= 0"]) and warnings (the same rules, reported
 without blocking); croft docs checks. A failing check writes nothing: the table keeps its previous rows and the
 cursor does not move.
+A load with no rows still makes the columns that columns declares, so SQL can select them from the start.
 
 ## Changing an ingest that has data
 

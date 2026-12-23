@@ -370,6 +370,8 @@ export interface StageManifestFile extends StageManifest {
   capped: boolean;
   /** UNSAFE_INTEGER, name collisions. */
   warnings: Problem[];
+  /** The longest row in the parts, in bytes (classify.ts stageRaw sizes its reader by it). */
+  maxRowBytes?: number;
 }
 
 interface Unsafe { count: number; row: number; path: string; value: number }
@@ -379,6 +381,8 @@ class PartWriter {
   readonly parts: { path: string; rows: number }[] = [];
   private fh: FileHandle | null = null;
   private buf = "";
+  /** The longest line written, in bytes: what DuckDB must be able to buffer to read the parts back (classify.ts). */
+  maxRowBytes = 0;
 
   constructor(private readonly dir: string, private readonly partRows: number) {}
 
@@ -391,6 +395,8 @@ class PartWriter {
     const part = this.parts.at(-1)!;
     this.buf += line;
     part.rows++;
+    // UTF-8 takes at most 3 bytes a UTF-16 unit, so only a line that could be the longest is measured.
+    if (line.length * 3 > this.maxRowBytes) this.maxRowBytes = Math.max(this.maxRowBytes, Buffer.byteLength(line));
     if (this.buf.length >= FLUSH_BYTES) await this.flush();
     if (part.rows >= this.partRows) await this.close();
   }
@@ -537,7 +543,7 @@ export async function writeStage(o: StageOptions): Promise<StageManifestFile> {
     }));
   }
   const manifest: StageManifestFile = {
-    runId: o.runId, asset: o.asset, parts: out.parts, topLevelKeys: namer.columns.map((c) => c.name), rows,
+    runId: o.runId, asset: o.asset, parts: out.parts, topLevelKeys: namer.columns.map((c) => c.name), rows, maxRowBytes: out.maxRowBytes,
     ...(o.sinceUsed !== undefined ? { sinceUsed: o.sinceUsed } : {}),
     complete: true, columns: namer.columns, hasFile, capped, warnings,
   };

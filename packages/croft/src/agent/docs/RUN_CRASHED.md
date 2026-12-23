@@ -9,5 +9,7 @@ commits, so no data is skipped. Parts a long first load had committed, or chunks
 committed, are kept. retryable is true.
 
 What to do: run the asset again: croft run <asset>. It continues from what was committed. If it crashes again,
-croft logs <asset> shows its last output; a process killed for memory needs smaller pages or batches in the asset
-code. A scheduled run that did not start runs again by itself after a wait; croft logs --runs lists the attempts.
+croft logs <asset> shows its last output. A process killed for memory, as in a container, needs a bound on DuckDB
+("run": {"memoryLimit": "2GB", "threads": 2} in croft.json, below the machine's limit; croft docs config) or smaller
+pages or batches in the asset code. A scheduled run that did not start runs again by itself after a wait; croft logs
+--runs lists the attempts.

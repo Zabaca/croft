@@ -20,10 +20,10 @@ import { classify, ident, kindExpr, sqlString, stageRaw } from "./classify.ts";
 // evolve.ts owns type spelling: ColumnPlan.existing/target, the real table's types and _croft.columns.type
 // must compare equal (TIMETZ, BIGINT[], DECIMAL(p,s)).
 import { normalizeType } from "./evolve.ts";
-import type { StagedColumn } from "./stage.ts";
+import { cleanColumnName, type StagedColumn } from "./stage.ts";
 import {
   type ColumnDecision, decimalParts, describeKinds, evolve, type IncomingColumn, jsKey, type KnownColumn, newColumnType,
-  normalizePins, type Pin, RE, typeFamily,
+  normalizePins, type Pin, planColumn, RE, typeFamily,
 } from "./types.ts";
 
 export const typedTableName = (asset: string): string => `_croft_typed_${asset}`;
@@ -198,7 +198,9 @@ export async function buildTypedBatch(tx: Sql, o: BuildTypedBatchOptions): Promi
 
   // 3c: plan.
   const pins = normalizePins(o.pins as Record<string, string | Pin> | undefined);
-  const plan = evolve(known, incoming, pins, { lake: await inLake(tx) });
+  const lake = await inLake(tx);
+  const plan = evolve(known, incoming, pins, { lake });
+  if (raw.rows === 0 || known.length === 0) plan.push(...declaredOnly(plan, pins, { lake }));
   const byName = new Map(incoming.map((c) => [c.name, c]));
 
   if ((o.source ?? "json") === "json") {
@@ -286,6 +288,27 @@ export async function buildTypedBatch(tx: Sql, o: BuildTypedBatchOptions): Promi
 }
 
 // ---------------------------------------------------------------------------------------------------------
+
+/**
+ * The columns the asset declares (`columns:`) that neither the table nor the batch has. A load with no rows, and a table
+ * with no column yet, take them: rows would have brought their columns, so without this an ingest that found nothing made
+ * a table with none, and SQL that names them failed (D207). A table that has columns and a load that has rows leave a
+ * declared column no row carries out, as before. Each is named as a row's field of that name would be (§7 "Column names").
+ */
+export function declaredOnly(plan: readonly ColumnDecision[], pins: Record<string, Pin>, o: { lake?: boolean } = {}): ColumnDecision[] {
+  const taken = new Set(plan.map((d) => d.column.toLowerCase()));
+  const sources = new Set(plan.map((d) => d.sourceName));
+  const out: ColumnDecision[] = [];
+  Object.entries(pins).forEach(([key, pin], i) => {
+    // croft's own columns are never declared.
+    if (RESERVED_COLUMNS.has(key.toLowerCase()) || sources.has(key) || taken.has(key.toLowerCase())) return;
+    const name = cleanColumnName(key, i + 1);
+    if (taken.has(name.toLowerCase())) return;
+    taken.add(name.toLowerCase());
+    out.push({ ...planColumn(undefined, { name, sourceName: key, counts: {} }, pin, o), present: false });
+  });
+  return out;
+}
 
 function hasValues(c: IncomingColumn | undefined): boolean {
   return c !== undefined && Object.entries(c.counts).some(([k, n]) => k !== "null" && (n ?? 0) > 0);
