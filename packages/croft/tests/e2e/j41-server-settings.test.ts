@@ -8,7 +8,7 @@
 //      delete the other's files; a creation that failed is tried again; a move refuses a used folder before it starts; a lake
 //      without its marker gets it from a maintenance pass; a key that may not list is told so.
 import { afterAll, describe, expect, test } from "bun:test";
-import { existsSync, mkdirSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readdirSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { lakeRigReady } from "../../src/db/lake-testkit.ts";
 import { cleanupAll, fileOnly, initProject, LAKE, lakeRig, type Project, show, tempDir } from "./harness.ts";
@@ -71,6 +71,28 @@ describe("journey 41: settings per machine", () => {
     const line = doctor.json.data.checks.find((c: { id: string }) => c.id === "config");
     expect(line.text).toContain("croft.json with croft.server.json over it (CROFT_ENV=server)");
     expect(line.details).toEqual({ settings: { env: "server", file: "croft.server.json" } });
+  }, 120_000);
+
+  // A croft.json that 0.5.2 accepted goes on running, warned; moving the folder and then the line keeps its history.
+  test("a state folder croft uses itself is warned about, and can be moved without losing the history", async () => {
+    const p = await builtProject();
+    const config = JSON.parse(p.read("croft.json"));
+    p.write("croft.json", JSON.stringify({ ...config, stateDir: ".croft/logs" }));
+    const codes = (r: Awaited<ReturnType<Project["json"]>>) => ((r.json as { problems?: { code: string }[] }).problems ?? []).map((x) => x.code);
+
+    const ran = await p.json(["run"]);
+    expect(ran.code).toBe(0);
+    expect(codes(ran)).toContain("STATE_DIR_RESERVED");
+    expect(codes(await p.json(["status"]))).toContain("STATE_DIR_RESERVED");
+    const doctor = await p.json(["doctor"]);
+    expect(doctor.json.data.checks.find((c: { id: string }) => c.id === "config.stateDir")).toMatchObject({ status: "warn" });
+
+    mkdirSync(join(p.root, ".croft/env"), { recursive: true });
+    renameSync(join(p.root, ".croft/logs"), join(p.root, ".croft/env/default"));
+    p.write("croft.json", JSON.stringify({ ...config, stateDir: ".croft/env/default" }));
+    const moved = await p.json(["status"]);
+    expect(codes(moved)).not.toContain("STATE_DIR_RESERVED");
+    expect(moved.json.data.assets.find((a: { asset: string }) => a.asset === "built").status).not.toBe("never_run");
   }, 120_000);
 
   test("what is refused under CROFT_ENV", async () => {

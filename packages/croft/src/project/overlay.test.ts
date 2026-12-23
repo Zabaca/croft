@@ -3,10 +3,10 @@
 import { afterEach, describe, expect, test } from "bun:test";
 import { existsSync, mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
 import { CroftError } from "../core/errors.ts";
 import { ProjectEnv } from "./env.ts";
-import { configProblems, type ConfigIssue, hasLake, loadProject, parseConfig, type CroftConfig } from "./root.ts";
+import { configProblems, type ConfigIssue, hasLake, loadProject, parseConfig, stateDirProblem, type CroftConfig } from "./root.ts";
 
 const made: string[] = [];
 afterEach(() => { for (const d of made.splice(0)) rmSync(d, { recursive: true, force: true }); });
@@ -249,12 +249,35 @@ describe("a state folder is never in a folder croft uses for something else", ()
     expect(loadProject({ root, env: { CROFT_ENV: "preview" } }).paths.stateDir).toBe(join(root, ".croft/env/preview"));
   });
 
-  test("in croft.json or in the file over it", () => {
-    for (const stateDir of [".croft/preview", "./.croft/Trash/", ".croft/staging/server", ".croft/logs", ".croft/types"]) {
-      expect(uses(project({ timezone: "UTC", stateDir }), {}).file).toBe("croft.json");
-      expect(uses(project({ timezone: "UTC" }, { stateDir }), SERVER).file).toBe("croft.server.json");
+  const RESERVED = [".croft/preview", "./.croft/Trash/", ".croft/staging/server", ".croft/logs", ".croft/types"];
+
+  test("in the file over croft.json it is refused, and the hint says to move what is there first", () => {
+    for (const stateDir of RESERVED) {
+      const problem = uses(project({ timezone: "UTC" }, { stateDir }), SERVER);
+      expect(problem.file).toBe("croft.server.json");
+      expect(problem.hint).toContain("moves it first");
     }
     expect(load({ timezone: "UTC" }, { stateDir: ".croft/previews" }).stateDir).toBe(".croft/previews");
+  });
+
+  // 0.5.2 accepted it, so a job that runs that way today goes on running.
+  test("in croft.json alone it loads, with a warning that says to move the folder before changing the line", () => {
+    for (const stateDir of RESERVED) {
+      const p = loadProject({ root: project({ timezone: "UTC", stateDir }), env: {} });
+      expect(p.paths.stateDir).toBe(resolve(p.root, stateDir));
+      const warning = stateDirProblem(p)!;
+      expect(warning).toMatchObject({ code: "STATE_DIR_RESERVED", severity: "warning", file: "croft.json" });
+      expect(warning.hint).toStartWith("move the folder first");
+    }
+    for (const stateDir of [undefined, ".croft", ".croft/previews", ".croft/env/preview", "state/logs"]) {
+      expect(stateDirProblem(loadProject({ root: project({ timezone: "UTC", stateDir }), env: {} }))).toBeNull();
+    }
+  });
+
+  test("a file over such a croft.json is not refused for it, and is offered a folder outside it", () => {
+    const base = { timezone: "UTC", stateDir: ".croft/preview" };
+    expect(load(base, { concurrency: 2 }).stateDir).toBe(".croft/preview");
+    expect(refused(project(base, { database: "other.duckdb" })).error.problem.hint).toContain('"stateDir": ".croft/env/server"');
   });
 
   test("nor in one of the folder croft.json moved its state to, whether or not the warehouse differs", () => {
