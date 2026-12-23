@@ -76,7 +76,7 @@ select is not listed. Check CROFT_OLD_SOURCES before publishing what must not be
 ### What it is handed
 
 Not croft's environment. It gets what a program needs to run (PATH, HOME, USER, SHELL, the locale, TZ, TMPDIR, the XDG
-folders, SSL_CERT_FILE and the like), CROFT_ENV, CROFT_HOME and the extension settings, and the names after.secrets
+folders, SSL_CERT_FILE and the like), CROFT_ENV and croft's other settings that are no secret, and the names after.secrets
 lists, read from the shell, .env or secretsFrom. So a key croft cannot know by name (the one that opens your secret
 store, such as SOPS_AGE_KEY, or a CI token) does not reach it unless you list it. List any other variable it needs the
 same way (HTTPS_PROXY behind a proxy; a shared lake's reader logins if it runs croft query), or set a plain one in the

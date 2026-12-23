@@ -204,7 +204,10 @@ export function oldSources(run: Pick<RunSummary, "data" | "problems">): OldSourc
  *  starts needs to read the same project. */
 const AFTER_PASS_ENV = [
   "HOME", "PATH", "LANG", "LC_ALL", "LC_CTYPE", "SHELL", "TERM", "NO_COLOR", "XDG_CONFIG_HOME", "XDG_DATA_HOME",
-  "SSL_CERT_FILE", "SSL_CERT_DIR", "NODE_EXTRA_CA_CERTS", "CROFT_ENV", "CROFT_HOME", ...TICK_PASS_ENV,
+  "SSL_CERT_FILE", "SSL_CERT_DIR", "NODE_EXTRA_CA_CERTS",
+  "CROFT_ENV", "CROFT_HOME", "CROFT_MACHINE_ID", "CROFT_PROJECT", "CROFT_URL", ...TICK_PASS_ENV,
+  // The test suite's switches, honored only with the first: the croft a test's after command starts obeys them too.
+  "CROFT_TEST_HARNESS", "CROFT_TEST_LAKE", "CROFT_BOOKKEEPING",
 ];
 
 /**
