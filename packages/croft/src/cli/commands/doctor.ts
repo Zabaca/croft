@@ -1505,7 +1505,10 @@ async function checkSecrets(r: Report, d: DoctorDeps, project: Project, bindingO
     return;                          // .env cannot be read: checkEnvFiles already says so
   }
   const list = env.listSecrets(declared);
-  if (env.secretsFrom) checkSecretsCommand(r, d, project, env.secretsFrom, list.filter((s) => s.status === "unchecked").map((s) => s.name), env.commandRan);
+  if (env.secretsFrom) {
+    checkSecretsCommand(r, d, project, env.secretsFrom, list.filter((s) => s.status === "unchecked").map((s) => s.name),
+      { ran: env.commandRan, gave: env.commandRan && env.commandFailure() === null });
+  }
   if (list.length === 0) return;
   const missing = list.filter((s) => s.status === "missing");
   for (const s of missing) {
@@ -1523,6 +1526,9 @@ async function checkSecrets(r: Report, d: DoctorDeps, project: Project, bindingO
   if (missing.length === 0 && set.length > 0) r.add("project", "secrets", "ok", `secrets: ${set.map((s) => s.name).join(", ")} set`);
 }
 
+/** Names listed in the line about what the secretsFrom command does not give; all of them are in the check's details. */
+const NOT_GIVEN_NAMED = 10;
+
 /**
  * croft.json's secretsFrom (D108), which doctor does not run itself (it never reads a secret for its own sake; in a lake project opening the lake
  * asks for the lake's secrets, which runs it once when the shell and .env lack one, and `ran` says so): the names only it can supply,
@@ -1531,14 +1537,21 @@ async function checkSecrets(r: Report, d: DoctorDeps, project: Project, bindingO
  * SECRETS_COMMAND_FAILED as a warning, since a run that needs it would fail; one only this shell finds is the same
  * warning about scheduled runs, with the absolute path as the fix.
  */
-function checkSecretsCommand(r: Report, d: DoctorDeps, project: Project, from: SecretsFrom, unchecked: string[], ran: boolean): void {
+function checkSecretsCommand(r: Report, d: DoctorDeps, project: Project, from: SecretsFrom, unchecked: string[],
+  { ran, gave }: { ran: boolean; gave: boolean }): void {
   const program = from.command[0]!;
   const shown = commandText(from.command);
   const scheduled = jobPath(dirname(process.execPath), d.platform);
   const here = program.includes("/") ? (existsSync(resolvePath(project.root, program)) ? resolvePath(project.root, program) : null)
     : Bun.which(program, { PATH: d.env.PATH ?? "" });
   const forScheduler = program.includes("/") ? here : Bun.which(program, { PATH: scheduled });
-  const names = unchecked.length ? `; ${unchecked.join(", ")} can only come from it (croft secrets runs it to check)` : "";
+  // After it ran for the lake, what is left is what it did not print: said in this one line, never a warning for each,
+  // since a machine that only reads is given only what it needs.
+  const rest = unchecked.length - NOT_GIVEN_NAMED;
+  const listed = `${unchecked.slice(0, NOT_GIVEN_NAMED).join(", ")}${rest > 0 ? ` and ${rest} more` : ""}`;
+  const names = !unchecked.length ? ""
+    : gave ? `; ${unchecked.length} declared ${unchecked.length === 1 ? "secret is" : "secrets are"} not given by it on this machine (${listed}), so a run that needs one fails here`
+    : `; ${unchecked.join(", ")} can only come from it (croft secrets runs it to check)`;
   const warn = (message: string, hint: string, description: string) => {
     const p = problem("SECRETS_COMMAND_FAILED", {
       message, hint, file: "croft.json", fix: { kind: "manual", description, requiresHuman: true }, details: { command: from.command },
