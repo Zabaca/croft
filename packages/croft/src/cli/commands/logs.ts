@@ -13,6 +13,7 @@ import { isAbsolute, join, relative } from "node:path";
 import { CroftError } from "../../core/errors.ts";
 import { spanText } from "../../core/time.ts";
 import type { Problem, UsingLastGood } from "../../core/types.ts";
+import { fillMirror } from "../../history/lake-mirror.ts";
 import { DEFAULT_TAIL_LINES, follow, logDir, logPath, tail } from "../../history/logs.ts";
 import { FAILED_STATUSES, isRunId, type RunRecord, type RunsDb, type StepRecord } from "../../history/runs-db.ts";
 import { NAME_PATTERN } from "../../project/discover.ts";
@@ -70,6 +71,8 @@ export type LogsData =
 
 export const RUNS_LIMIT = 20;
 const FAILED = new Set<string>(FAILED_STATUSES);
+/** How a status reads to a person, where its name is not how it is said. */
+const STATUS_WORDS: Partial<Record<string, string>> = { after_pending: "after command pending", unrecorded: "end not recorded" };
 
 function parseLines(v: unknown): number {
   if (v === undefined) return DEFAULT_TAIL_LINES;
@@ -176,9 +179,9 @@ function strip(s: StepLog & { size?: number; path?: string }): StepLog {
   return rest;
 }
 
-/** Why there is nothing to show in a lake project: the tables are shared, run history is this machine's own. */
+/** What a lake project lacks of another machine's run: its record travels, its logs only where a step failed. */
 function elsewhereNote(project: Project): { note?: string } {
-  return project.config.lake ? { note: "a run's log, and how long it took, stay on the machine that ran it" } : {};
+  return project.config.lake ? { note: "of another machine's run only a failed step's last log lines are kept in the lake; the rest of its logs stay there" } : {};
 }
 
 export const logs: CommandImpl<LogsData> = {
@@ -187,22 +190,27 @@ export const logs: CommandImpl<LogsData> = {
     const target = targetOf(ctx.positionals[0]);
     const failed = ctx.values.failed === true;
     const lines = parseLines(ctx.values.lines);
+    // What other machines ran since (D216).
+    const memory = await fillMirror(project, () => ctx.env);
+    const unread = memory.problem ? [memory.problem] : [];
+    /** Said with the records, not only as a warning: they are this machine's. */
+    const local = memory.problem ? { note: "the lake was not read: these are the records on this machine, with what it had read of other machines' runs before" } : {};
     const db = openRunsDb(project.paths.stateDir);
     if (!db) {
       if (target.kind === "run") throw missingRun(target.value!);
-      const note = elsewhereNote(project);
+      const note = { ...elsewhereNote(project), ...local };
       const data: LogsData = ctx.values.runs === true
         ? { mode: "runs", target, runs: [], limit: RUNS_LIMIT, ...note }
         : { mode: "logs", target, steps: [], followed: false, ...note };
       const next = note.note ? [{ command: "croft status", reason: "see when each table was last written, by any machine" }]
         : [{ command: target.kind === "asset" ? `croft run ${target.value}` : "croft run", reason: "nothing has run yet" }];
-      return { data, problems: [], next };
+      return { data, problems: unread, next };
     }
     try {
       const { dead } = runningEntries(db, project.timezone);
       if (ctx.values.runs === true) {
         const data = listRuns(ctx, db, target, failed, dead);
-        return { data: data.mode === "runs" && data.runs.length === 0 ? { ...data, ...elsewhereNote(project) } : data, problems: [], next: [] };
+        return { data: { ...data, ...(data.mode === "runs" && data.runs.length === 0 ? elsewhereNote(project) : {}), ...local }, problems: unread, next: [] };
       }
 
       const { steps, run } = stepsFor(db, target, failed, dead);
@@ -222,9 +230,10 @@ export const logs: CommandImpl<LogsData> = {
       if (ctx.values.follow === true) {
         await followSteps(ctx, db, project, target, failed, logsOut, lines);
         if (after) ctx.render.out(formatAfter(after));
-        return { data: { mode: "logs", target, steps: logsOut.map(strip), followed: true, ...(after ? { after } : {}) }, problems: [], next };
+        return { data: { mode: "logs", target, steps: logsOut.map(strip), followed: true, ...(after ? { after } : {}) }, problems: unread, next };
       }
-      return { data: { mode: "logs", target, steps: logsOut.map(strip), followed: false, ...(after ? { after } : {}), ...(logsOut.length === 0 && !after ? elsewhereNote(project) : {}) }, problems: [], next };
+      const silent = logsOut.every((l) => l.log === null) && !after;
+      return { data: { mode: "logs", target, steps: logsOut.map(strip), followed: false, ...(after ? { after } : {}), ...(silent ? elsewhereNote(project) : {}), ...local }, problems: unread, next };
     } finally {
       db.close();
     }
@@ -360,7 +369,7 @@ export function formatRuns(runs: RunEntry[]): string {
   if (runs.length === 0) return "no runs yet";
   const lines: string[] = [];
   for (const r of runs) {
-    lines.push(`${r.runId}  ${r.status}  ${r.trigger}${r.human ? "" : " (scheduled)"}  ${r.startedAt}${r.durationMs !== null ? `  ${formatDuration(r.durationMs)}` : ""}`);
+    lines.push(`${r.runId}  ${STATUS_WORDS[r.status] ?? r.status}  ${r.trigger}${r.human ? "" : " (scheduled)"}  ${r.startedAt}${r.durationMs !== null ? `  ${formatDuration(r.durationMs)}` : ""}`);
     for (const s of r.steps) {
       const rows = s.rows.in !== null ? `  ${formatCount(s.rows.in)} in, +${formatCount(s.rows.added ?? 0)} added, ${formatCount(s.rows.updated ?? 0)} updated` : "";
       const used = s.usingLastGood ? `  may fail: used data ${spanText(s.usingLastGood.ageSeconds * 1000)} old` : "";

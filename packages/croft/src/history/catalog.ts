@@ -84,6 +84,8 @@ export interface LakeRecord {
   writtenAt: string | null;
   /** The rows this table holds were last changed by a write this machine's run history does not have. */
   elsewhere?: true;
+  /** The run whose write the table holds, when the last change was a write: a run the history may have (D216). */
+  writer?: string;
   /** Writes newer than what a reader of this table has processed, for the dry run's count of pending rows. Absent
    *  when no reader is behind: the run history is then enough. */
   writes?: { at: string; rows: number }[];
@@ -218,6 +220,9 @@ export async function readLakeEntries(sql: Sql): Promise<CatalogAsset[]> {
     of[r.input] = seenOf(r);
     seen.set(r.asset, of);
   }
+  const writers = new Map((await sql.all<{ asset: string; run_id: string }>(
+    `SELECT w.asset, w.run_id FROM _croft.writes w JOIN _croft.assets a ON a.name = w.asset AND a.last_loaded_at = w.loaded_at
+     WHERE w.run_id IS NOT NULL AND (a.last_replaced_at IS NULL OR a.last_replaced_at <= a.last_loaded_at)`)).map((r) => [r.asset, r.run_id]));
   return assets.map((a) => {
     const name = String(a.name);
     const inputs = seen.get(name) ?? {};
@@ -231,6 +236,8 @@ export async function readLakeEntries(sql: Sql): Promise<CatalogAsset[]> {
       cursorType: (a.cursor_type as CursorType | null) ?? null, cursorUnit: (a.cursor_unit as "s" | "ms" | null) ?? null,
       writtenAt: instant(a.up),
     };
+    const writer = writers.get(name);
+    if (writer !== undefined) entry.lake.writer = writer;
     return entry;
   });
 }

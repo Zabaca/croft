@@ -44,6 +44,41 @@ export interface MaintenanceState {
   marked?: string;
 }
 
+/** The part of the state every machine of a lake shares, kept in the lake (history/lake-history.ts, D216). What is
+ *  running or was started is this machine's own. */
+export type SharedClock = Pick<MaintenanceState, "baselineAt" | "lastAttemptAt" | "lastOkAt" | "last" | "lastError">;
+
+export const sharedClock = ({ baselineAt, lastAttemptAt, lastOkAt, last, lastError }: MaintenanceState): SharedClock => ({ baselineAt, lastAttemptAt, lastOkAt, last, lastError });
+
+/** How far ahead of this machine's clock a time another wrote may be and still be believed. */
+export const CLOCK_SKEW_MS = 5 * 60_000;
+
+/** Whether `at` is later than now by more than two machines' clocks differ: a time that no clock can be trusted for. */
+export const isAhead = (at: string | null | undefined, now: Date): boolean => at != null && Date.parse(at) > now.getTime() + CLOCK_SKEW_MS;
+
+/** A clock without what a machine whose own is far ahead wrote into it: it would hold passes back for as long as it is. */
+export function believable(c: SharedClock, now: Date): SharedClock {
+  const attempted = !isAhead(c.lastAttemptAt, now);
+  return {
+    baselineAt: isAhead(c.baselineAt, now) ? now.toISOString() : c.baselineAt,
+    lastAttemptAt: attempted ? c.lastAttemptAt : null, last: attempted ? c.last : null, lastError: attempted ? c.lastError : null,
+    lastOkAt: isAhead(c.lastOkAt, now) ? null : c.lastOkAt,
+  };
+}
+
+/** Two machines' clocks as one: the lake was first looked at when the first of them did, and the last pass is the later. */
+export function mergeClock(a: SharedClock | null, b: SharedClock | null): SharedClock {
+  if (!a || !b) return (a ?? b)!;
+  const earlier = (x: string, y: string) => (x <= y ? x : y);
+  const later = (x: string | null, y: string | null) => (x === null ? y : y === null ? x : x >= y ? x : y);
+  const attempted = (b.lastAttemptAt ?? "") > (a.lastAttemptAt ?? "") ? b : a;
+  return {
+    baselineAt: earlier(a.baselineAt, b.baselineAt),
+    lastAttemptAt: attempted.lastAttemptAt, last: attempted.last, lastError: attempted.lastError,
+    lastOkAt: later(a.lastOkAt, b.lastOkAt),
+  };
+}
+
 export function readState(runs: Pick<RunsDb, "getSetting">): MaintenanceState | null {
   const v = runs.getSetting<Partial<MaintenanceState>>(MAINTENANCE_SETTING);
   if (!v || typeof v.baselineAt !== "string") return null;
@@ -71,13 +106,15 @@ export function maintenanceDue(state: MaintenanceState | null, cfg: LakeMaintena
   if (!state) return { due: false, why: "waiting", at: new Date(now.getTime() + cfg.everyHours * HOUR_MS).toISOString() };
   if (state.running && alive(state.running)) return { due: false, why: "running", at: null };
   if (state.spawnedAt && now.getTime() - Date.parse(state.spawnedAt) < SPAWN_GRACE_MS) return { due: false, why: "running", at: null };
+  // This machine's own stamps too: its clock may have been ahead and been set right.
+  const seen = believable(state, now);
   const interval = cfg.everyHours * HOUR_MS;
-  const failedLast = state.lastError !== null && state.lastAttemptAt !== null && (state.lastOkAt === null || state.lastAttemptAt > state.lastOkAt);
+  const failedLast = seen.lastError !== null && seen.lastAttemptAt !== null && (seen.lastOkAt === null || seen.lastAttemptAt > seen.lastOkAt);
   if (failedLast) {
-    const at = Date.parse(state.lastAttemptAt!) + Math.min(interval, RETRY_AFTER_FAILURE_MS);
+    const at = Date.parse(seen.lastAttemptAt!) + Math.min(interval, RETRY_AFTER_FAILURE_MS);
     return now.getTime() >= at ? { due: true, why: "retry", at: null } : { due: false, why: "waiting", at: new Date(at).toISOString() };
   }
-  const at = Date.parse(state.lastOkAt ?? state.baselineAt) + interval;
+  const at = Date.parse(seen.lastOkAt ?? seen.baselineAt) + interval;
   return now.getTime() >= at ? { due: true, why: "interval", at: null } : { due: false, why: "waiting", at: new Date(at).toISOString() };
 }
 

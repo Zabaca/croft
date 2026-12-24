@@ -43,7 +43,15 @@ _Avoid_: Profile, environment (for the file), config override
 croft's own records of each asset, column, input position, file and write, kept in the warehouse's `_croft` schema so they commit atomically with the data they describe. A copy of part of it lives in **Run history**; in a **Lake** project that copy is filled from the lake before it is read, so every machine knows what any of them built, and a **Run** that cannot fill it does nothing.
 
 **Run history**:
-The local `runs.sqlite` in the **State folder**: runs, steps, leases, schedule state and settings. It stays on its machine, in a **Lake** project too: another machine sees the tables, never the runs or their logs.
+The local `runs.sqlite` in the **State folder**: runs, steps, leases, schedule state and settings. In a file project it stays on its machine. In a **Lake** project the runs, their steps, pending confirmations, **Request budget** counts and the maintenance clock are also in the **Lake history**.
+
+**Lake history**:
+The records of a **Lake** project's runs in the lake itself, one per run, written as the run ends, so that any machine can list a run, read its error and the last lines of its log, confirm what another asked and count the requests another made. The rest of a log, schedules and the trash stay on their machine, and so does a confirmation whose command holds a secret: the lake is sent none. A run whose end the lake was not told (its **After command** had not ended, or its machine stopped holding the lake first) is listed as that, never as good.
+_Avoid_: Shared history, remote logs
+
+**Overdue**:
+A **Job** that is allowed only so long without a good run (`overdueAfterHours`) and has had none for longer. Said by the next run and by `status`; croft sends no message by itself.
+_Avoid_: Stale (that is a table's), late
 
 **Loaded-at**:
 The `_loaded_at` column croft adds to every table, recording when each row last changed. Unchanged rows keep theirs, so replacing a table does not wake what reads it.

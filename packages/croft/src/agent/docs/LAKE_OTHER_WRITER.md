@@ -12,6 +12,9 @@ still seen.
 
 A lake with a SQLite catalog (one machine's folder) has no turns at all: any second machine that writes it is named.
 
+On a machine that has the reader's secrets alone, another machine writing is what is expected: `croft doctor` says who
+wrote last in an ordinary line there, with no warning.
+
 This is a warning, not an error. Reading is not affected, and croft changed nothing because of it. On a Postgres lake,
 though, two writes at the same time may already have doubled or lost rows.
 

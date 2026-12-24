@@ -8,8 +8,9 @@ import { parseArgs, type ParseArgsConfig } from "node:util";
 import { fileURLToPath } from "node:url";
 import { isHookArgv } from "../agent/hook.ts";
 import { CODES, CroftError, EXIT, exitCodeFor, problem } from "../core/errors.ts";
-import type { Envelope, Problem } from "../core/types.ts";
+import type { Confirmation, Envelope, Problem } from "../core/types.ts";
 import { armEnder, forgetLostLeases } from "../db/lease-lost.ts";
+import { staysHere } from "../history/lake-scrub.ts";
 import { didYouMean } from "../project/suggest.ts";
 import { listenForStop } from "../run/stop.ts";
 import type { Command, CommandResult, OptionSpec } from "./command.ts";
@@ -210,6 +211,20 @@ async function alertStopped(ctx: CliContext, argv: readonly string[], failure: {
   }
 }
 
+/** A lake project's token is good on every machine, unless its command holds a secret: then the asking says so. */
+function keptHere(ctx: CliContext, result: CommandResult, confirmation: Confirmation): CommandResult {
+  if (!ctx.findProject()?.config.lake || !staysHere(confirmation, ctx.env)) return result;
+  const command = `croft confirm ${confirmation.token}`;
+  const why = "on this machine only: the command holds a secret, so the lake was not given this token";
+  const next = result.next ?? [];
+  return {
+    ...result,
+    confirmation: { ...confirmation, onThisMachineOnly: true },
+    next: next.some((n) => n.command === command) ? next.map((n) => (n.command === command ? { command, reason: `${n.reason} (${why})` } : n))
+      : [...next, { command, reason: why }],
+  };
+}
+
 function emit(ctx: CliContext, render: Render, name: string, cmd: Command | undefined,
   result: CommandResult | undefined, failure: { problem: Problem; exit: number } | undefined): number {
   const meta = ctx.envelopeMeta();
@@ -220,6 +235,7 @@ function emit(ctx: CliContext, render: Render, name: string, cmd: Command | unde
 
   let envelope: Envelope<unknown>;
   let exit: number;
+  if (result?.confirmation && !failure) result = keptHere(ctx, result, result.confirmation);
   if (failure || !result) {
     const p = failure?.problem ?? internalProblem(new Error("command returned no result"));
     envelope = buildEnvelope({ command: name, ok: false, data: null, problems: [p], next: [], ...meta, durationMs });

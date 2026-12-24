@@ -8,7 +8,7 @@
 //   d. a rename moves every key once: only the new name reads, the old keys are closed in the log;
 //   e. a delete closes the asset's keys, a restore writes them again after the closing rows (newest last).
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
-import { cleanupAll, type Envelope, findProblem, initProject, json, type MockApi, mockApi, type Project, show } from "./harness.ts";
+import { cleanupAll, type Envelope, findProblem, initProject, json, LAKE, type MockApi, mockApi, type Project, show } from "./harness.ts";
 
 let api: MockApi;
 let before: string | undefined;
@@ -84,7 +84,8 @@ describe("journey 35: the bookkeeping as a log", () => {
     const { p } = await shop("/a", [1, 2, 3].map((id) => order(id)));
     const objects = await p.rows(`SELECT table_name AS name, 'table' AS kind FROM duckdb_tables() WHERE schema_name = '_croft'
       UNION ALL SELECT view_name, 'view' FROM duckdb_views() WHERE schema_name = '_croft' AND NOT internal ORDER BY 1`);
-    expect(objects.map((o) => `${o.kind} ${o.name}`)).toEqual([
+    // A lake also keeps its runs and its pending confirmations there (D216): tables of records, not keyed logs.
+    expect(objects.map((o) => `${o.kind} ${o.name}`).filter((o) => !LAKE || (o !== "table confirmations" && o !== "table history"))).toEqual([
       "view assets", "table assets_log", "view columns", "table columns_log", "view files", "table files_log", "view inputs", "table inputs_log",
       "table meta", "view writes", "table writes_log",
     ]);

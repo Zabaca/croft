@@ -28,7 +28,8 @@ import { defaultOutputRedactor, keepFdsCaptured } from "../core/output.ts";
 import { bootId, procStart, type ProcessIdentity, recordAlive, UNKNOWN_START } from "../core/proc.ts";
 import type { Problem, StepResult } from "../core/types.ts";
 import {
-  follow, LAKE_LOST_RECORD, logDir, NOT_STARTED_RECORD, PROCESS_RECORD, processLogPath, readRunRecord, tail, writeRunRecord,
+  type ChildRecord, follow, LAKE_LOST_RECORD, logDir, NOT_STARTED_RECORD, processLogPath, readChildRecord, readRunRecord, tail, writeChildRecord,
+  writeRunRecord,
 } from "../history/logs.ts";
 import { isRunId, newRunId, RunsDb, type RunRecord, type StepRecord } from "../history/runs-db.ts";
 import { ProjectEnv } from "../project/env.ts";
@@ -77,20 +78,6 @@ export interface Spawned {
   /** The child's stdout and stderr, for a crash that happens before the run record exists. */
   output: string;
   exited: Promise<{ code: number | null; signal: NodeJS.Signals | null }>;
-}
-
-/** The spawn handshake (_process.json). */
-export interface ChildRecord extends ProcessIdentity { startedAt: string }
-
-export function writeChildRecord(stateDir: string, runId: string, id: ProcessIdentity): void {
-  const rec: ChildRecord = { pid: id.pid, procStart: id.procStart, bootId: id.bootId, startedAt: new Date().toISOString() };
-  writeRunRecord(stateDir, runId, PROCESS_RECORD, rec);
-}
-
-export function readChildRecord(stateDir: string, runId: string): ChildRecord | null {
-  const r = readRunRecord<Partial<ChildRecord>>(stateDir, runId, PROCESS_RECORD);
-  if (!r || typeof r.pid !== "number" || typeof r.procStart !== "string") return null;
-  return { pid: r.pid, procStart: r.procStart, bootId: typeof r.bootId === "string" ? r.bootId : "", startedAt: String(r.startedAt ?? "") };
 }
 
 /** A detached child that refused to start records why, for its parent and for `croft wait`. */
@@ -219,6 +206,17 @@ export function summaryFromRecords(run: RunRecord, steps: StepRecord[], lost?: P
     problems.push(problem("RUN_CRASHED", {
       runId: run.id, message: `run ${run.id} (pid ${run.pid ?? "?"}) stopped before it finished`,
       hint: "what a step committed before the crash stays; steps that had not committed saved nothing; run the assets again",
+      retryable: true,
+    }));
+  }
+  // What a lake says of a run it was not told the end of (history/lake-history.ts).
+  if (run.status === "after_pending" || run.status === "unrecorded") {
+    problems.push(problem("RUN_OUTCOME_UNKNOWN", {
+      runId: run.id,
+      message: run.status === "after_pending" ? `run ${run.id} loaded its data, and the lake was never told how its after command ended`
+        : `run ${run.id} stopped holding the lake without recording its end: it may have finished, or stopped part way`,
+      hint: run.status === "after_pending" ? "it is not counted as a good run: look at the machine that ran it (croft logs --runs there), or run the job again"
+        : "it is not counted as a good run: what a step committed stays, so check croft status, look at the machine that ran it, or run it again",
       retryable: true,
     }));
   }
@@ -356,6 +354,10 @@ export async function followRun(i: FollowInput): Promise<FollowResult> {
     if (!final) {
       const refused = readNotStarted(i.stateDir, i.runId);
       if (refused) return { kind: "not_started", problem: { ...refused, runId: i.runId } };
+      // A child ended for having lost the lake, before it could record a run (db/lake-lease.ts): that is the reason,
+      // not its exit.
+      const lost = child.exit || gone.rec ? readRunRecord<Problem>(i.stateDir, i.runId, LAKE_LOST_RECORD) : null;
+      if (lost) return { kind: "not_started", problem: { ...lost, runId: i.runId } };
       if (child.exit) {
         const out = existsSync(i.spawned!.output) ? tail(i.spawned!.output, 20).lines : [];
         const how = child.exit.code !== null ? `exited with ${child.exit.code}` : `was killed (${child.exit.signal ?? "unknown"})`;

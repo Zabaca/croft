@@ -38,6 +38,7 @@
 import { accessSync, constants as fsConstants, existsSync, readdirSync, readFileSync, realpathSync, statSync, unlinkSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join, relative, resolve as resolvePath, sep } from "node:path";
+import type { LakeConnection } from "../../db/lake.ts";
 import { CroftError, problem } from "../../core/errors.ts";
 import { now, offsetSeconds } from "../../core/time.ts";
 import type { LockHolder, Problem } from "../../core/types.ts";
@@ -696,6 +697,18 @@ async function checkCatalogEncryption(r: Report, catalog: { host: string; port: 
   r.add("environment", "lake.catalog.encrypted", line.status, line.text, undefined, { host, sslMode, ...(offer ? { serverOffersTls: offer } : {}) });
 }
 
+/** Whether this machine has what writing the lake takes: the writer's login and key. */
+function canWriteLake(connection: LakeConnection): boolean {
+  try {
+    connection.mode("write");
+    connection.lease?.();
+    return true;
+  } catch (e) {
+    if (e instanceof CroftError && e.code === "SECRET_MISSING") return false;
+    throw e;
+  }
+}
+
 /**
  * The lake line (lake mode, D138 to D144): the warehouse of a project with a `lake` block is attached read-only, with the read-only login
  * and bucket key, like any command that only reads, and not held: there is no file to be kept out of, so no writer's intent matters.
@@ -760,7 +773,11 @@ async function checkLake(r: Report, d: DoctorDeps, project: Project, bindingOk: 
     const { mine, others, crossing } = writerReport(meta, now(d.env).getTime());
     Object.assign(details, { meta, writer: mine, otherWriters: others });
     const when = (at: string) => { try { return clockText(at, project.timezone, now(d.env)); } catch { return at; } };
-    if (crossing) {
+    // Another machine writing is what a machine that only reads expects, whatever that machine's croft.
+    if (crossing && !canWriteLake(lakeOption(project, envOf(r, d, project)).lake!)) {
+      parts.push(`last written ${when(crossing.at)} by ${crossing.host || crossing.machine}; this machine only reads this lake`);
+      r.add("environment", "warehouse", "info", parts.join(" · "), undefined, details);
+    } else if (crossing) {
       // A lake on Postgres is taken in turns by every croft with the lease (D215), so who crossed is one without it.
       const turns = lake.kind === "postgres";
       const p = problem("LAKE_OTHER_WRITER", {

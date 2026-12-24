@@ -3,11 +3,12 @@
 // before the step moves on: a crash loses nothing already logged, and `--follow` in another
 // process sees each line at once. Every line passes through the caller's redact function, which
 // is how `.env` values stay out of logs (§9).
-import { closeSync, fstatSync, mkdirSync, openSync, readFileSync, readSync, renameSync, statSync, writeFileSync, writeSync } from "node:fs";
+import { closeSync, fstatSync, mkdirSync, openSync, readFileSync, readSync, renameSync, rmSync, statSync, writeFileSync, writeSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
 import { formatWithOptions } from "node:util";
 import { CroftError } from "../core/errors.ts";
+import type { ProcessIdentity } from "../core/proc.ts";
 
 export type Redact = (text: string) => string;
 
@@ -45,6 +46,9 @@ export const NOT_STARTED_RECORD = "_not_started.json";
  *  or by its keeper before ending it. */
 export const LAKE_LOST_RECORD = "_lake_lost.json";
 
+/** An unattended run's after command has not ended: what goes to a lake meanwhile says so (history/lake-history.ts). */
+export const AFTER_PENDING_RECORD = "_after_pending.json";
+
 export function processLogPath(stateDir: string, runId: string): string {
   return join(logDir(stateDir, runId), PROCESS_LOG);
 }
@@ -58,6 +62,10 @@ export function writeRunRecord(stateDir: string, runId: string, name: string, va
   renameSync(tmp, join(dir, name));
 }
 
+export function removeRunRecord(stateDir: string, runId: string, name: string): void {
+  rmSync(join(logDir(stateDir, runId), name), { force: true });
+}
+
 /** A run folder's JSON record, or null when it is missing or unreadable. */
 export function readRunRecord<T>(stateDir: string, runId: string, name: string): T | null {
   try {
@@ -65,6 +73,20 @@ export function readRunRecord<T>(stateDir: string, runId: string, name: string):
   } catch {
     return null;
   }
+}
+
+/** The spawn handshake (_process.json). */
+export interface ChildRecord extends ProcessIdentity { startedAt: string }
+
+export function writeChildRecord(stateDir: string, runId: string, id: ProcessIdentity): void {
+  const rec: ChildRecord = { pid: id.pid, procStart: id.procStart, bootId: id.bootId, startedAt: new Date().toISOString() };
+  writeRunRecord(stateDir, runId, PROCESS_RECORD, rec);
+}
+
+export function readChildRecord(stateDir: string, runId: string): ChildRecord | null {
+  const r = readRunRecord<Partial<ChildRecord>>(stateDir, runId, PROCESS_RECORD);
+  if (!r || typeof r.pid !== "number" || typeof r.procStart !== "string") return null;
+  return { pid: r.pid, procStart: r.procStart, bootId: typeof r.bootId === "string" ? r.bootId : "", startedAt: String(r.startedAt ?? "") };
 }
 
 export interface LogWriterOptions { redact?: Redact }

@@ -1,0 +1,437 @@
+// A lake's history (DESIGN.md D216): what a machine's runs.sqlite holds that the next machine needs, kept in the lake and
+// read back into runs.sqlite with the rest of the mirror (history/lake-mirror.ts). One row per run, written when it ends,
+// with its steps, the last lines of each failed step's log and what it asked of hosts with a budget; the confirmation
+// tokens; and the clock of the lake's maintenance, a row of _croft.meta. The commands keep reading runs.sqlite.
+//
+// The rows stay in the catalog: an insert has one row, which DuckLake inlines, and the maintenance flushes the assets'
+// tables only. A row is replaced by its id, so sending one twice leaves one.
+import { randomUUID } from "node:crypto";
+import { existsSync, mkdirSync, writeFileSync } from "node:fs";
+import { dirname, join } from "node:path";
+import { bookkeepingOf, inliningLimit, inLake, stateObjects } from "../db/bookkeeping.ts";
+import { METADATA_ALIAS } from "../db/lake-alias.ts";
+import { believable, isAhead, mergeClock, readState, sharedClock, type SharedClock, writeState } from "../db/lake-maintenance-state.ts";
+import { ensureState, hasState } from "../db/state.ts";
+import type { DeadHolder } from "../db/lake-lease.ts";
+import type { DuckWarehouse } from "../db/warehouse.ts";
+import type { Sql } from "../core/types.ts";
+import type { ProjectEnv } from "../project/env.ts";
+import type { Project } from "../project/root.ts";
+import { recordAlive } from "../core/proc.ts";
+import { AFTER_LOG_FILE } from "../run/after.ts";
+import { redactValue } from "../run/redact.ts";
+import { Confirmations, type StoredConfirmation } from "../safety/confirm.ts";
+import { mapStrings, scrubUrls, staysHere } from "./lake-scrub.ts";
+import { AFTER_PENDING_RECORD, logDir, logPath, readChildRecord, readRunRecord, tail } from "./logs.ts";
+import { FAILED_STATUSES, isRunId, type RunRecord, RunsDb, type StepRecord } from "./runs-db.ts";
+
+/** The lake's tables of history, which the first send makes. */
+const TABLES = {
+  history: "run_id VARCHAR, rev VARCHAR, job VARCHAR, ended_at TIMESTAMPTZ, record VARCHAR",
+  confirmations: "token VARCHAR, command VARCHAR, impact VARCHAR, impact_hash VARCHAR, created_at VARCHAR, expires_at VARCHAR, used_at VARCHAR",
+};
+/** The row of _croft.meta that holds the maintenance clock. */
+const CLOCK_KEY = "maintenance.clock";
+/** A run's record is kept this long, and the newest of each job however old (the maintenance pass prunes). */
+export const KEEP_HISTORY = { days: 90, runs: 20 };
+/** What travels of a failed step's log. */
+export const LOG_TAIL = { lines: 200, bytes: 64 * 1024 };
+/** How long a send waits while another machine holds the lake: asking to delete must not wait out that machine's run. */
+const SEND_WAIT_MS = 5_000;
+const DAY_MS = 86_400_000;
+/** The key of the after command's log among a record's logs; no asset name starts with "_". */
+const AFTER = "_after";
+
+/** A run as the lake keeps it. */
+export interface LakeRun {
+  run: RunRecord;
+  steps: StepRecord[];
+  /** The last lines of the logs that travel, by asset. */
+  logs: Record<string, string[]>;
+  requests: [host: string, minute: string, n: number][];
+}
+
+export interface LakeHistory {
+  runs: { rev: string; record: LakeRun }[];
+  confirmations: StoredConfirmation[];
+  clock: SharedClock | null;
+}
+
+// ---- To the lake ------------------------------------------------------------------------------------------------------
+
+export interface SendOptions {
+  project: Project;
+  env: ProjectEnv;
+  /** A warehouse that may write the lake. */
+  warehouse: DuckWarehouse;
+  runs: RunsDb;
+  /** A run about to be marked ended: sent as it will stand, so that whoever sees it ended finds it in the lake. */
+  ending?: { runId: string; status: RunRecord["status"]; summary: unknown };
+  /** The maintenance clock changed here. */
+  clock?: boolean;
+  now?: Date;
+  /** How long to wait while another machine holds the lake. */
+  waitMs?: number;
+}
+
+/**
+ * Write into the lake what it does not have of this machine's history, and the runs of holders of the lake that ended
+ * without recording them, as crashed. Returns what marks it sent, to call once runs.sqlite says what was sent. Nothing
+ * here fails a command: what could not be sent is sent by the next one.
+ */
+export async function sendHistory(o: SendOptions): Promise<() => void> {
+  const nothing = () => {};
+  if (!o.project.config.lake) return nothing;
+  try {
+    const confirmations = new Confirmations(o.runs);
+    const tokens = shared(confirmations, o.env);
+    const ending = o.ending ? o.runs.getRun(o.ending.runId) : null;
+    const ended = [...o.runs.unsentRuns(), ...(ending && o.ending ? [{ ...ending, status: o.ending.status, summary: o.ending.summary, finishedAt: (o.now ?? o.runs.now()).toISOString() }] : [])];
+    if (!ended.length && !tokens.length && !o.clock) return nothing;
+    const records = ended.map((run) => ({ rev: randomUUID(), record: recordOf(o, run) }));
+    const lease = await o.warehouse.holdLease({ what: "a write", waitMs: o.waitMs ?? SEND_WAIT_MS });
+    try {
+      const dead = lease ? (await lease.dead()).filter((d) => isRunId(d.runId)) : [];
+      await o.warehouse.write("record the history", async (tx) => {
+        await ensureHistory(tx);
+        await putRuns(tx, records);
+        await putRuns(tx, dead.map((d) => ({ rev: randomUUID(), record: unrecorded(d, o.runs.now()) })), { onlyNew: true });
+        await putConfirmations(tx, tokens, o.runs.now(), o.project.config.lake!.kind === "postgres");
+        await putClock(tx, o.runs, o.env, o.now ?? o.runs.now());
+      }, { runId: o.ending?.runId ?? "", unrecorded: true });
+      if (dead.length) await lease!.buried();
+    } finally {
+      await lease?.release();
+    }
+    return () => {
+      try {
+        for (const r of records) o.runs.markSent(r.record.run.id, r.rev);
+        confirmations.markSent(tokens);
+      } catch {
+        // Sent again next time, which leaves the lake as it is.
+      }
+    };
+  } catch {
+    return nothing;
+  }
+}
+
+/** sendHistory, marked sent at once: for what runs.sqlite already says. */
+export async function syncHistory(o: Omit<SendOptions, "ending">): Promise<void> {
+  (await sendHistory(o))();
+}
+
+/** syncHistory for a command that has no warehouse open: one is opened only when there is something to send. */
+export async function syncProject(project: Project, env: ProjectEnv, o: { runId?: string; waitMs?: number } = {}): Promise<boolean> {
+  if (!project.config.lake) return true;
+  try {
+    const runs = RunsDb.open(project.paths.stateDir);
+    try {
+      if (!runs.unsentRuns(1).length && !shared(new Confirmations(runs), env).length) return true;
+      const { openWarehouse } = await import("../db/warehouse.ts");
+      const { lakeOption } = await import("../db/lake.ts");
+      const warehouse = openWarehouse({
+        path: project.paths.database, mode: "read_write", timezone: project.timezone, root: project.root, stateDir: project.paths.stateDir,
+        ...lakeOption(project, env), isTTY: false, register: false,
+      });
+      try {
+        await syncHistory({ project, env, warehouse, runs, ...(o.waitMs !== undefined ? { waitMs: o.waitMs } : {}) });
+      } finally {
+        await warehouse.close();
+      }
+      return o.runId === undefined || runs.lakeRevisions().get(o.runId) !== null;
+    } finally {
+      runs.close();
+    }
+  } catch {
+    // The next command that writes sends it.
+    return false;
+  }
+}
+
+/** The tokens the lake is to have: one whose command or impact holds a secret is this machine's alone. */
+const shared = (confirmations: Confirmations, env: ProjectEnv): StoredConfirmation[] => confirmations.unsent().filter((t) => !staysHere(t, env));
+
+/** A run of this machine as the lake keeps it, without the values of .env or what a URL holds of a secret. */
+export function recordOf(o: Pick<SendOptions, "project" | "env" | "runs">, run: RunRecord): LakeRun {
+  const stateDir = o.project.paths.stateDir;
+  // Good as far as the data goes, with an after command that has not ended: not a good run yet.
+  if (run.status === "succeeded" && readRunRecord(stateDir, run.id, AFTER_PENDING_RECORD)) run = { ...run, status: "after_pending", summary: null };
+  const steps = o.runs.stepsFor(run.id);
+  const logs: Record<string, string[]> = {};
+  const keep = (key: string, path: string) => {
+    // Scrubbed before the cut to size, which could leave half a URL that reads as none.
+    const lines = lastLines(path, (x) => scrubUrls(o.env.redact(x)));
+    if (lines.length) logs[key] = lines;
+  };
+  for (const s of steps) {
+    if ((FAILED_STATUSES as readonly string[]).includes(s.status)) keep(s.asset, s.logPath ?? logPath(stateDir, run.id, s.asset));
+  }
+  if (run.status !== "succeeded") keep(AFTER, join(logDir(stateDir, run.id), AFTER_LOG_FILE));
+  // A command as it was typed holds any .env value the person typed; the data policy would leave a short one.
+  const typed = (text: string) => o.env.redact(text);
+  const summary = run.summary as { next?: { command: string }[]; confirmation?: { command: string } } | null;
+  return mapStrings(redactValue({
+    run: {
+      ...run, argv: run.argv.map(typed), pid: null, procStart: null, bootId: null,
+      summary: summary && {
+        ...summary,
+        ...(summary.next ? { next: summary.next.map((n) => ({ ...n, command: typed(n.command) })) } : {}),
+        ...(summary.confirmation ? { confirmation: { ...summary.confirmation, command: typed(summary.confirmation.command) } } : {}),
+      },
+    },
+    steps: steps.map((s) => ({ ...s, logPath: null })),
+    logs, requests: o.runs.runRequests(run.id),
+  }, o.env), scrubUrls);
+}
+
+function lastLines(path: string, redact: (text: string) => string): string[] {
+  const out: string[] = [];
+  let bytes = 0;
+  for (const line of tail(path, LOG_TAIL.lines, { redact }).lines.reverse()) {
+    bytes += Buffer.byteLength(line) + 1;
+    if (bytes > LOG_TAIL.bytes) {
+      // One line longer than the whole allowance is cut, not dropped: it is the error.
+      if (!out.length) out.push(Buffer.from(line).subarray(-LOG_TAIL.bytes).toString("utf8"));
+      break;
+    }
+    out.push(line);
+  }
+  return out.reverse();
+}
+
+/** A run whose machine stopped holding the lake without recording its end: what the lake's lease still said of it. It may
+ *  have crashed, or have finished and lost the lake before it could say so. */
+function unrecorded(d: DeadHolder, now: Date): LakeRun {
+  const trigger = d.what === "a scheduled run" ? "schedule" : d.what === "an unattended run" ? "unattended" : "manual";
+  return {
+    run: {
+      id: d.runId, trigger, human: false, argv: d.what.startsWith("croft ") ? [d.what.slice("croft ".length)] : ["run"],
+      pid: null, procStart: null, bootId: null, startedAt: d.since, finishedAt: now.toISOString(), status: "unrecorded",
+      summary: null,
+    },
+    steps: [], logs: {}, requests: [],
+  };
+}
+
+/** The history's tables, made when a lake lacks them. */
+export async function ensureHistory(tx: Sql): Promise<void> {
+  if (!(await hasState(tx))) await ensureState(tx, { bookkeeping: "log" });
+  const have = await stateObjects(tx);
+  for (const [name, columns] of Object.entries(TABLES)) if (!have.has(name)) await tx.exec(`CREATE TABLE IF NOT EXISTS _croft.${name} (${columns})`);
+}
+
+/** What a run says of itself once it has ended: nothing made up later replaces it. */
+const ENDED: readonly string[] = ["succeeded", "failed", "interrupted"];
+
+/** `$1, $2, …` for `n` values, from the one after `from`. */
+const marks = (n: number, from = 0): string => Array.from({ length: n }, (_, i) => `$${from + i + 1}`).join(", ");
+
+/**
+ * Insert rows in as few statements as leave them in the catalog: a statement of more rows than the lake inlines writes
+ * them as a file of the bucket. With one row there is nothing to ask.
+ */
+async function insert(tx: Sql, table: string, columns: readonly string[], rows: readonly unknown[][]): Promise<void> {
+  // One statement where there is nothing to inline: one row, a file warehouse, or a lake that inlines none.
+  const per = (rows.length > 1 && await inLake(tx) && await inliningLimit(tx)) || rows.length;
+  for (let at = 0; at < rows.length; at += per) {
+    const chunk = rows.slice(at, at + per);
+    const values = chunk.map((row, r) => `(${row.map((_, c) => {
+      const mark = `$${r * columns.length + c + 1}`;
+      return columns[c] === "TIMESTAMPTZ" ? `CAST(${mark} AS TIMESTAMPTZ)` : mark;
+    }).join(", ")})`);
+    await tx.exec(`INSERT INTO _croft.${table} VALUES ${values.join(", ")}`, chunk.flat());
+  }
+}
+
+const HISTORY_COLUMNS = ["VARCHAR", "VARCHAR", "VARCHAR", "TIMESTAMPTZ", "VARCHAR"];
+const CONFIRMATION_COLUMNS = Array.from({ length: 7 }, () => "VARCHAR");
+
+const historyRow = ({ rev, record: { run } }: { rev: string; record: LakeRun }, record: string): unknown[] =>
+  [run.id, rev, run.job ?? null, run.finishedAt ?? run.startedAt, record];
+
+/**
+ * Put run records into the lake (ensureHistory first), each in place of the one of its id; with `onlyNew`, only where
+ * there is none. A crash, found by a machine that runs again after its record had landed, replaces no record of an end.
+ * Safe to repeat, and no run has to be ending: records made any other way go in here too.
+ */
+export async function putRuns(tx: Sql, records: readonly { rev: string; record: LakeRun }[], o: { onlyNew?: boolean } = {}): Promise<void> {
+  if (!records.length) return;
+  const ids = records.map((r) => r.record.run.id);
+  const there = new Map((await tx.all<{ run_id: string; record: string }>(
+    `SELECT run_id, record FROM _croft.history WHERE run_id IN (${marks(ids.length)})`, ids))
+    .map((r) => [r.run_id, (JSON.parse(r.record) as LakeRun).run.status]));
+  const put = records.filter(({ record: { run } }) => !there.has(run.id) || !(o.onlyNew || (run.status === "crashed" && ENDED.includes(there.get(run.id)!))));
+  const replaced = put.map((r) => r.record.run.id).filter((id) => there.has(id));
+  if (replaced.length) await tx.exec(`DELETE FROM _croft.history WHERE run_id IN (${marks(replaced.length)})`, replaced);
+  await insert(tx, "history", HISTORY_COLUMNS, put.map((r) => historyRow(r, JSON.stringify(r.record))));
+}
+
+/** A token spent in the lake stays spent, whatever this machine knew of it. */
+export async function putConfirmations(tx: Sql, tokens: readonly StoredConfirmation[], now: Date, postgres = false): Promise<void> {
+  if (!tokens.length) return;
+  const names = tokens.map((t) => t.token);
+  const there = new Map((await tx.all<{ token: string; used_at: string | null; impact_hash: string }>(
+    `SELECT token, used_at, impact_hash FROM _croft.confirmations WHERE token IN (${marks(names.length)})`, names)).map((r) => [r.token, r]));
+  if (there.size) await tx.exec(`DELETE FROM _croft.confirmations WHERE token IN (${marks(there.size)})`, [...there.keys()]);
+  await insert(tx, "confirmations", CONFIRMATION_COLUMNS, tokens.map((t) => {
+    const was = there.get(t.token);
+    const spent = was?.used_at ? was : t;
+    return [t.token, t.command, t.impact, spent.impact_hash, t.created_at, t.expires_at, spent.used_at];
+  }));
+  await tx.exec(`DELETE FROM _croft.confirmations WHERE expires_at < $1`, [new Date((await lakeNow(tx, now, postgres)).getTime() - DAY_MS).toISOString()]);
+}
+
+const sameClock = (a: SharedClock, b: SharedClock): boolean =>
+  a.baselineAt === b.baselineAt && a.lastAttemptAt === b.lastAttemptAt && a.lastOkAt === b.lastOkAt;
+
+async function readClock(sql: Sql): Promise<SharedClock | null> {
+  const [row] = await sql.all<{ value: string }>(`SELECT value FROM _croft.meta WHERE key = '${CLOCK_KEY}'`);
+  return row ? JSON.parse(row.value) as SharedClock : null;
+}
+
+async function putClock(tx: Sql, runs: RunsDb, env: ProjectEnv, now: Date): Promise<void> {
+  const read = await readClock(tx);
+  const there = read && believable(read, now);
+  const local = readState(runs);
+  // A failed pass quotes what the store or the catalog answered.
+  const merged = mergeClock(there, local ? mapStrings(sharedClock(local), (t) => scrubUrls(env.redact(t)))
+    : { baselineAt: now.toISOString(), lastAttemptAt: null, lastOkAt: null, last: null, lastError: null });
+  // The row is rewritten only when the clock moved, which a run that made no pass does not do.
+  if (there && sameClock(read!, merged)) return;
+  await (await bookkeepingOf(tx)).upsert("meta", { key: "$1", value: "$2" }, [CLOCK_KEY, JSON.stringify(merged)]);
+}
+
+// ---- From the lake ----------------------------------------------------------------------------------------------------
+
+/** What the lake has that runs.sqlite lacks. `have`: its runs' revisions (RunsDb lakeRevisions); one this machine has not
+ *  sent, or keeps to itself, is not asked for. */
+export async function readHistory(sql: Sql, have: ReadonlyMap<string, string | null>): Promise<LakeHistory> {
+  const out: LakeHistory = { runs: [], confirmations: [], clock: null };
+  if (!(await hasState(sql))) return out;
+  out.clock = await readClock(sql);
+  const tables = await stateObjects(sql);
+  if (tables.has("confirmations")) out.confirmations = await sql.all<StoredConfirmation>(`SELECT * FROM _croft.confirmations`);
+  if (!tables.has("history")) return out;
+  const wanted = (await sql.all<{ run_id: string; rev: string }>(`SELECT run_id, rev FROM _croft.history`))
+    .filter((r) => {
+      const mine = have.get(r.run_id);
+      return mine === undefined || (mine !== null && mine !== "local" && mine !== r.rev);
+    });
+  for (let at = 0; at < wanted.length; at += 200) {
+    const chunk = wanted.slice(at, at + 200);
+    for (const r of await sql.all<{ rev: string; record: string }>(
+      `SELECT rev, record FROM _croft.history WHERE run_id IN (${chunk.map((_, i) => `$${i + 1}`).join(", ")})`, chunk.map((w) => w.run_id))) {
+      out.runs.push({ rev: r.rev, record: JSON.parse(r.record) as LakeRun });
+    }
+  }
+  return out;
+}
+
+function aliveHere(stateDir: string, runId: string): boolean {
+  const child = readChildRecord(stateDir, runId);
+  return child !== null && recordAlive(child);
+}
+
+/**
+ * A record with no time later than now: one from a machine whose clock is far ahead happened, and is taken to have
+ * happened now. Kept as written, it would be a good run for as long as the clock is ahead, and its requests would
+ * count against a budget until then.
+ */
+function atLatestNow(record: LakeRun, now: Date): LakeRun {
+  const clamp = <T extends string | null>(at: T): T => (isAhead(at, now) ? now.toISOString() as T : at);
+  const minute = now.toISOString().slice(0, 16);
+  return {
+    ...record,
+    run: { ...record.run, startedAt: clamp(record.run.startedAt), finishedAt: clamp(record.run.finishedAt) },
+    steps: record.steps.map((s) => ({ ...s, startedAt: clamp(s.startedAt), finishedAt: clamp(s.finishedAt) })),
+    requests: record.requests.map(([host, at, n]) => [host, isAhead(`${at}:00Z`, now) ? minute : at, n]),
+  };
+}
+
+/** `now`, or the catalog's clock where it is a Postgres and this machine's is far ahead of it: what is removed for its
+ *  age is every machine's. */
+async function lakeNow(sql: Sql, now: Date, postgres: boolean): Promise<Date> {
+  if (!postgres) return now;
+  const [row] = await sql.all<{ ms: number | bigint }>(`SELECT * FROM postgres_query('${METADATA_ALIAS}', 'SELECT (extract(epoch FROM clock_timestamp()) * 1000)::bigint AS ms')`);
+  const theirs = new Date(Number(row!.ms));
+  return isAhead(now.toISOString(), theirs) ? theirs : now;
+}
+
+/** Put what was read into runs.sqlite and the run logs' folder. */
+export function applyHistory(db: RunsDb, stateDir: string, h: LakeHistory, now: Date = db.now()): void {
+  db.transaction(() => {
+    const have = db.lakeRevisions();
+    for (const { rev, record } of h.runs) {
+      // Changed here since it was asked for: this machine's is the newer.
+      if (have.get(record.run.id) === null) continue;
+      // Another machine took the lake from a run that had not recorded itself yet, and noted that. This one knows better
+      // while that run's process is alive here; its own record replaces the note when it is sent.
+      if (record.run.status === "unrecorded" && aliveHere(stateDir, record.run.id)) continue;
+      const { run, steps, requests } = atLatestNow(record, now);
+      db.putLakeRun(run, steps, rev);
+      db.putRunRequests(run.id, requests, new Date(now.getTime() - DAY_MS).toISOString());
+    }
+    new Confirmations(db).receive(h.confirmations);
+    if (h.clock) {
+      const local = readState(db);
+      // This machine's own stamps stay as they are (maintenanceDue reads past one that is ahead); the lake's are filtered.
+      const merged = mergeClock(believable(h.clock, now), local ? sharedClock(local) : null);
+      writeState(db, { running: null, spawnedAt: null, ...local, ...merged });
+    }
+  });
+  for (const { record } of h.runs) {
+    for (const [key, lines] of Object.entries(record.logs)) {
+      try {
+        const path = key === AFTER ? join(logDir(stateDir, record.run.id), AFTER_LOG_FILE) : logPath(stateDir, record.run.id, key);
+        // A log written here is the whole of it.
+        if (existsSync(path)) continue;
+        mkdirSync(dirname(path), { recursive: true });
+        writeFileSync(path, `${lines.join("\n")}\n`);
+      } catch {
+        // A name no log file can have, or a folder that cannot be written: the run is still listed.
+      }
+    }
+  }
+}
+
+// ---- Rename and maintenance -------------------------------------------------------------------------------------------
+
+/** A renamed asset's history goes with it: in the rename's own transaction. */
+export async function renameHistory(tx: Sql, from: string, to: string): Promise<void> {
+  if (!(await stateObjects(tx)).has("history")) return;
+  const rows = await tx.all<{ record: string }>(`SELECT record FROM _croft.history WHERE contains(record, $1)`, [JSON.stringify(from)]);
+  const renamed = (s: { asset?: unknown }) => {
+    if (s.asset === from) s.asset = to;
+  };
+  const changed = rows.map((r) => {
+    const record = JSON.parse(r.record) as LakeRun;
+    record.steps.forEach(renamed);
+    (record.run.summary as { data?: { steps?: { asset?: unknown }[] } } | null)?.data?.steps?.forEach(renamed);
+    if (record.logs[from]) {
+      record.logs[to] = record.logs[from]!;
+      delete record.logs[from];
+    }
+    return { rev: randomUUID(), record };
+  });
+  if (!changed.length) return;
+  // All at once: a history of thousands of runs, one statement each, held the lake for a quarter of an hour.
+  await tx.exec(`DELETE FROM _croft.history WHERE contains(record, $1)`, [JSON.stringify(from)]);
+  await insert(tx, "history", HISTORY_COLUMNS, changed.map((r) => historyRow(r, JSON.stringify(r.record))));
+}
+
+/** Drop the records past what is kept (the maintenance pass's first step). */
+export async function pruneHistory(sql: Sql, machineNow: Date, postgres = false): Promise<number> {
+  const now = await lakeNow(sql, machineNow, postgres);
+  const tables = await stateObjects(sql);
+  if (tables.has("confirmations")) await sql.exec(`DELETE FROM _croft.confirmations WHERE expires_at < $1`, [new Date(now.getTime() - DAY_MS).toISOString()]);
+  if (!tables.has("history")) return 0;
+  const old = await sql.all<{ run_id: string }>(
+    `SELECT run_id FROM (SELECT run_id, ended_at, row_number() OVER (PARTITION BY job ORDER BY ended_at DESC, run_id DESC) AS nth FROM _croft.history)
+     WHERE nth > ${KEEP_HISTORY.runs} AND ended_at < CAST($1 AS TIMESTAMPTZ)`, [new Date(now.getTime() - KEEP_HISTORY.days * DAY_MS).toISOString()]);
+  for (let at = 0; at < old.length; at += 200) {
+    const chunk = old.slice(at, at + 200);
+    await sql.exec(`DELETE FROM _croft.history WHERE run_id IN (${chunk.map((_, i) => `$${i + 1}`).join(", ")})`, chunk.map((r) => r.run_id));
+  }
+  return old.length;
+}

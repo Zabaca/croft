@@ -18,7 +18,8 @@ import type { CommandResult, Ctx, OptionValues } from "../cli/command.ts";
 import { LAUNCH_ENV } from "../cli/launcher.ts";
 import { CroftError, exitCodeFor, problem } from "../core/errors.ts";
 import type { Problem } from "../core/types.ts";
-import { logDir } from "../history/logs.ts";
+import { syncProject } from "../history/lake-history.ts";
+import { AFTER_PENDING_RECORD, logDir, removeRunRecord } from "../history/logs.ts";
 import { RunsDb } from "../history/runs-db.ts";
 import { commandText, type ProjectEnv } from "../project/env.ts";
 import { type AfterConfig, afterSecretNames, alertSecretNames, findRoot, looseAlertSettings, type Project } from "../project/root.ts";
@@ -57,7 +58,8 @@ function jobName(project: Project, value: OptionValues[string]): string | null {
 
 /** Run `body`, the run itself, as an unattended run: a signal (ctx.stop) stops it and the after command alike, and its
  *  end is told. */
-export async function runUnattended(ctx: Ctx, body: (signal: AbortSignal) => Promise<CommandResult<RunData>>): Promise<CommandResult<RunData>> {
+export async function runUnattended(ctx: Ctx,
+  body: (signal: AbortSignal, o: { afterFollows: boolean }) => Promise<CommandResult<RunData>>): Promise<CommandResult<RunData>> {
   checkFlags(ctx.values);
   const project = ctx.project;
   const job = jobName(project, ctx.values.job);
@@ -65,8 +67,9 @@ export async function runUnattended(ctx: Ctx, body: (signal: AbortSignal) => Pro
   ctx.env.declare([...alertSecretNames(project.config), ...afterSecretNames(project.config)]);
 
   const signal = ctx.stop ?? new AbortController().signal;
-  const result = await body(signal);
-  return finish(ctx, project, result, { job, noAfter: ctx.values["no-after"] === true, signal });
+  const noAfter = ctx.values["no-after"] === true;
+  const result = await body(signal, { afterFollows: !noAfter && afterFor(project.config, job) !== null });
+  return finish(ctx, project, result, { job, noAfter, signal });
 }
 
 async function finish(ctx: Ctx, project: Project, result: CommandResult<RunData>,
@@ -78,6 +81,7 @@ async function finish(ctx: Ctx, project: Project, result: CommandResult<RunData>
 
   const after = o.noAfter ? null : afterFor(project.config, o.job);
   let ranAfter = false;
+  const followed = good() && after !== null;
   if (good() && after) {
     out = await afterCommand(ctx, project, out, after, { job: o.job, signal: o.signal, say });
     ranAfter = good();
@@ -98,8 +102,16 @@ async function finish(ctx: Ctx, project: Project, result: CommandResult<RunData>
     said(d, good() ? "notice of old data" : "alert", say);
     if (d.status === "none" && !good()) say(NOBODY);
   }
+  // Last, so that waiting for the lake delays no alert: the lake's record of the run says its after command has not
+  // ended, and this replaces it (D216).
+  if (followed && project.config.lake && !(await syncProject(project, env, { runId: out.data.runId, waitMs: o.signal.aborted ? undefined : OUTCOME_WAIT_MS }))) {
+    say("the lake could not be told how the after command ended, so other machines show this run as after command pending; the next croft command here that writes tells them");
+  }
   return out;
 }
+
+/** How long the end of an unattended run waits for the lake while another machine holds it, to record the outcome. */
+const OUTCOME_WAIT_MS = 10 * 60_000;
 
 const NOBODY = "croft.json names no notify.webhook or notify.webhookSecret, so nobody was alerted";
 
@@ -147,6 +159,7 @@ async function afterCommand(ctx: Ctx, project: Project, run: RunSummary, after: 
     });
   }
   if (outcome.ok) {
+    settled(stateDir, runId);
     // Written too, so that a command that printed nothing is still on record as the last one (croft status).
     write("croft: the after command finished");
     mark.clear();
@@ -182,6 +195,7 @@ async function afterCommand(ctx: Ctx, project: Project, run: RunSummary, after: 
     try {
       runs.amendRun(runId, failed.data.status === "interrupted" ? "interrupted" : "failed", redactValue(failed, env));
       mark.clear(); // only once the record says it: one left behind is reported as never finished
+      removeRunRecord(stateDir, runId, AFTER_PENDING_RECORD);
     } finally {
       runs.close();
     }
@@ -189,6 +203,21 @@ async function afterCommand(ctx: Ctx, project: Project, run: RunSummary, after: 
     // The result and the alert still say it.
   }
   return failed;
+}
+
+/** The after command ended well: the run is what runs.sqlite says, and goes to the lake again (D216). */
+function settled(stateDir: string, runId: string): void {
+  try {
+    removeRunRecord(stateDir, runId, AFTER_PENDING_RECORD);
+    const runs = RunsDb.open(stateDir);
+    try {
+      runs.unsend(runId);
+    } finally {
+      runs.close();
+    }
+  } catch {
+    // The lake goes on saying the after command has not ended, which is never read as good.
+  }
 }
 
 /** A CI job has a hundred variables and more: the log line names this many. */

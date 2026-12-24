@@ -5,11 +5,10 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { CroftError, problem } from "../core/errors.ts";
 import { bootId, currentIdentity, procStart } from "../core/proc.ts";
-import { logDir, processLogPath } from "../history/logs.ts";
+import { logDir, processLogPath, readChildRecord, writeChildRecord } from "../history/logs.ts";
 import { RunsDb } from "../history/runs-db.ts";
 import {
-  finishedSteps, followRun, lastProgress, parseWait, readChildRecord, runningSummary, spawnDetachedRun, summaryFromRecords,
-  writeChildRecord,
+  finishedSteps, followRun, lastProgress, parseWait, runningSummary, spawnDetachedRun, summaryFromRecords,
 } from "./detach.ts";
 import { croftError, isRetryable, StepProgress } from "./ingest.ts";
 import { eventsPath, EventLog, jsonSafe } from "./runner.ts";
@@ -273,6 +272,23 @@ describe("followRun", () => {
     writeChildRecord(s, "r_0101_0000_live", currentIdentity());
     const res = await followRun({ stateDir: s, runId: "r_0101_0000_live", timeoutMs: 100, pollMs: 10 });
     expect(res).toMatchObject({ kind: "running", summary: { exit: 6, data: { status: "running" } } });
+  });
+
+  test("a child that lost the lake before it recorded its run reports that, not its exit (parent and wait alike)", async () => {
+    const s = stateDir();
+    const p = problem("LAKE_LEASE_LOST", { message: "another machine took the lake", hint: "run it again", retryable: true });
+    const script = join(s, "lost.ts");
+    // As the lease does when it is lost and the process cannot end by itself (db/lake-lease.ts).
+    writeFileSync(script, `
+      import { LAKE_LOST_RECORD, writeRunRecord } from ${JSON.stringify(join(import.meta.dir, "../history/logs.ts"))};
+      writeRunRecord(${JSON.stringify(s)}, "r_0101_0000_lost", LAKE_LOST_RECORD, ${JSON.stringify({ ...p, runId: "r_0101_0000_lost" })});
+      process.exit(4);
+    `);
+    const spawned = spawnDetachedRun({ root: s, stateDir: s, args: [], runId: "r_0101_0000_lost", env: { PATH: process.env.PATH }, entry: script });
+    const res = await followRun({ stateDir: s, runId: "r_0101_0000_lost", timeoutMs: 10_000, pollMs: 20, spawned });
+    expect(res).toMatchObject({ kind: "not_started", problem: { code: "LAKE_LEASE_LOST", message: "another machine took the lake", runId: "r_0101_0000_lost" } });
+    const later = await followRun({ stateDir: s, runId: "r_0101_0000_lost", timeoutMs: 5000, pollMs: 10 });
+    expect(later).toMatchObject({ kind: "not_started", problem: { code: "LAKE_LEASE_LOST" } });
   });
 
   test("a child that refused to start reports its own problem (parent and wait alike)", async () => {

@@ -66,11 +66,13 @@
             },
             "status": {
               "enum": [
+                "after_pending",
                 "crashed",
                 "failed",
                 "interrupted",
                 "running",
-                "succeeded"
+                "succeeded",
+                "unrecorded"
               ]
             },
             "progress": {
@@ -158,6 +160,9 @@
         },
         "impact": {
           "$ref": "#/$defs/Impact"
+        },
+        "onThisMachineOnly": {
+          "const": true
         }
       },
       "required": [
@@ -442,6 +447,22 @@
         },
         "asOf": {
           "type": "string"
+        },
+        "trashOn": {
+          "type": "object",
+          "properties": {
+            "host": {
+              "type": "string"
+            },
+            "machine": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "host",
+            "machine"
+          ],
+          "additionalProperties": false
         }
       },
       "required": [

@@ -28,6 +28,9 @@ A database that holds a different lake than the settings describe (another DuckL
 in another bucket folder) is not this code: it is LAKE_CATALOG_MISMATCH, which croft never retries and never mends (it
 migrates no lake and overrides no data path). A database or login that does not exist is `details.refused`, above.
 
+A catalog that takes the connection and answers nothing is given up on after 15 s, or after $PGCONNECT_TIMEOUT
+seconds where that is set, each time croft connects. A distant catalog that needs longer to wake wants it higher.
+
 Nothing was written to the lake or to the project's files.
 
 What to do:

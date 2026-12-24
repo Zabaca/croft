@@ -21,9 +21,12 @@
 //   before the table was written is stale. A whole-table version croft delete trashed carries the code the
 //   scheduler was allowed to run (delete.ts): restoring it puts that approval back, unless a person ran the asset
 //   since.
+import { hostname } from "node:os";
 import { CroftError } from "../../core/errors.ts";
 import { formatInstant, parseInstant, zonedParts } from "../../core/time.ts";
+import { machineId } from "../../db/lake.ts";
 import { type CatalogAsset, getCatalog } from "../../history/catalog.ts";
+import { syncHistory } from "../../history/lake-history.ts";
 import { unfinishedRename } from "../../project/rename.ts";
 import type { Project } from "../../project/root.ts";
 import { didYouMean } from "../../project/suggest.ts";
@@ -31,7 +34,8 @@ import { Confirmations, type HashedImpact } from "../../safety/confirm.ts";
 import { listVersions, type RestoreImpact, restoreImpact, type RestoreResult, restoreVersion } from "../../safety/restore.ts";
 import { plannedTrashPath, TRASH_RETENTION, type TrashEntry, versionNote } from "../../safety/trash.ts";
 import type { CommandImpl, CommandResult, Ctx } from "../command.ts";
-import { shellQuote } from "../main.ts";
+import { dispatchOf, shellQuote } from "../main.ts";
+import { openRunsDb } from "./status.ts";
 import { formatCount, table } from "../render.ts";
 import {
   afterWrite, carryOut, closeSession, confirmationProblem, confirmationText, exactAsset, names, openSession, plural, prompter, questionText,
@@ -208,6 +212,8 @@ function toImpact(project: Project, i: RestoreImpact, at: Date): HashedImpact {
     asset: i.asset, action: restoreAction(i, project.timezone), rows, bytes: i.version.bytes,
     ...(i.currentRows !== null ? { trashPath: plannedTrashPath(project.paths.stateDir, i.asset, at) } : {}), downstream: i.downstream,
     generation: i.generation,
+    // A lake's token travels and the trash does not (D216). Not hashed: it says where, not what was agreed to.
+    ...(project.config.lake ? { trashOn: { host: hostname(), machine: machineId() } } : {}),
   };
 }
 
@@ -250,13 +256,36 @@ function list(ctx: Ctx): CommandResult<TrashListData> {
   return { data: { versions, retention: { days: TRASH_RETENTION.days, versions: TRASH_RETENTION.versions } }, problems: [], next: [] };
 }
 
+/** A token another machine of a lake asked for: the version it brings back is in that machine's trash. */
+function trashElsewhere(ctx: Ctx, asset: string): CroftError | null {
+  const token = dispatchOf(ctx)?.confirmToken;
+  const db = token === undefined ? null : openRunsDb(ctx.project.paths.stateDir);
+  if (!db) return null;
+  try {
+    const on = new Confirmations(db).get(token!)?.impact.trashOn;
+    if (!on || on.machine === machineId()) return null;
+    return new CroftError("USAGE_ERROR", {
+      asset, message: `the trash this restore of ${asset} brings back is on the machine ${on.host}, not on this one; nothing was changed`,
+      hint: `each machine keeps its own trash: run croft confirm ${token} on ${on.host}`,
+      details: { asset, trashOn: on.host },
+    });
+  } finally {
+    db.close();
+  }
+}
+
 async function restoreOne(ctx: Ctx, asset: string, at: string | undefined): Promise<CommandResult<RestoreData>> {
   const project = ctx.project;
   const tz = project.timezone;
   const all = listVersions(project.paths.stateDir);
   const mine = all.filter((v) => v.asset === asset);
-  if (mine.length === 0) throw nothingInTrash(asset, [...new Set(all.map((v) => v.asset))]);
-  const version = pickVersion(mine, asset, at, tz);
+  let version: TrashEntry;
+  try {
+    if (mine.length === 0) throw nothingInTrash(asset, [...new Set(all.map((v) => v.asset))]);
+    version = pickVersion(mine, asset, at, tz);
+  } catch (e) {
+    throw trashElsewhere(ctx, asset) ?? e;
+  }
   const command = ["croft", "restore", asset, "--at", pin(version, mine, tz)].map(shellQuote).join(" ");
   const s = await openSession(ctx, `croft restore ${asset}`);
   let wrote = false;
@@ -271,8 +300,10 @@ async function restoreOne(ctx: Ctx, asset: string, at: string | undefined): Prom
       const readers = await rebuildOf(i.downstream);
       if (!s.ask) {
         const c = new Confirmations(s.runs).create({ command, impact });
+        await syncHistory({ project, env: ctx.env, warehouse: s.warehouse, runs: s.runs });
         const { head, first } = impactLines(i, localTime(version.trashedAt, tz).slice(0, 19), readers);
-        problems.push(confirmationProblem(c, head, first));
+        const here = impact.trashOn ? `confirm it on this machine (${impact.trashOn.host}), whose trash holds the version` : null;
+        problems.push(confirmationProblem(c, head, first, here));
         return { data: data(i, "needs_confirmation", tz, readers), problems, next: [], confirmation: c };
       }
       if (!(await prompter.ask(question(i, tz, readers)))) return { data: data(i, "declined", tz, readers), problems, next: [], ok: false, exit: 1 };

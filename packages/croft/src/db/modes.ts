@@ -324,8 +324,18 @@ export function folderInUse(folder: string, catalog: string): CroftError {
   });
 }
 
+/**
+ * libpq waits for good by default: for a catalog that takes the connection and answers nothing, and, when packets are
+ * dropped on a connection already made, for as long as the system keeps it. $PGCONNECT_TIMEOUT is libpq's own name for
+ * the first, kept here.
+ */
+export function libpqLimits(env: Record<string, string | undefined> = process.env): string {
+  const seconds = Math.trunc(Number(env.PGCONNECT_TIMEOUT)) || 15;
+  return `connect_timeout=${seconds} keepalives_idle=30 keepalives_interval=10 keepalives_count=3`;
+}
+
 /** Create the lake's two named secrets and attach it; the password and keys are in the statements below and nowhere else. */
-async function attachLake(conn: DuckDBConnection, lake: LakeSpec, secrets: string[]): Promise<void> {
+export async function attachLake(conn: DuckDBConnection, lake: LakeSpec, secrets: string[]): Promise<void> {
   const { catalog, data, access } = lake;
   const fail = (e: unknown) => lakeFailure(e, secrets, access, catalog.sslMode, { host: catalog.host, port: catalog.port, database: catalog.database });
   // sslmode and sslrootcert are libpq connection parameters, which the postgres extension reads from the secret [V: 2.0.0, a Postgres with
@@ -351,7 +361,7 @@ async function attachLake(conn: DuckDBConnection, lake: LakeSpec, secrets: strin
   // httpfs checks the store's certificate against this file, and may read it only because modePaths allows it (D160).
   if (data.caFile)await attempt(conn, `SET GLOBAL ca_cert_file = ${q(data.caFile)}`, fail);
   if (lake.storeOnly) return; // croft doctor's probe of the bucket (D165): the store's secret and CA, no catalog is reached
-  const attach = (more: string) => `ATTACH 'ducklake:postgres:' AS ${LAKE_ALIAS} (DATA_PATH ${q(data.path)}, META_SECRET ${LAKE_CATALOG_SECRET}, DUCKLAKE_VERSION ${q(DUCKLAKE_FORMAT)}${more})`;
+  const attach = (more: string) => `ATTACH 'ducklake:postgres:${libpqLimits()}' AS ${LAKE_ALIAS} (DATA_PATH ${q(data.path)}, META_SECRET ${LAKE_CATALOG_SECRET}, DUCKLAKE_VERSION ${q(DUCKLAKE_FORMAT)}${more})`;
   if (access === "read") {
     await attempt(conn, attach(", READ_ONLY"), fail);
     return;
@@ -465,7 +475,8 @@ export function catalogMismatch(raw: string, secrets: readonly string[], catalog
 /** DuckDB's refusal to attach a lake, with every credential taken out of the text. `sslMode` is the catalog's, for the hint of a TLS refusal;
  *  `catalog` names the database, for the mismatch of a lake that is not this one's. */
 function lakeFailure(e: unknown, secrets: readonly string[], access?: "write" | "read", sslMode?: string, catalog?: { host: string; port: number; database: string }): CroftError {
-  const raw = e instanceof Error ? e.message : String(e);
+  // The limits croft adds to the conninfo are quoted back in DuckDB's message, ahead of the reason it is read for.
+  const raw = (e instanceof Error ? e.message : String(e)).replaceAll(libpqLimits(), "");
   const mismatch = catalogMismatch(raw, secrets, catalog);
   if (mismatch) return mismatch;
   const tls = TLS_REFUSED.test(raw);

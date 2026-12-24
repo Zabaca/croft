@@ -498,6 +498,11 @@
         "type": "object",
         "additionalProperties": false,
         "properties": {
+          "overdueAfterHours": {
+            "description": "with no good run of this job for longer than this many hours, every run and croft status warn JOB_OVERDUE",
+            "type": "number",
+            "exclusiveMinimum": 0
+          },
           "after": {
               "description": "this job's own command in place of the top-level \"after\", or false to run nothing",
               "type": ["object", "boolean"],

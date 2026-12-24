@@ -3,6 +3,8 @@
 // one writing machine). Every machine keeps a record of its own, so one machine's write does not hide another's. The lake's folder line says
 // what the folder must hold.
 import { afterAll, describe, expect, test } from "bun:test";
+import { readFileSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
 import { extensionsReady } from "../../db/extension-dir-testkit.ts";
 import { lakeOption } from "../../db/lake.ts";
 import { lakeRigReady, startLakeRig } from "../../db/lake-testkit.ts";
@@ -155,6 +157,45 @@ describe("doctor's comparison of tables on a lake (D180)", () => {
     expect(lakeScanMs("postgres")).toBeUndefined();
     expect(lakeScanMs("local")).toBe(TABLE_SCAN_MS);
   });
+
+  const readerRig = lakeRigReady();
+  (readerRig.ready ? test : test.skip)("on a machine that has the reader's secrets alone, another machine's write is a line and no warning", async () => {
+    if (!readerRig.ready) return;
+    const rig = await startLakeRig();
+    try {
+      const l = await lakeProject("postgres", { extensionDir: readerRig.dir, rig });
+      // This machine wrote the lake (lakeProject ran croft here), and another, on a croft that takes no turns, has since.
+      process.env.CROFT_MACHINE_ID = "the-server";
+      const w = openWarehouse({
+        path: l.project.paths.database, mode: "read_write", timezone: l.project.timezone, root: l.project.root, stateDir: l.project.paths.stateDir,
+        ...lakeOption(l.project, ProjectEnv.load(l.project.root, l.env)), isTTY: false, register: false,
+      });
+      try {
+        await w.write("a write", (tx) => tx.exec("SELECT 1"), { runId: "r_server" });
+        // As a croft without the lease records it: the same record, with no mark that it took its turn.
+        await w.write("as an older croft", (tx) => tx.exec("UPDATE _croft.meta SET value = replace(value, ',\"lease\":true', '') WHERE value LIKE '%r_server%'"), { runId: "", unrecorded: true });
+      } finally {
+        await w.close();
+        await closeAllWarehouses();
+        delete process.env.CROFT_MACHINE_ID;
+      }
+      type Check = { id: string; status: string; text: string; code?: string };
+      const warehouse = async (env: Record<string, string>): Promise<Check> => {
+        const r = await cli(["doctor", "--json"], { cwd: l.p.root, env });
+        await closeAllWarehouses();
+        return (r.json as { data: { checks: Check[] } }).data.checks.find((c) => c.id === "warehouse")!;
+      };
+      expect(await warehouse(l.env)).toMatchObject({ status: "warn", code: "LAKE_OTHER_WRITER" });
+      const envFile = join(l.p.root, ".env");
+      writeFileSync(envFile, readFileSync(envFile, "utf8").split("\n").filter((line) => !line.startsWith("LAKE_WRITER_")).join("\n"));
+      const reads = await warehouse(Object.fromEntries(Object.entries(l.env).filter(([k]) => !k.startsWith("LAKE_WRITER_"))));
+      expect(reads.status).toBe("info");
+      expect(reads.code).toBeUndefined();
+      expect(reads.text).toContain("this machine only reads this lake");
+    } finally {
+      await rig.stop();
+    }
+  }, 240_000);
 
   const rigReady = lakeRigReady();
   const maybeRig = rigReady.ready ? test : test.skip;
