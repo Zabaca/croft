@@ -98,6 +98,12 @@ function installAccount(a: Account): void {
       a.apps.push(app)
       return ok(app)
     }
+    // The reads an apply makes before it creates, as a token that may read sees them.
+    if (p === '/access/apps/ca') return ok([])
+    if (/^\/access\/(policies|identity_providers|service_tokens)\/ffffffff-/.test(p)) {
+      const none = { success: false, errors: [{ code: 12135 }], result: null }
+      return new Response(JSON.stringify(none), { status: 404 })
+    }
     const appOne = p.match(/^\/access\/apps\/([^/]+)$/)
     if (appOne) {
       const app = a.apps.find((x) => x.id === appOne[1])!

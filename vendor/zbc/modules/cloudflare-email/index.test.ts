@@ -678,8 +678,22 @@ const mxRecord = (n: number) => ({
   ttl: 1,
 })
 
+/** A list `n` long. */
+const page = (n: number, entry: (i: number) => unknown) =>
+  Array.from({ length: n }, (_, i) => entry(i))
+
+const routed = (email: string) => ({
+  id: email,
+  name: `zbc:${email}`,
+  enabled: true,
+  matchers: [{ type: 'literal', field: 'to', value: email }],
+  actions: [{ type: 'forward', value: ['me@else.example'] }],
+})
+
+const address = (email: string) => ({ email, verified: '2026-01-01T00:00:00Z' })
+
 /** A zone of one routed subdomain; hands back what was POSTed. */
-function routedZone(dns: unknown) {
+function routedZone(dns: unknown, status?: string) {
   const posted: unknown[] = []
   globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
     const url = new URL(typeof input === 'string' ? input : input.toString())
@@ -689,7 +703,7 @@ function routedZone(dns: unknown) {
       path === ''
         ? { name: 'example.com' }
         : path === '/email/routing'
-          ? { enabled: true }
+          ? { enabled: true, status }
           : path === '/email/routing/dns'
             ? dns
             : []
@@ -720,8 +734,8 @@ describe('a subdomain’s routing records', () => {
     })
   const ctx = { secrets: { CLOUDFLARE_API_TOKEN: 'tok' }, imports: {}, projectRoot: '/tmp' }
 
-  async function applied(dns: unknown, domain = 'mail.example.com') {
-    const posted = routedZone(dns)
+  async function applied(dns: unknown, domain = 'mail.example.com', zoneStatus?: string) {
+    const posted = routedZone(dns, zoneStatus)
     const said: string[] = []
     const log = console.log
     console.log = (line: string) => void said.push(line)
@@ -780,6 +794,10 @@ describe('a subdomain’s routing records', () => {
       { errors: [{ code: 'mx.foreign' }], records: RECORDS },
       { errors: null, records: [] },
       { records: RECORDS },
+      { errors: [null], records: RECORDS },
+      { errors: null, records: [null] },
+      [...RECORDS, { ...mxRecord(1), content: 'mx.other.example' }],
+      [{ ...mxRecord(1), content: 'mx.other.example' }, SPF],
       {},
     ]) {
       expect(await planned(dns)).toMatchObject({ action: 'unknown' })
@@ -788,9 +806,124 @@ describe('a subdomain’s routing records', () => {
   })
 
   test('at the apex, with no status, are no warning', async () => {
-    const { said, posted } = await applied(RECORDS, 'example.com')
+    const { said, posted } = await applied(RECORDS, 'example.com', 'ready')
 
     expect(posted).toEqual([])
     expect(said).not.toContain('not yet verified')
+    expect(said).not.toContain('⚠')
+  })
+
+  test('at the apex, a zone that reports a fault is a warning', async () => {
+    const { said } = await applied(RECORDS, 'example.com', 'misconfigured')
+    expect(said).toContain('reports "misconfigured"')
+    for (const broken of ['unconfigured', 'misconfigured/locked']) {
+      expect((await applied(RECORDS, 'example.com', broken)).said).toContain(`reports "${broken}"`)
+    }
+    // Unlocked records are correctly configured ones.
+    expect((await applied(RECORDS, 'example.com', 'unlocked')).said).not.toContain('⚠')
+
+    // The zone's status is its apex's, and says nothing of a subdomain.
+    expect((await applied(SET_UP, 'mail.example.com', 'misconfigured')).said).not.toContain(
+      'misconfigured',
+    )
+  })
+
+  test('a plan says at the apex what an apply would warn of', async () => {
+    const said = async (status: string, domain: string) => {
+      routedZone(RECORDS, status)
+      const { steps } = await cloudflareEmailModule.plan!(config(domain), ctx as never)
+      return steps.find((step) => step.what === 'Email Routing on the zone')!.why
+    }
+
+    expect(await said('misconfigured', 'example.com')).toContain('reports "misconfigured"')
+    expect(await said('unlocked', 'example.com')).toBe('already on')
+    expect(await said('misconfigured', 'mail.example.com')).toBe('already on')
+  })
+
+  test('an unverified destination, listed only when asked for, is not made again', async () => {
+    const written: string[] = []
+    globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
+      const url = new URL(typeof input === 'string' ? input : input.toString())
+      const method = init?.method ?? 'GET'
+      if (method !== 'GET') written.push(`${method} ${url.pathname}`)
+      const path = url.pathname.replace(/^\/client\/v4\/(zones|accounts)\/[^/]+/, '')
+      const unverified = url.searchParams.get('verified') === 'false'
+      const result =
+        path === ''
+          ? { name: 'example.com' }
+          : path === '/email/routing'
+            ? { enabled: true, status: 'ready' }
+            : path === '/email/routing/addresses' && unverified
+              ? [{ email: 'me@else.example', verified: null }]
+              : []
+      return Response.json({ success: true, errors: [], result })
+    }) as typeof fetch
+    const forwarding = cloudflareEmailModule.configSchema.parse({
+      accountId: 'acct-1',
+      zoneId: 'zone-1',
+      domain: 'example.com',
+      enableSending: false,
+      enableRouting: true,
+      addresses: [{ localPart: 'hi', action: 'forward', destination: 'me@else.example' }],
+    })
+
+    const { steps } = await cloudflareEmailModule.plan!(forwarding, ctx as never)
+    const log = console.log
+    console.log = () => {}
+    try {
+      await expect(cloudflareEmailModule.apply(forwarding, ctx as never)).rejects.toThrow(
+        'is not verified yet',
+      )
+    } finally {
+      console.log = log
+    }
+
+    expect(steps.map((step) => step.what)).not.toContain('destination address me@else.example')
+    expect(written).toEqual([])
+  })
+
+  test('an apply finds a rule and a destination past the first page', async () => {
+    const written: string[] = []
+    globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
+      const url = new URL(typeof input === 'string' ? input : input.toString())
+      const path = url.pathname.replace(/^\/client\/v4\/(zones|accounts)\/[^/]+/, '')
+      const method = init?.method ?? 'GET'
+      if (method !== 'GET') written.push(`${method} ${path}`)
+      const first = url.searchParams.get('page') !== '2'
+      const result =
+        path === ''
+          ? { name: 'example.com' }
+          : path === '/email/routing'
+            ? { enabled: true, status: 'ready' }
+            : path === '/email/routing/rules'
+              ? first
+                ? page(50, (i) => routed(`other${i}@example.com`))
+                : [routed('hi@example.com')]
+              : path === '/email/routing/addresses'
+                ? first
+                  ? page(50, (i) => address(`other${i}@else.example`))
+                  : [address('me@else.example')]
+                : []
+      return Response.json({ success: true, errors: [], result })
+    }) as typeof fetch
+    const log = console.log
+    console.log = () => {}
+    try {
+      await cloudflareEmailModule.apply(
+        cloudflareEmailModule.configSchema.parse({
+          accountId: 'acct-1',
+          zoneId: 'zone-1',
+          domain: 'example.com',
+          enableSending: false,
+          enableRouting: true,
+          addresses: [{ localPart: 'hi', action: 'forward', destination: 'me@else.example' }],
+        }),
+        ctx as never,
+      )
+    } finally {
+      console.log = log
+    }
+
+    expect(written).toEqual(['PUT /email/routing/rules/hi@example.com'])
   })
 })
