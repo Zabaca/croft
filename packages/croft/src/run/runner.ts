@@ -663,7 +663,7 @@ async function readTheLake(o: RunnerOptions, warehouse: DuckWarehouse, events: E
         runId: o.runId ?? null, ...(o.noWait ? { waitMs: 0 } : {}), ...(o.signal ? { signal: o.signal } : {}),
       });
       // Read with the lease held: what is read is what the run decides from, and nothing else writes meanwhile.
-      await fillMirror(o.project, () => o.env, { writes: true, warehouse, required: true, always: true });
+      await fillMirror(o.project, () => o.env, { writes: true, warehouse, required: true, always: true, ...(lease ? { lease } : {}) });
       return { lease };
     } catch (e) {
       await lease?.release();
@@ -1440,7 +1440,8 @@ async function runSteps(o: RunnerOptions): Promise<RunOutcome> {
     }
   } finally {
     // What this run wrote, and any other machine meanwhile, so that the next command need not read it again.
-    if (lakeRead && warehouse) await fillMirror(project, () => env, { writes: true, warehouse }).catch(() => {});
+    const held = lease && !lease.signal.aborted ? { lease, mine: true } : {};
+    if (lakeRead && warehouse) await fillMirror(project, () => env, { writes: true, warehouse, ...held }).catch(() => {});
     // Given up once the run has written the last of it; its maintenance takes it again.
     await lease?.release();
     // A run refused before it existed may have waited for the file too.

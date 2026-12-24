@@ -57,7 +57,7 @@ export type Command =
   | { cmd: "buried" };
 
 export type Reply =
-  | { ok: true; fence?: number; others?: number; clean?: boolean; dead?: DeadHolder[] }
+  | { ok: true; fence?: number; others?: number; clean?: boolean; dead?: DeadHolder[]; nowMs?: number }
   | { ok: false; why: "held"; holder: LeaseHolder | null }
   | { ok: false; why: "lost"; holder: LeaseHolder | null }
   | { ok: false; why: "error"; code: string | null; message: string };
@@ -78,6 +78,9 @@ export const LEASE_DDL = `CREATE TABLE IF NOT EXISTS ${LEASE_TABLE} (name text P
 /** For a table made before the list of dead holders (main between the lease and the history): the one column it lacks. */
 export const LEASE_UPGRADE = `ALTER TABLE ${LEASE_TABLE} ADD COLUMN IF NOT EXISTS dead text`;
 
+/** The database's time, asked along with what takes the lease, so that nothing asks the catalog for it on its own. */
+const NOW_MS = "(extract(epoch FROM clock_timestamp()) * 1000)::bigint::text AS now";
+
 const EXPIRES = (param: number) => `clock_timestamp() + $${param}::float8 * interval '1 millisecond'`;
 
 /** The row's list of holders that did not give it up cleanly and whose runs nobody has recorded yet, with the one being
@@ -97,12 +100,12 @@ const TAKE = `INSERT INTO ${LEASE_TABLE} AS l (name, holder, fence, run_id, what
     run_id = excluded.run_id, what = excluded.what, host = excluded.host, taken_at = excluded.taken_at, expires_at = excluded.expires_at,
     clean = (l.expires_at = '-infinity'), dead = ${DEAD}
   WHERE l.expires_at <= clock_timestamp() OR l.holder = excluded.holder OR l.holder = $7
-  RETURNING fence::text AS fence, clean::text AS clean`;
+  RETURNING fence::text AS fence, clean::text AS clean, ${NOW_MS}`;
 
 /** A renewal asks only that the row still be this holder's, with its number: one whose time ran out and that nobody
  *  took (a machine that slept) is still held, since taking it is what changes the number. */
 const MINE = "WHERE name = $1 AND holder = $2 AND fence = $3::bigint";
-const RENEW = `UPDATE ${LEASE_TABLE} SET expires_at = ${EXPIRES(4)} ${MINE} RETURNING fence::text AS fence`;
+const RENEW = `UPDATE ${LEASE_TABLE} SET expires_at = ${EXPIRES(4)} ${MINE} RETURNING fence::text AS fence, ${NOW_MS}`;
 
 const HOLDER = `SELECT holder, fence::text AS fence, run_id, what, host, floor(extract(epoch FROM taken_at))::text AS taken,
   floor(greatest(0, extract(epoch FROM clock_timestamp() - taken_at)))::text AS held,
@@ -288,14 +291,14 @@ class Keeper {
       const [got] = await this.query(TAKE, [name, holder, runId, what, host, this.start.ttlMs, command.replaces ?? null]);
       if (!got) return { ok: false, why: "held", holder: await this.holder(name) };
       this.holdNow({ name, holder, fence: Number(got.fence) }, sent);
-      return { ok: true, fence: Number(got.fence), clean: got.clean === "true" };
+      return { ok: true, fence: Number(got.fence), clean: got.clean === "true", nowMs: Number(got.now) };
     }
     if (command.cmd === "join") {
       const sent = { wall: Date.now(), mono: performance.now() };
       const rows = await this.query(RENEW, [command.name, command.holder, command.fence, this.start.ttlMs]);
       if (!rows.length) return { ok: false, why: "lost", holder: await this.holder(command.name) };
       this.holdNow({ name: command.name, holder: command.holder, fence: command.fence }, sent);
-      return { ok: true, fence: command.fence };
+      return { ok: true, fence: command.fence, nowMs: Number(rows[0]!.now) };
     }
     if (command.cmd === "others") {
       const [r] = await this.query(`SELECT count(*)::text AS n FROM ${LEASE_TABLE} WHERE name LIKE $1 AND expires_at > clock_timestamp()`, [`${command.prefix}%`]);

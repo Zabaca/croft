@@ -362,6 +362,36 @@ export default ingest({ key: "id", async *rows({ http }) { yield await (await ht
     expect(done.stderr).toContain("the lake could not be told how the after command ended");
   }, 180_000);
 
+  // The machine that records it writes the record itself, and reads the lake's history only where something is new to it.
+  maybe("the run of a holder that died is in the history of the machine that records it", async () => {
+    const lake = await rig.lake();
+    const env = { CROFT_TEST_HARNESS: "1", CROFT_TEST_LEASE: "3000,400,80" };
+    const a = machine(lake, "machine-a", { files: { "assets/slow.ts": `import { ingest } from "@zabaca/croft";
+import { existsSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+const file = (name: string) => join(import.meta.dir, "../files", name);
+export default ingest({ key: "id", async *rows() {
+  writeFileSync(file("started"), "");
+  if (existsSync(file("hold"))) await new Promise(() => {}); // until the test kills it
+  yield [{ id: 1 }];
+} });
+` } });
+    const b = machine(lake, "machine-b", { from: a });
+    writeFiles(a.root, { "files/started": "" });
+    await run(a, [], env);
+    await run(b, [], env);
+    rmSync(join(a.root, "files/started"));
+    writeFiles(a.root, { "files/hold": "" });
+    const child = Bun.spawn([process.execPath, join(import.meta.dir, "../../bin/croft.mjs"), "run", "--foreground", "--json"], {
+      cwd: a.root, stdout: "ignore", stderr: "ignore", env: { PATH: process.env.PATH!, HOME: process.env.HOME!, ...a.env, ...env },
+    });
+    await until(() => existsSync(join(a.root, "files/started")), 90_000);
+    for (const pid of tree(child.pid)) signal(pid, "SIGKILL");
+    await child.exited;
+    await run(b, [], env);
+    expect(await statuses(b)).toContain("unrecorded");
+  }, 180_000);
+
   maybe("a run killed in its after command, on a machine that is gone, never counts as good", async () => {
     const lake = await rig.lake();
     const { a, child } = await inAfter(lake);

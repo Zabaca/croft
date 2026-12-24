@@ -11,6 +11,7 @@ import { existsSync, mkdirSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { bookkeepingOf, inliningLimit, inLake, stateObjects } from "../db/bookkeeping.ts";
 import { METADATA_ALIAS } from "../db/lake-alias.ts";
+import { LAKE_ALIAS } from "../db/modes.ts";
 import { believable, CLOCK_SKEW_MS, isAhead, mergeClock, readState, sharedClock, type SharedClock, writeState } from "../db/lake-maintenance-state.ts";
 import { ensureState, hasState } from "../db/state.ts";
 import type { DeadHolder } from "../db/lake-lease.ts";
@@ -33,6 +34,9 @@ const TABLES = {
 };
 /** The row of _croft.meta that holds the maintenance clock. */
 const CLOCK_KEY = "maintenance.clock";
+/** Settings of runs.sqlite: how far its copy of the history reaches (Seen), and the maintenance clock it last gave the lake. */
+export const SEEN_SETTING = "lake_history";
+const CLOCK_SENT_SETTING = "lake_clock_sent";
 /** A run's record is kept this long, and the newest of each job however old (the maintenance pass prunes). */
 export const KEEP_HISTORY = { days: 90, runs: 20 };
 /** What travels of a failed step's log. */
@@ -58,7 +62,15 @@ export interface LakeHistory {
   clock: SharedClock | null;
   /** How far the lake's clock is ahead of this machine's (skewOf). The times above are the lake's. */
   skewMs?: number;
+  seen?: Seen;
 }
+
+/**
+ * Up to which snapshot of which lake runs.sqlite has the history, so that nothing reads it again while the lake stands
+ * there: a command's own records are all that it adds. `unread`: the lake holds something this machine has not taken in,
+ * whatever the snapshot says.
+ */
+export interface Seen { lake: string; snapshot: number; unread?: boolean }
 
 // ---- One clock --------------------------------------------------------------------------------------------------------
 // The times a lake holds that another machine goes by (requests to budgets, tokens' ends, the maintenance's stamps) are
@@ -72,11 +84,21 @@ export function machineClock(env: ProjectEnv): number {
 }
 
 /** The lake's Postgres's time, and how far it is from `machineMs`, to the minute: nothing within what two clocks differ by. */
-async function lakeClock(sql: Sql, machineMs: number): Promise<{ nowMs: number; skewMs: number }> {
-  const [row] = await sql.all<{ ms: number | bigint }>(`SELECT * FROM postgres_query('${METADATA_ALIAS}', 'SELECT (extract(epoch FROM clock_timestamp()) * 1000)::bigint AS ms')`);
-  const nowMs = Number(row!.ms);
+function skewOf(nowMs: number, machineMs: number): { nowMs: number; skewMs: number } {
   const off = nowMs - machineMs;
   return { nowMs, skewMs: Math.abs(off) > CLOCK_SKEW_MS ? Math.round(off / 60_000) * 60_000 : 0 };
+}
+
+/** Asked of the lake, where no lease of this command told it (Lease.dbAheadMs). */
+async function lakeClock(sql: Sql, machineMs: number): Promise<{ nowMs: number; skewMs: number }> {
+  const [row] = await sql.all<{ ms: number | bigint }>(`SELECT * FROM postgres_query('${METADATA_ALIAS}', 'SELECT (extract(epoch FROM clock_timestamp()) * 1000)::bigint AS ms')`);
+  return skewOf(Number(row!.ms), machineMs);
+}
+
+/** The snapshot the lake stands at, which the transaction knows already: no question of the catalog. */
+async function snapshotOf(sql: Sql): Promise<number> {
+  const [row] = await sql.all<{ id: number | bigint }>(`SELECT id FROM ducklake_current_snapshot('${LAKE_ALIAS}')`);
+  return Number(row!.id);
 }
 
 const moved = <T extends string | null>(at: T, ms: number): T => (at === null || !ms ? at : new Date(Date.parse(at) + ms).toISOString() as T);
@@ -130,16 +152,21 @@ export async function sendHistory(o: SendOptions): Promise<() => void> {
     const lease = await o.warehouse.holdLease({ what: "a write", waitMs: o.waitMs ?? SEND_WAIT_MS, ...stop, ...(o.onWait ? { onWait: o.onWait } : {}) });
     try {
       const dead = lease ? (await lease.dead()).filter((d) => isRunId(d.runId)) : [];
-      await o.warehouse.write("record the history", async (tx) => {
+      const postgres = o.project.config.lake!.kind === "postgres";
+      const sent = await o.warehouse.write("record the history", async (tx) => {
+        const base = await snapshotOf(tx);
         await ensureHistory(tx);
-        const postgres = o.project.config.lake!.kind === "postgres";
-        const clock = postgres ? await lakeClock(tx, machineClock(o.env)) : null;
+        const clock = !postgres ? null : lease ? skewOf(Date.now() + lease.dbAheadMs, machineClock(o.env)) : await lakeClock(tx, machineClock(o.env));
         const skew = clock?.skewMs ?? 0;
-        await putRuns(tx, records.map((r) => ({ rev: r.rev, record: { ...r.record, requests: movedRequests(r.record.requests, skew) } })));
+        const kept = await putRuns(tx, records.map((r) => ({ rev: r.rev, record: { ...r.record, requests: movedRequests(r.record.requests, skew) } })));
         await putRuns(tx, dead.map((d) => ({ rev: randomUUID(), record: unrecorded(d, o.runs.now()) })), { onlyNew: true });
-        await putConfirmations(tx, tokens.map((t) => movedToken(t, skew)), o.runs.now(), postgres);
-        await putClock(tx, o.runs, o.env, o.now ?? o.runs.now(), clock);
+        const spent = await putConfirmations(tx, tokens.map((t) => movedToken(t, skew)), notAhead(o.runs.now(), clock && new Date(clock.nowMs)));
+        const theirClock = await putClock(tx, o.runs, o.env, o.now ?? o.runs.now(), clock);
+        // Whether the lake now holds something of another machine's that this one has not taken in.
+        return { base, unread: kept > 0 || dead.length > 0 || spent || theirClock.unread, clock: theirClock.key };
       }, { runId: o.ending?.runId ?? "", unrecorded: true, ...stop });
+      note(o.runs, o.project.databaseLabel, sent, records.length + tokens.length > 0);
+      if (sent.clock !== null) o.runs.setSetting(CLOCK_SENT_SETTING, sent.clock);
       if (dead.length) await lease!.buried();
     } finally {
       await lease?.release();
@@ -155,6 +182,14 @@ export async function sendHistory(o: SendOptions): Promise<() => void> {
   } catch {
     return nothing;
   }
+}
+
+/** What the send did to how far runs.sqlite's copy reaches: its own commit is the one after `base`, and adds only what is here. */
+function note(runs: RunsDb, lake: string, sent: { base: number; unread: boolean }, wrote: boolean): void {
+  const seen = runs.getSetting<Seen>(SEEN_SETTING);
+  if (seen?.lake !== lake) return;
+  if (sent.unread) runs.setSetting(SEEN_SETTING, { ...seen, unread: true });
+  else if (wrote && seen.snapshot === sent.base) runs.setSetting(SEEN_SETTING, { ...seen, snapshot: sent.base + 1 });
 }
 
 /** sendHistory, marked sent at once: for what runs.sqlite already says. */
@@ -295,10 +330,11 @@ const historyRow = ({ rev, record: { run } }: { rev: string; record: LakeRun }, 
 /**
  * Put run records into the lake (ensureHistory first), each in place of the one of its id; with `onlyNew`, only where
  * there is none. A crash, found by a machine that runs again after its record had landed, replaces no record of an end.
- * Safe to repeat, and no run has to be ending: records made any other way go in here too.
+ * Safe to repeat, and no run has to be ending: records made any other way go in here too. Returns how many it left
+ * as the lake had them.
  */
-export async function putRuns(tx: Sql, records: readonly { rev: string; record: LakeRun }[], o: { onlyNew?: boolean } = {}): Promise<void> {
-  if (!records.length) return;
+export async function putRuns(tx: Sql, records: readonly { rev: string; record: LakeRun }[], o: { onlyNew?: boolean } = {}): Promise<number> {
+  if (!records.length) return 0;
   const ids = records.map((r) => r.record.run.id);
   const there = new Map((await tx.all<{ run_id: string; record: string }>(
     `SELECT run_id, record FROM _croft.history WHERE run_id IN (${marks(ids.length)})`, ids))
@@ -307,11 +343,12 @@ export async function putRuns(tx: Sql, records: readonly { rev: string; record: 
   const replaced = put.map((r) => r.record.run.id).filter((id) => there.has(id));
   if (replaced.length) await tx.exec(`DELETE FROM _croft.history WHERE run_id IN (${marks(replaced.length)})`, replaced);
   await insert(tx, "history", HISTORY_COLUMNS, put.map((r) => historyRow(r, JSON.stringify(r.record))));
+  return records.length - put.length;
 }
 
 /** A token spent in the lake stays spent, whatever this machine knew of it. */
-export async function putConfirmations(tx: Sql, tokens: readonly StoredConfirmation[], now: Date, postgres = false): Promise<void> {
-  if (!tokens.length) return;
+export async function putConfirmations(tx: Sql, tokens: readonly StoredConfirmation[], now: Date): Promise<boolean> {
+  if (!tokens.length) return false;
   const names = tokens.map((t) => t.token);
   const there = new Map((await tx.all<{ token: string; used_at: string | null; impact_hash: string }>(
     `SELECT token, used_at, impact_hash FROM _croft.confirmations WHERE token IN (${marks(names.length)})`, names)).map((r) => [r.token, r]));
@@ -321,7 +358,9 @@ export async function putConfirmations(tx: Sql, tokens: readonly StoredConfirmat
     const spent = was?.used_at ? was : t;
     return [t.token, t.command, t.impact, spent.impact_hash, t.created_at, t.expires_at, spent.used_at];
   }));
-  await tx.exec(`DELETE FROM _croft.confirmations WHERE expires_at < $1`, [new Date((await lakeNow(tx, now, postgres)).getTime() - DAY_MS).toISOString()]);
+  await tx.exec(`DELETE FROM _croft.confirmations WHERE expires_at < $1`, [new Date(now.getTime() - DAY_MS).toISOString()]);
+  // Spent elsewhere, which this machine does not know yet.
+  return tokens.some((t) => !t.used_at && there.get(t.token)?.used_at);
 }
 
 const sameClock = (a: SharedClock, b: SharedClock): boolean =>
@@ -332,28 +371,39 @@ async function readClock(sql: Sql): Promise<SharedClock | null> {
   return row ? JSON.parse(row.value) as SharedClock : null;
 }
 
-async function putClock(tx: Sql, runs: RunsDb, env: ProjectEnv, now: Date, clock: { nowMs: number; skewMs: number } | null): Promise<void> {
+/** `unread`: the lake's clock says something this machine's does not. `key`: what was given, to keep once it is written
+ *  (null: the lake has it already, and nothing was asked). */
+async function putClock(tx: Sql, runs: RunsDb, env: ProjectEnv, now: Date, clock: { nowMs: number; skewMs: number } | null): Promise<{ unread: boolean; key: string | null }> {
   const skew = clock?.skewMs ?? 0;
+  const local = readState(runs);
+  // A failed pass quotes what the store or the catalog answered.
+  const mine = local ? movedClock(mapStrings(sharedClock(local), (t) => scrubText(env.redact(t))), skew) : null;
+  const key = JSON.stringify(mine);
+  if (runs.getSetting<string>(CLOCK_SENT_SETTING) === key) return { unread: false, key: null };
   const read = await readClock(tx);
   // Judged by the lake's clock: a machine that is behind takes no stamp of the lake's for one from the future.
   const there = read && believable(read, new Date(Math.max(now.getTime() + skew, clock?.nowMs ?? 0)));
-  const local = readState(runs);
-  // A failed pass quotes what the store or the catalog answered.
-  const merged = mergeClock(there, local ? movedClock(mapStrings(sharedClock(local), (t) => scrubText(env.redact(t))), skew)
-    : { baselineAt: moved(now.toISOString(), skew), lastAttemptAt: null, lastOkAt: null, last: null, lastError: null });
+  const merged = mergeClock(there, mine ?? { baselineAt: moved(now.toISOString(), skew), lastAttemptAt: null, lastOkAt: null, last: null, lastError: null });
+  const unread = mine ? !sameClock(merged, mine) : there !== null;
   // The row is rewritten only when the clock moved, which a run that made no pass does not do.
-  if (there && sameClock(read!, merged)) return;
-  await (await bookkeepingOf(tx)).upsert("meta", { key: "$1", value: "$2" }, [CLOCK_KEY, JSON.stringify(merged)]);
+  if (!there || !sameClock(read!, merged)) await (await bookkeepingOf(tx)).upsert("meta", { key: "$1", value: "$2" }, [CLOCK_KEY, JSON.stringify(merged)]);
+  return { unread, key };
 }
 
 // ---- From the lake ----------------------------------------------------------------------------------------------------
 
 /** What the lake has that runs.sqlite lacks. `have`: its runs' revisions (RunsDb lakeRevisions); one this machine has not
- *  sent, or keeps to itself, is not asked for. */
+ *  sent, or keeps to itself, is not asked for. Nothing is read where `seen` reaches the lake's snapshot, or where `mine`
+ *  says that the caller has held the lake since it last read, so that only its own writes are new. */
 export async function readHistory(sql: Sql, have: ReadonlyMap<string, string | null>,
-  o: { postgres?: boolean; machineMs?: number } = {}): Promise<LakeHistory> {
+  o: { postgres?: boolean; machineMs?: number; dbAheadMs?: number; lake?: string; seen?: Seen | null; mine?: boolean } = {}): Promise<LakeHistory> {
   const out: LakeHistory = { runs: [], confirmations: [], clock: null };
   if (!(await hasState(sql))) return out;
+  if (o.lake !== undefined) {
+    const snapshot = await snapshotOf(sql);
+    out.seen = { lake: o.lake, snapshot };
+    if (o.seen?.lake === o.lake && !o.seen.unread && (o.mine || o.seen.snapshot === snapshot)) return out;
+  }
   out.clock = await readClock(sql);
   const tables = await stateObjects(sql);
   if (tables.has("confirmations")) out.confirmations = await sql.all<StoredConfirmation>(`SELECT * FROM _croft.confirmations`);
@@ -371,7 +421,8 @@ export async function readHistory(sql: Sql, have: ReadonlyMap<string, string | n
     }
   }
   if (o.postgres && (out.clock || out.confirmations.length || out.runs.some((r) => r.record.requests.length))) {
-    out.skewMs = (await lakeClock(sql, o.machineMs ?? Date.now())).skewMs;
+    const machineMs = o.machineMs ?? Date.now();
+    out.skewMs = (o.dbAheadMs !== undefined ? skewOf(Date.now() + o.dbAheadMs, machineMs) : await lakeClock(sql, machineMs)).skewMs;
   }
   return out;
 }
@@ -401,22 +452,26 @@ function atLatestNow(record: LakeRun, now: Date): LakeRun {
  *  age is every machine's (records and tokens here, snapshots in db/lake-maintenance.ts). */
 export async function lakeNow(sql: Sql, now: Date, postgres: boolean): Promise<Date> {
   if (!postgres) return now;
-  const [row] = await sql.all<{ ms: number | bigint }>(`SELECT * FROM postgres_query('${METADATA_ALIAS}', 'SELECT (extract(epoch FROM clock_timestamp()) * 1000)::bigint AS ms')`);
-  const theirs = new Date(Number(row!.ms));
-  return isAhead(now.toISOString(), theirs) ? theirs : now;
+  return notAhead(now, new Date((await lakeClock(sql, now.getTime())).nowMs));
 }
+
+const notAhead = (now: Date, theirs: Date | null): Date => (theirs && isAhead(now.toISOString(), theirs) ? theirs : now);
 
 /** Put what was read into runs.sqlite and the run logs' folder. */
 export function applyHistory(db: RunsDb, stateDir: string, h: LakeHistory, now: Date = db.now()): void {
   const back = -(h.skewMs ?? 0);
   db.transaction(() => {
     const have = db.lakeRevisions();
+    let passedOver = false;
     for (const { rev, record } of h.runs) {
       // Changed here since it was asked for: this machine's is the newer.
       if (have.get(record.run.id) === null) continue;
       // Another machine took the lake from a run that had not recorded itself yet, and noted that. This one knows better
       // while that run's process is alive here; its own record replaces the note when it is sent.
-      if (record.run.status === "unrecorded" && aliveHere(stateDir, record.run.id)) continue;
+      if (record.run.status === "unrecorded" && aliveHere(stateDir, record.run.id)) {
+        passedOver = true;
+        continue;
+      }
       const { run, steps, requests } = atLatestNow({ ...record, requests: movedRequests(record.requests, back) }, now);
       db.putLakeRun(run, steps, rev);
       db.putRunRequests(run.id, requests, new Date(now.getTime() - DAY_MS).toISOString());
@@ -428,6 +483,7 @@ export function applyHistory(db: RunsDb, stateDir: string, h: LakeHistory, now: 
       const merged = mergeClock(believable(movedClock(h.clock, back), now), local ? sharedClock(local) : null);
       writeState(db, { running: null, spawnedAt: null, ...local, ...merged });
     }
+    if (h.seen) db.setSetting(SEEN_SETTING, passedOver ? { ...h.seen, unread: true } : h.seen);
   });
   for (const { record } of h.runs) {
     for (const [key, lines] of Object.entries(record.logs)) {
