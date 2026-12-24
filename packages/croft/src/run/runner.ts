@@ -914,8 +914,8 @@ async function runSteps(o: RunnerOptions): Promise<RunOutcome> {
       const stored = redactValue(summary, env);
       if (o.afterFollows && status === "succeeded" && summary.exit === 0 && !confirmation) writeRunRecord(paths.stateDir, runId, AFTER_PENDING_RECORD, {});
       // Into the lake before runs.sqlite says ended: whoever sees the run ended finds it there (D216). A run that lost
-      // the lake writes nothing more, and the next one sends it.
-      const sent = lakeRead && warehouse && !lease?.signal.aborted
+      // the lake is refused it (db/lease-lost.ts), and its next run sends it.
+      const sent = lakeRead && warehouse
         ? await sendHistory({ project, env, warehouse, runs, ending: { runId, status, summary: stored } }) : null;
       runs.finishRun(runId, status, stored);
       sent?.();

@@ -13,7 +13,7 @@ import { signal, tree } from "../db/lease-machines-testkit.ts";
 import { until } from "../run/testkit.ts";
 import { writeChildRecord } from "./logs.ts";
 import { RunsDb } from "./runs-db.ts";
-import { applyHistory, ensureHistory, KEEP_HISTORY, type LakeRun, pruneHistory, putRuns } from "./lake-history.ts";
+import { applyHistory, ensureHistory, KEEP_HISTORY, type LakeRun, pruneHistory, putConfirmations, putRuns } from "./lake-history.ts";
 
 const ready = lakeRigReady();
 if (!ready.ready) console.warn(`[lake-history.test] SKIPPING the lake history tests: ${ready.skipReason}`);
@@ -280,6 +280,51 @@ export default ingest({ key: "id", async *rows({ http }) { yield await (await ht
     expect(await statuses(b)).toEqual(["after_pending"]);
   }, 180_000);
 
+  maybe("a token whose command holds a .env value stays on its machine, and the asking says so", async () => {
+    const lake = await rig.lake();
+    const a = machine(lake, "machine-a");
+    writeFileSync(join(a.root, ".env"), `${readFileSync(join(a.root, ".env"), "utf8")}PIN=4417\n`);
+    await run(a);
+    const asked = await croft(a, ["delete", "noisy", "--where", "id <> 4417"]);
+    expect(asked.exit, asked.stdout).toBe(5);
+    expect(asked.json.confirmation.onThisMachineOnly, asked.stdout).toBe(true);
+    expect(asked.json.next.map((n: any) => n.reason).join()).toContain("on this machine only");
+    // Another machine has no such token, and the lake holds no part of it.
+    const b = machine(lake, "machine-b", { from: a });
+    const there = await croft(b, ["confirm", asked.json.confirmation.token]);
+    expect([there.exit, codes(there)], there.stdout).toEqual([2, ["USAGE_ERROR"]]);
+    const held = await croft(b, ["query", "SELECT count(*) AS n FROM _croft.confirmations WHERE contains(command, '4417') OR contains(impact, '4417')"]);
+    expect(Number(held.json.data.rows[0].n ?? held.json.data.rows[0][0]), held.stdout).toBe(0);
+    // Here it is carried out.
+    const done = await croft(a, ["confirm", asked.json.confirmation.token]);
+    expect([done.exit, done.json.data.outcome], done.stdout).toEqual([0, "used"]);
+    // One with nothing to hide is good on either.
+    const plain = await croft(a, ["delete", "noisy"]);
+    expect(plain.json.confirmation.onThisMachineOnly, plain.stdout).toBeUndefined();
+  }, 180_000);
+
+  maybe("a run that lost the lake records nothing of itself in it", async () => {
+    const lake = await rig.lake();
+    const a = machine(lake, "machine-a");
+    await run(a);
+    const marker = join(a.root, "paused");
+    const child = Bun.spawn([process.execPath, join(import.meta.dir, "../../bin/croft.mjs"), "run", "--foreground", "--json"], {
+      cwd: a.root, stdout: "pipe", stderr: "pipe",
+      env: { PATH: process.env.PATH!, HOME: process.env.HOME!, ...a.env, CROFT_TEST_HARNESS: "1", CROFT_TEST_PAUSE: "commit:ingest noisy", CROFT_TEST_PAUSED: marker, CROFT_TEST_LEASE: "2000,300,100" },
+    });
+    await until(() => existsSync(marker), 90_000);
+    // Another machine took the lake, as while this one slept, and has let go of it: it is there to be taken.
+    await rig.pg.sql(`UPDATE public.croft_lease SET holder = 'other', run_id = NULL, what = 'a scheduled run', host = 'elsewhere', fence = fence + 1,
+      clean = true, expires_at = '-infinity' WHERE name = 'writer'`, lake.db);
+    await Bun.sleep(1_500);
+    for (const pid of tree(child.pid)) signal(pid, "SIGCONT");
+    const [stdout, exit] = await Promise.all([new Response(child.stdout).text(), child.exited]);
+    const said = JSON.parse(stdout);
+    expect([exit, said.problems.map((p: any) => p.code).includes("LAKE_LEASE_LOST")], stdout).toEqual([4, true]);
+    const listed = await croft(machine(lake, "machine-b", { from: a }), ["logs", "--runs"]);
+    expect(listed.json.data.runs.map((r: any) => r.runId ?? r.id), listed.stdout).not.toContain(said.data.runId);
+  }, 180_000);
+
   maybe("the note of a holder that stopped replaces no record its run had made", async () => {
     const lake = await rig.lake();
     const a = machine(lake, "machine-a");
@@ -379,6 +424,24 @@ describe("the records themselves", () => {
         return (await tx.all<{ record: string }>("SELECT record FROM _croft.history ORDER BY run_id")).map((r) => (JSON.parse(r.record) as LakeRun).run.status);
       });
       expect(kept).toEqual(["succeeded", "failed", "crashed", "crashed"]);
+    } finally {
+      await warehouse.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("a token spent in the lake stays spent when a machine that does not know it sends it again", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "croft-history-"));
+    const warehouse = openWarehouse({ path: join(dir, "w.duckdb"), mode: "read_write", timezone: "UTC", root: dir, stateDir: join(dir, ".croft") });
+    try {
+      const token = { token: "c_aaaaaa", command: "croft delete a", impact: "{}", impact_hash: "h", created_at: NOW.toISOString(), expires_at: NOW.toISOString(), used_at: null };
+      const spent = await warehouse.write("test", async (tx) => {
+        await ensureHistory(tx);
+        await putConfirmations(tx, [{ ...token, used_at: NOW.toISOString(), impact_hash: "superseded:" }], NOW);
+        await putConfirmations(tx, [token], NOW);
+        return tx.all("SELECT used_at, impact_hash FROM _croft.confirmations");
+      });
+      expect(spent).toEqual([{ used_at: NOW.toISOString(), impact_hash: "superseded:" }]);
     } finally {
       await warehouse.close();
       rmSync(dir, { recursive: true, force: true });

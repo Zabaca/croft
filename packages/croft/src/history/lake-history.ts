@@ -20,6 +20,7 @@ import { recordAlive } from "../core/proc.ts";
 import { AFTER_LOG_FILE } from "../run/after.ts";
 import { redactValue } from "../run/redact.ts";
 import { Confirmations, type StoredConfirmation } from "../safety/confirm.ts";
+import { mapStrings, scrubUrls, staysHere } from "./lake-scrub.ts";
 import { AFTER_PENDING_RECORD, logDir, logPath, readChildRecord, readRunRecord, tail } from "./logs.ts";
 import { FAILED_STATUSES, isRunId, type RunRecord, RunsDb, type StepRecord } from "./runs-db.ts";
 
@@ -82,7 +83,7 @@ export async function sendHistory(o: SendOptions): Promise<() => void> {
   if (!o.project.config.lake) return nothing;
   try {
     const confirmations = new Confirmations(o.runs);
-    const tokens = confirmations.unsent();
+    const tokens = shared(confirmations, o.env);
     const ending = o.ending ? o.runs.getRun(o.ending.runId) : null;
     const ended = [...o.runs.unsentRuns(), ...(ending && o.ending ? [{ ...ending, status: o.ending.status, summary: o.ending.summary, finishedAt: (o.now ?? o.runs.now()).toISOString() }] : [])];
     if (!ended.length && !tokens.length && !o.clock) return nothing;
@@ -95,7 +96,7 @@ export async function sendHistory(o: SendOptions): Promise<() => void> {
         await putRuns(tx, records);
         await putRuns(tx, dead.map((d) => ({ rev: randomUUID(), record: unrecorded(d, o.runs.now()) })), { onlyNew: true });
         await putConfirmations(tx, tokens, o.runs.now());
-        await putClock(tx, o.runs, o.now ?? o.runs.now());
+        await putClock(tx, o.runs, o.env, o.now ?? o.runs.now());
       }, { runId: o.ending?.runId ?? "", unrecorded: true });
       if (dead.length) await lease!.buried();
     } finally {
@@ -125,7 +126,7 @@ export async function syncProject(project: Project, env: ProjectEnv, o: { runId?
   try {
     const runs = RunsDb.open(project.paths.stateDir);
     try {
-      if (!runs.unsentRuns(1).length && !new Confirmations(runs).unsent().length) return true;
+      if (!runs.unsentRuns(1).length && !shared(new Confirmations(runs), env).length) return true;
       const { openWarehouse } = await import("../db/warehouse.ts");
       const { lakeOption } = await import("../db/lake.ts");
       const warehouse = openWarehouse({
@@ -147,26 +148,40 @@ export async function syncProject(project: Project, env: ProjectEnv, o: { runId?
   }
 }
 
-/** A run of this machine as the lake keeps it, without the values of .env. */
-function recordOf(o: SendOptions, run: RunRecord): LakeRun {
+/** The tokens the lake is to have: one whose command or impact holds a secret is this machine's alone. */
+const shared = (confirmations: Confirmations, env: ProjectEnv): StoredConfirmation[] => confirmations.unsent().filter((t) => !staysHere(t, env));
+
+/** A run of this machine as the lake keeps it, without the values of .env or what a URL holds of a secret. */
+export function recordOf(o: Pick<SendOptions, "project" | "env" | "runs">, run: RunRecord): LakeRun {
   const stateDir = o.project.paths.stateDir;
   // Good as far as the data goes, with an after command that has not ended: not a good run yet.
   if (run.status === "succeeded" && readRunRecord(stateDir, run.id, AFTER_PENDING_RECORD)) run = { ...run, status: "after_pending", summary: null };
   const steps = o.runs.stepsFor(run.id);
   const logs: Record<string, string[]> = {};
   const keep = (key: string, path: string) => {
-    const lines = lastLines(path, (x) => o.env.redact(x));
+    // Scrubbed before the cut to size, which could leave half a URL that reads as none.
+    const lines = lastLines(path, (x) => scrubUrls(o.env.redact(x)));
     if (lines.length) logs[key] = lines;
   };
   for (const s of steps) {
     if ((FAILED_STATUSES as readonly string[]).includes(s.status)) keep(s.asset, s.logPath ?? logPath(stateDir, run.id, s.asset));
   }
   if (run.status !== "succeeded") keep(AFTER, join(logDir(stateDir, run.id), AFTER_LOG_FILE));
-  return redactValue({
-    run: { ...run, pid: null, procStart: null, bootId: null },
+  // A command as it was typed holds any .env value the person typed; the data policy would leave a short one.
+  const typed = (text: string) => o.env.redact(text);
+  const summary = run.summary as { next?: { command: string }[]; confirmation?: { command: string } } | null;
+  return mapStrings(redactValue({
+    run: {
+      ...run, argv: run.argv.map(typed), pid: null, procStart: null, bootId: null,
+      summary: summary && {
+        ...summary,
+        ...(summary.next ? { next: summary.next.map((n) => ({ ...n, command: typed(n.command) })) } : {}),
+        ...(summary.confirmation ? { confirmation: { ...summary.confirmation, command: typed(summary.confirmation.command) } } : {}),
+      },
+    },
     steps: steps.map((s) => ({ ...s, logPath: null })),
     logs, requests: o.runs.runRequests(run.id),
-  }, o.env);
+  }, o.env), scrubUrls);
 }
 
 function lastLines(path: string, redact: (text: string) => string): string[] {
@@ -229,7 +244,7 @@ export async function putRuns(tx: Sql, records: readonly { rev: string; record: 
 }
 
 /** A token spent in the lake stays spent, whatever this machine knew of it. */
-async function putConfirmations(tx: Sql, tokens: readonly StoredConfirmation[], now: Date): Promise<void> {
+export async function putConfirmations(tx: Sql, tokens: readonly StoredConfirmation[], now: Date): Promise<void> {
   for (const t of tokens) {
     const [there] = await tx.all<{ used_at: string | null; impact_hash: string }>(`SELECT used_at, impact_hash FROM _croft.confirmations WHERE token = $1`, [t.token]);
     if (there) await tx.exec(`DELETE FROM _croft.confirmations WHERE token = $1`, [t.token]);
@@ -248,10 +263,12 @@ async function readClock(sql: Sql): Promise<SharedClock | null> {
   return row ? JSON.parse(row.value) as SharedClock : null;
 }
 
-async function putClock(tx: Sql, runs: RunsDb, now: Date): Promise<void> {
+async function putClock(tx: Sql, runs: RunsDb, env: ProjectEnv, now: Date): Promise<void> {
   const there = await readClock(tx);
   const local = readState(runs);
-  const merged = mergeClock(there, local ? sharedClock(local) : { baselineAt: now.toISOString(), lastAttemptAt: null, lastOkAt: null, last: null, lastError: null });
+  // A failed pass quotes what the store or the catalog answered.
+  const merged = mergeClock(there, local ? mapStrings(sharedClock(local), (t) => scrubUrls(env.redact(t)))
+    : { baselineAt: now.toISOString(), lastAttemptAt: null, lastOkAt: null, last: null, lastError: null });
   // The row is rewritten only when the clock moved, which a run that made no pass does not do.
   if (there && sameClock(there, merged)) return;
   await (await bookkeepingOf(tx)).upsert("meta", { key: "$1", value: "$2" }, [CLOCK_KEY, JSON.stringify(merged)]);

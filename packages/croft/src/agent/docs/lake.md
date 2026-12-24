@@ -125,8 +125,16 @@ Each run is recorded in the lake as it ends, so every machine has it: `croft log
 redacted). That is all of a log that leaves its machine, and it is rows of the catalog, not files in the bucket. A
 confirmation asked for on one machine is confirmed on another, once; a `restore` is confirmed where the trash is. Request
 budgets (`croft docs HTTP_BUDGET_SPENT`) count what every machine sent, to the minute; a run that was killed leaves its
-count on its own machine. Maintenance has one clock. A run whose machine stopped is recorded `crashed` by the next
-machine that takes the lake.
+count on its own machine. Maintenance has one clock.
+
+The lake is read by others, so beyond the .env values croft redacts everywhere, what goes to it loses the user and
+password of every URL and the value of every signature or token parameter. A confirmation whose command holds a secret
+(a `delete --where` with a .env value in it) is not sent at all: the asking says so, and only that machine can confirm
+it (`confirmation.onThisMachineOnly` in --json).
+
+Two statuses say that the lake was never told a run's end, and neither counts as a good run (`croft docs
+RUN_OUTCOME_UNKNOWN`): `after_pending`, an unattended run whose after command had not ended, and `unrecorded`, a run
+whose machine stopped holding the lake without saying how it ended, noted by the next machine that takes the lake.
 
 A run that could not send its record says nothing and tries again at the machine's next command that writes the lake.
 So does a confirmation asked for while another machine holds the lake (croft waits 5 s for it): until then only the
