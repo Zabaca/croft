@@ -193,10 +193,12 @@ export const logs: CommandImpl<LogsData> = {
     // What other machines ran since (D216).
     const memory = await fillMirror(project, () => ctx.env);
     const unread = memory.problem ? [memory.problem] : [];
+    /** Said with the records, not only as a warning: they are this machine's. */
+    const local = memory.problem ? { note: "the lake was not read: these are the records on this machine, with what it had read of other machines' runs before" } : {};
     const db = openRunsDb(project.paths.stateDir);
     if (!db) {
       if (target.kind === "run") throw missingRun(target.value!);
-      const note = elsewhereNote(project);
+      const note = { ...elsewhereNote(project), ...local };
       const data: LogsData = ctx.values.runs === true
         ? { mode: "runs", target, runs: [], limit: RUNS_LIMIT, ...note }
         : { mode: "logs", target, steps: [], followed: false, ...note };
@@ -208,7 +210,7 @@ export const logs: CommandImpl<LogsData> = {
       const { dead } = runningEntries(db, project.timezone);
       if (ctx.values.runs === true) {
         const data = listRuns(ctx, db, target, failed, dead);
-        return { data: data.mode === "runs" && data.runs.length === 0 ? { ...data, ...elsewhereNote(project) } : data, problems: unread, next: [] };
+        return { data: { ...data, ...(data.mode === "runs" && data.runs.length === 0 ? elsewhereNote(project) : {}), ...local }, problems: unread, next: [] };
       }
 
       const { steps, run } = stepsFor(db, target, failed, dead);
@@ -231,7 +233,7 @@ export const logs: CommandImpl<LogsData> = {
         return { data: { mode: "logs", target, steps: logsOut.map(strip), followed: true, ...(after ? { after } : {}) }, problems: unread, next };
       }
       const silent = logsOut.every((l) => l.log === null) && !after;
-      return { data: { mode: "logs", target, steps: logsOut.map(strip), followed: false, ...(after ? { after } : {}), ...(silent ? elsewhereNote(project) : {}) }, problems: unread, next };
+      return { data: { mode: "logs", target, steps: logsOut.map(strip), followed: false, ...(after ? { after } : {}), ...(silent ? elsewhereNote(project) : {}), ...local }, problems: unread, next };
     } finally {
       db.close();
     }

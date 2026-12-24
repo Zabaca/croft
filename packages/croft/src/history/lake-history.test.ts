@@ -346,6 +346,32 @@ export default ingest({ key: "id", async *rows({ http }) { yield await (await ht
     expect([seen.lastOkAt !== null && Date.parse(seen.lastOkAt) <= Date.now()], JSON.stringify(seen)).toEqual([true]);
   }, 180_000);
 
+  maybe("logs shows this machine's records, and says they are its own, when the lake or its secrets cannot be had", async () => {
+    const lake = await rig.lake();
+    const a = machine(lake, "machine-a");
+    const id = (await run(a)).json.data.runId;
+    const env = readFileSync(join(a.root, ".env"), "utf8");
+    const file = join(a.root, "croft.json");
+    const config = JSON.parse(readFileSync(file, "utf8"));
+    const gone = [
+      // The catalog answers no one.
+      () => writeFileSync(file, JSON.stringify({ ...config, lake: { ...config.lake, catalog: { ...config.lake.catalog, port: 1 } } })),
+      // No secret at all.
+      () => writeFileSync(join(a.root, ".env"), ""),
+    ];
+    for (const lose of gone) {
+      writeFileSync(file, JSON.stringify(config));
+      writeFileSync(join(a.root, ".env"), env);
+      lose();
+      const listed = await own({ ...a, env: { CROFT_EXTENSION_DIR: ready.dir } }, ["logs", "--runs"]);
+      expect([listed.exit, listed.json.problems.map((p: any) => [p.severity, p.details?.unread]), listed.json.data.runs.map((r: any) => r.runId ?? r.id)], listed.stdout)
+        .toEqual([0, [["warning", true]], [id]]);
+      expect(listed.json.data.note, listed.stdout).toContain("on this machine");
+      const one = await own({ ...a, env: { CROFT_EXTENSION_DIR: ready.dir } }, ["logs", "noisy"]);
+      expect([one.exit, one.json.data.steps[0].runId, one.json.data.note.includes("on this machine")], one.stdout).toEqual([0, id, true]);
+    }
+  }, 180_000);
+
   maybe("the note of a holder that stopped replaces no record its run had made", async () => {
     const lake = await rig.lake();
     const a = machine(lake, "machine-a");
