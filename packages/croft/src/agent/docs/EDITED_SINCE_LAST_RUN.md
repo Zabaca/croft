@@ -10,6 +10,26 @@ it once ("DuckDB upgraded (1.5.5 → 2.0.0)") and this warning does not appear. 
 unedited only when the file is not newer than that build: one checked out again since (git sets the file's time)
 reads as edited, and the next run rebuilds it all the same.
 
+A new Bun alone is not an edit either. croft records what each TypeScript code hash was made from, and when the
+files and what each import loads are the same and only Bun prints them otherwise, it keeps the old hash. It can
+only tell with a record made before the Bun upgrade: upgrade croft first, run croft run once on each machine, then
+upgrade Bun. Moving both at once, or Bun first, leaves nothing to compare with: every asset the two Buns print
+differently reads as edited once, though nothing was edited, and croft run <asset> clears it.
+
+In a lake shared by two Buns, a comment edit may make the machine on the other Bun than the one that built the table
+rebuild it once; then both agree. Keep the machines' files the same: two Buns whose files differ, in comments only too,
+can rebuild by turns.
+
+It also reads as edited after a Bun upgrade, and croft run <asset> clears it, where croft cannot tell what the
+code was made from:
+
+- a macro, or an import attribute other than the ones that say how to read a file (type "json", "jsonc", "toml",
+  "yaml", "text", "file");
+- an import() or require() of a computed name;
+- an import that nothing uses, which looks like a macro: write import type for a type;
+- an import croft cannot follow, such as a bare path that only a tsconfig baseUrl finds;
+- a tsconfig.json or package.json that changed while the croft command that ran the asset was running.
+
 What the next run does depends on the kind of asset:
 
 - An SQL asset or a full-refresh TypeScript transform: the next run rebuilds the whole table with the new code.
