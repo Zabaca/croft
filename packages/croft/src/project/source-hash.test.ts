@@ -116,7 +116,7 @@ interface Kind {
   relink?: Record<string, string>;
   edit: Record<string, string>;
   /** This Bun prints the same after the edit: only the source hash sees it (a setting, or a file the bundle leaves
-   *  out, as it does a #subpath import). */
+   *  out). */
   samePrint?: true;
 }
 
@@ -181,7 +181,6 @@ const KINDS: Record<string, Kind> = {
   "a #subpath import": {
     files: () => ({ "package.json": `{"imports":{"#x":"./lib/x.ts"}}`, "assets/a.ts": asset(`import { x } from "#x";`, "x"), "lib/x.ts": "export const x = 1;" }),
     edit: { "lib/x.ts": "export const x = 2;" },
-    samePrint: true,
   },
   "a linked local package": {
     files: () => ({ "assets/a.ts": asset(`import { x } from "mine";`, "x") }),

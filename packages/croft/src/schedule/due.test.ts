@@ -476,6 +476,40 @@ export default ingest({
     }
   });
 
+  test("a \"#subpath\" pointed elsewhere in package.json is seen, though no code file changed", async () => {
+    const feed = `import { ingest } from "@zabaca/croft";
+import { tag } from "#tag";
+export default ingest({ key: "id", schedule: "every hour", async *rows() { yield [{ id: 1, v: tag }]; } });
+`;
+    const manifest = (to: string) => JSON.stringify({ type: "module", imports: { "#tag": to } });
+    const p = schedProject({
+      "assets/feed.ts": feed, "package.json": manifest("./helpers/one.ts"),
+      "helpers/one.ts": `export const tag = "one";\n`, "helpers/two.ts": `export const tag = "two";\n`,
+    });
+    await work(p, "2026-09-22T10:05:00Z");
+    const first = factsOf(p).feed!.codeHash;
+    const db = p.db();
+    db.approveCode("feed", first!);
+    db.close();
+    recordStep(p, { asset: "feed", at: "2026-09-22T10:05:00Z", status: "ok" });
+    expect(view(await work(p, "2026-09-22T11:00:30Z"), "feed").held).toBeNull();
+
+    writeFileSync(join(p.root, "package.json"), manifest("./helpers/two.ts"));
+    utimesSync(join(p.root, "package.json"), at("2026-09-22T10:51:00Z"), at("2026-09-22T10:51:00Z"));
+    // Bun keeps a package.json it has read for the life of a process, and a tick is a process: judged in one of its own.
+    const script = `const { loadProject } = await import(${JSON.stringify(join(import.meta.dir, "../project/root.ts"))});
+const { RunsDb } = await import(${JSON.stringify(join(import.meta.dir, "../history/runs-db.ts"))});
+const { dueWork } = await import(${JSON.stringify(join(import.meta.dir, "due.ts"))});
+const project = loadProject({ root: process.argv[1] }), now = new Date("2026-09-22T11:05:00Z");
+const db = RunsDb.open(project.paths.stateDir, { now: () => now });
+const w = await dueWork({ project, runs: db, now, store: true });
+db.close();
+console.log(JSON.stringify(w.views.find((v) => v.asset === "feed").held?.code ?? null));`;
+    const tick = Bun.spawnSync([process.execPath, "-e", script, p.root], { cwd: p.root });
+    expect(tick.stdout.toString().trim(), tick.stderr.toString()).toBe(`"SCHEDULE_HELD"`);
+    expect(factsOf(p).feed!.codeHash).not.toBe(first);
+  });
+
   test("an approval since the facts were read looks again, even if the key missed a change", async () => {
     const p = await pipeline();
     const path = join(p.root, "assets/issues.ts");

@@ -1,7 +1,8 @@
 # EDITED_SINCE_LAST_RUN: the asset's code changed since its table was built (warning)
 
-croft status and croft context report an asset whose code changed since its last run: its file, the lib/ code
-it imports, or croft.json's timezone. Whitespace and comments do not count. Its table still holds what the
+croft status and croft context report an asset whose code changed since its last run: its file, the code of the
+project it imports (however it names it: a relative path, a "#subpath", a tsconfig alias), or croft.json's
+timezone. Whitespace and comments do not count. Its table still holds what the
 older code made.
 
 A new DuckDB alone is not an edit. An SQL asset's code hash is a hash of DuckDB's parse tree, so croft 0.4's

@@ -19,7 +19,7 @@
 //   4. Hand-written validation of the default export against the public types, so every message names
 //      the key, what was expected and what was found.
 import { existsSync, readFileSync, realpathSync } from "node:fs";
-import { builtinModules } from "node:module";
+import { builtinModules, createRequire } from "node:module";
 import { dirname, extname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { pathToFileURL } from "node:url";
 import { CroftError, problem, type Code, type ProblemInit } from "../core/errors.ts";
@@ -146,7 +146,7 @@ export async function loadTsAsset(asset: Pick<DiscoveredAsset, "name" | "file" |
     out.problems.push(buildProblem(bundle.errors, name, file, root));
     return finish();
   }
-  out.packages = packageVersions(bundle.imports, path, bundle.importedFrom);
+  out.packages = bundleVersions(bundle, path);
   const printed = fingerprintOf(normalizeBundle(bundle.code, path), out.packages, project.timezone);
   out.codeHash = o.isolated ? printed : await (await import("./source-hash.ts")).recordedCodeHash(printed, path, project, { since, bundle });
   const requests = detectRequests(bundle.code, bundle.imports);
@@ -379,6 +379,11 @@ export type BundleResult =
     /** Where each external package is first imported from (a folder): a package only a local package imports is
      *  looked up from that package, as Bun finds it at run time. */
     importedFrom: Record<string, string>;
+    /** What an import left to the run stands for, where its name alone does not say (ownImport): the package a
+     *  "#subpath" goes to, or the bytes of a file of the project that is not code. Counted like a package's version. */
+    stands: Record<string, string>;
+    /** Files besides the build's own that say which of the above it is: a change to one is read again (the tick). */
+    reads: string[];
     /** The files the build read, absolute. */
     inputs: string[];
     /** Each import of each of those files, as this build resolved it (source-hash.ts). */
@@ -411,18 +416,34 @@ const BUILD = {
   throw: false,
 } as const;
 
-/** The plugin that bundles local packages like lib/ and notes where each other package is imported from. */
-function localPackages(importedFrom: Record<string, string>, linked: Map<string, string>): Bun.BunPlugin {
+/** What the plugin saw of the imports, for BundleResult. */
+interface Seen {
+  importedFrom: Record<string, string>;
+  linked: Map<string, string>;
+  stands: Map<string, Set<string>>;
+  reads: Set<string>;
+}
+
+/** The plugin that bundles the project's own code where an import's name looks like a package's (a local package,
+ *  a "#subpath", a tsconfig baseUrl path) and notes where each other package is imported from. */
+function ownCode({ importedFrom, linked, stands, reads }: Seen): Bun.BunPlugin {
   return {
-    name: "croft-local-packages",
+    name: "croft-own-code",
     setup(build) {
       build.onResolve({ filter: /^[^./]/ }, (args) => {
         if (args.kind.startsWith("entry-point") || isBuiltin(args.path)) return undefined;
-        const file = linkedPackageFile(args.path, args.importer);
-        if (file) {
-          // Bun 1.3.14's list of the build's imports does not say where a plugin sent one.
-          linked.set(`${realpathSync(args.importer)}\0${args.path}`, file);
+        // Bun 1.3.14's list of the build's imports does not say where a plugin sent one.
+        const bundled = (file: string) => {
+          linked.set(`${realpathSync(args.importer)}\0${args.kind}\0${args.path}`, file);
           return { path: file };
+        };
+        const file = linkedPackageFile(args.path, args.importer);
+        if (file) return bundled(file);
+        const own = ownImport(args.path, args.importer, args.kind);
+        if (own && "code" in own) return bundled(own.code);
+        if (own) {
+          stands.set(args.path, (stands.get(args.path) ?? new Set()).add(own.stands));
+          reads.add(own.reads);
         }
         importedFrom[packageName(args.path)] ??= dirname(args.importer);
         // Anything else as without the plugin: a tsconfig alias is bundled, a package stays external.
@@ -432,16 +453,86 @@ function localPackages(importedFrom: Record<string, string>, linked: Map<string,
   };
 }
 
+const CODE = new Set([".ts", ".tsx", ".js", ".jsx", ".mts", ".cts", ".mjs", ".cjs"]);
+
+/** The folder of the package.json a file belongs to, and the name that file gives the package. */
+function packageOf(path: string): { dir: string; name: string | null } | null {
+  for (let dir = dirname(path); ; dir = dirname(dir)) {
+    const file = join(dir, "package.json");
+    if (existsSync(file)) {
+      try {
+        const name = (JSON.parse(readFileSync(file, "utf8")) as { name?: unknown }).name;
+        return { dir, name: typeof name === "string" ? name : null };
+      } catch {
+        return { dir, name: null };
+      }
+    }
+    if (dirname(dir) === dir) return null;
+  }
+}
+
+/**
+ * What an import that looks like a package's loads, when it is not an installed package by that name: a "#subpath"
+ * of package.json's "imports", a package's import of itself, or a path only a tsconfig baseUrl finds. `packages:
+ * "external"` leaves all three to the run, so an edit to what they load would not change the code hash.
+ * `code` is a file to bundle like a relative import; `stands` is what to count for anything else.
+ */
+function ownImport(specifier: string, importer: string, kind: string): { code: string } | { stands: string; reads: string } | null {
+  if (packageName(specifier) === "@zabaca/croft") return null;
+  try {
+    const from = realpathSync(importer);
+    const home = packageOf(from);
+    const subpath = specifier.startsWith("#");
+    const resolved = kind === "require-call" ? createRequire(from).resolve(specifier) : Bun.resolveSync(specifier, dirname(from));
+    if (!isAbsolute(resolved)) return null;
+    const file = realpathSync(resolved);
+    if (inNodeModules(file)) {
+      if (!subpath) return null;
+      const parts = file.split(sep);
+      const at = parts.lastIndexOf("node_modules");
+      const name = parts.slice(at + 1, at + (parts[at + 1]!.startsWith("@") ? 3 : 2)).join("/");
+      const manifest = join(parts.slice(0, at + 1).join(sep), name, "package.json");
+      const version = (JSON.parse(readFileSync(manifest, "utf8")) as { version?: unknown }).version;
+      return { stands: `${name}@${String(version)}`, reads: manifest };
+    }
+    if (subpath || (home?.name && packageName(specifier) === home.name)) {
+      // Its own files, or a local package's. Anything else is a package Bun keeps outside node_modules (its cache).
+      const at = packageOf(file);
+      const own = (home && file.startsWith(home.dir + sep)) || (at?.name && linkedPackageDir(at.name, from) === at.dir);
+      if (!own) return null;
+    } else {
+      // A baseUrl path is the end of the file it names; a package's files do not end with its name and subpath.
+      const bare = (path: string) => (CODE.has(extname(path)) ? path.slice(0, -extname(path).length) : path);
+      const asked = bare(specifier).split("/").join(sep);
+      if (![bare(file), bare(file).replace(new RegExp(`${escapeRegExp(sep)}index$`), "")].some((p) => p.endsWith(sep + asked))) return null;
+    }
+    return CODE.has(extname(file)) ? { code: file } : { stands: `file:${new Bun.CryptoHasher("sha256").update(readFileSync(file)).digest("hex")}`, reads: file };
+  } catch {
+    return null;                                      // Unresolvable: the build says so, or the run does.
+  }
+}
+
+/** The package.json and tsconfig.json over each file the build read: they say where a "#subpath" or an alias goes. */
+function settingsOver(files: readonly string[]): string[] {
+  const out = new Set<string>();
+  for (const name of ["package.json", "tsconfig.json"]) {
+    for (let dir of new Set(files.map((f) => dirname(f)))) {
+      for (; !existsSync(join(dir, name)) && dirname(dir) !== dir; dir = dirname(dir));
+      if (existsSync(join(dir, name))) out.add(join(dir, name));
+    }
+  }
+  return [...out];
+}
+
 /** Bundle one asset with its project imports and its local packages (linkedPackageFile). Registry packages stay
  *  external, so only the user's own code is hashed; their versions count instead. The one build gives the
  *  fingerprint and, in its list of what it read and resolved, what the source hash is made of (source-hash.ts):
  *  asking for that list changes nothing Bun prints. */
 export async function bundleTs(entry: string): Promise<BundleResult> {
-  const importedFrom: Record<string, string> = {};
-  const linked = new Map<string, string>();
+  const seen: Seen = { importedFrom: {}, linked: new Map(), stands: new Map(), reads: new Set() };
   let result: Awaited<ReturnType<typeof Bun.build>>;
   try {
-    result = await Bun.build({ entrypoints: [entry], ...BUILD, plugins: [localPackages(importedFrom, linked)], metafile: true });
+    result = await Bun.build({ entrypoints: [entry], ...BUILD, plugins: [ownCode(seen)], metafile: true });
   } catch (e) {
     // With throwing on, Bun.build rejects with an AggregateError of BuildMessages [verified]; keep the
     // same result shape should it ever do so with throw: false.
@@ -454,7 +545,9 @@ export async function bundleTs(entry: string): Promise<BundleResult> {
   }
   const code = await result.outputs[0]!.text();
   const imports = new Bun.Transpiler({ loader: "js" }).scanImports(code).map((i) => i.path);
-  return { ok: true, code, imports, importedFrom, ...read((result as { metafile?: Metafile }).metafile, linked) };
+  const { inputs, edges } = read((result as { metafile?: Metafile }).metafile, seen.linked);
+  const stands = Object.fromEntries([...seen.stands].filter(([s]) => imports.includes(s)).map(([s, to]) => [s, [...to].sort().join(" ")]));
+  return { ok: true, code, imports, importedFrom: seen.importedFrom, inputs, edges, stands, reads: [...seen.reads, ...settingsOver(inputs)] };
 }
 
 interface Metafile {
@@ -473,7 +566,7 @@ function read(metafile: Metafile | undefined, linked: ReadonlyMap<string, string
       const specifier = i.original ?? i.path;
       const external = i.external === true;
       const untold = i.path === specifier && !/^[./]/.test(specifier);
-      const file = external ? i.path : linked.get(`${real}\0${specifier}`) ?? (untold ? null : resolve(i.path));
+      const file = external ? i.path : linked.get(`${real}\0${i.kind}\0${specifier}`) ?? (untold ? null : resolve(i.path));
       edges.push({ importer, specifier, kind: i.kind, external, path: file, attributes: i.with ?? null });
     }
   }
@@ -484,7 +577,7 @@ function read(metafile: Metafile | undefined, linked: ReadonlyMap<string, string
  *  1.3.14 does not know the option and says yes, so a macro is told there by the import the build left out. */
 export async function bundlesWithoutMacros(entry: string): Promise<boolean> {
   try {
-    const result = await Bun.build({ entrypoints: [entry], ...BUILD, plugins: [localPackages({}, new Map())], macros: false } as Parameters<typeof Bun.build>[0]);
+    const result = await Bun.build({ entrypoints: [entry], ...BUILD, plugins: [ownCode({ importedFrom: {}, linked: new Map(), stands: new Map(), reads: new Set() })], macros: false } as Parameters<typeof Bun.build>[0]);
     return result.success;
   } catch {
     return false;
@@ -530,6 +623,11 @@ export function packageVersions(imports: readonly string[], from: string, import
   return out;
 }
 
+/** What the code hash counts beside the code: the installed packages' versions, and BundleResult's `stands`. */
+export function bundleVersions(bundle: Extract<BundleResult, { ok: true }>, entry: string): Record<string, string | null> {
+  return { ...packageVersions(bundle.imports, entry, bundle.importedFrom), ...bundle.stands };
+}
+
 function installedVersion(name: string, dir: string): string | null {
   for (let cur = dir; ; cur = dirname(cur)) {
     const pkg = join(cur, "node_modules", name, "package.json");
@@ -561,7 +659,7 @@ export async function tsFingerprint(entry: string, project: TsProject): Promise<
     const { severity: _s, code: _c, docs: _d, ...init } = buildProblem(bundle.errors, name, rel(project.root, entry), project.root);
     throw new CroftError("ASSET_INVALID", init);
   }
-  const printed = fingerprintOf(normalizeBundle(bundle.code, entry), packageVersions(bundle.imports, entry, bundle.importedFrom), project.timezone);
+  const printed = fingerprintOf(normalizeBundle(bundle.code, entry), bundleVersions(bundle, entry), project.timezone);
   const { recordedCodeHash } = await import("./source-hash.ts");
   return recordedCodeHash(printed, entry, project, { since, bundle });
 }

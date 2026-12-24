@@ -364,7 +364,8 @@ async function bundle(root: string, path: string, timezone: string): Promise<Bun
   } catch {
     return { hashIn: null, files: [...files], packages: {} };
   }
-  const packages = ts.packageVersions(b.imports, path);
+  for (const f of b.reads) files.add(relPath(root, f));
+  const packages = ts.bundleVersions(b, path);
   const code = ts.normalizeBundle(b.code, path);
   // In another zone (a time zone change): the same fingerprint of the same bundle.
   return { hashIn: (z) => (z === timezone ? current : ts.fingerprintOf(code, packages, z)), files: [...files], packages };

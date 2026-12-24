@@ -79,7 +79,7 @@ export async function sourceHash(entry: string, project: TsProject, since: numbe
       for (const f of graph.files) files.add(realpathSync(f));
       for (const ref of graph.packages) {
         // A "#subpath" import the scan could not follow to a file.
-        if (ref.specifier.startsWith("#")) return null;
+        if (ref.specifier.startsWith("#") && !built.stands[ref.specifier]) return null;
         imported.add(ref.specifier);
         importedFrom[ts.packageName(ref.specifier)] ??= dirname(ref.from);
       }
@@ -129,7 +129,7 @@ export async function sourceHash(entry: string, project: TsProject, since: numbe
     };
     if ([...files].some((f) => changed(f, since)) || [...configs.keys()].some((f) => changed(f, Math.min(since, STARTED)))) return null;
 
-    const packages = Object.entries(ts.packageVersions([...imported], first, importedFrom)).sort();
+    const packages = Object.entries({ ...ts.packageVersions([...imported], first, importedFrom), ...built.stands }).sort();
     return sha(JSON.stringify({ v: 1, timezone: project.timezone, env: INLINED, packages, files: parts, loads: [...loads].sort() }));
   } catch {
     return null;
