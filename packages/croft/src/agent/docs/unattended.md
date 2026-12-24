@@ -63,7 +63,8 @@ settings; croft logs <runId> still shows it.
 
 In a lake project other machines do not take such a run for a good one: until the after command has ended and the lake
 has been told, it is `after_pending` there, and it stays so if nothing follows. At its end the run waits up to 10
-minutes for a lake that another machine holds, after the alert is sent, and says on stderr when it could not.
+minutes for a lake that another machine holds, after the alert is sent. It says on stderr that it waits and for whom, a
+stop signal ends the wait (the run keeps its own result), and it says when the lake could not be told.
 
 ## The ping
 

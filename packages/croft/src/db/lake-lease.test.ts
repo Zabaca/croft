@@ -227,6 +227,26 @@ globalThis.Date = class extends Real { constructor(...a: any[]) { if (a.length) 
     expect(again.code, again.stdout).toBe(0);
   }, 180_000);
 
+  maybe("a lease table made before it listed dead holders gets the column, and one croft may not change is said with the statement", async () => {
+    const lake = await rig.lake();
+    api.feed("swell", { total: 2 });
+    const a = machine(lake, "a", ["swell"]);
+    expect((await run(a).done).code).toBe(0);
+    // As main made it between the lease and the history (2f627cd).
+    await rig.pg.sql("ALTER TABLE public.croft_lease DROP COLUMN dead", lake.db);
+    const upgraded = await run(a).done;
+    expect(upgraded.code, upgraded.stdout).toBe(0);
+    expect((await start(a, "maintain").done).code).toBe(0);
+    await rig.pg.sql(`ALTER TABLE public.croft_lease DROP COLUMN dead; ALTER TABLE public.croft_lease OWNER TO postgres; GRANT SELECT, INSERT, UPDATE, DELETE ON public.croft_lease TO "${WRITER_LOGIN.user}"`, lake.db);
+    const refused = await run(a).done;
+    expect(refused.code, refused.stdout).not.toBe(0);
+    const statement = /run, once: (.*) \(croft docs lake\)$/.exec(refused.json!.problems[0].hint as string)?.[1];
+    expect(statement, refused.stdout).toBe("ALTER TABLE public.croft_lease ADD COLUMN IF NOT EXISTS dead text;");
+    await rig.pg.sql(statement!, lake.db);
+    const again = await run(a).done;
+    expect(again.code, again.stdout).toBe(0);
+  }, 180_000);
+
   maybe("two runs of one machine share the lease, and the last one gives it up", async () => {
     const lake = await rig.lake();
     api.feed("alpha", { total: 2 });

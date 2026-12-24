@@ -121,6 +121,7 @@ import { backfillUnsupported, buildFirst, isGlob, loadErrors, planRun, type Plan
 import { rebuildQuestion, Rebuilds, rebuildTrashes } from "./rebuild.ts";
 import { redactValue } from "./redact.ts";
 import { sendHistory } from "../history/lake-history.ts";
+import { takeUnsent } from "../history/lake-unsent.ts";
 import { overdueJobs } from "../schedule/overdue.ts";
 import { runSqlStep } from "./sql.ts";
 import { staleReasons } from "./staleness.ts";
@@ -664,6 +665,8 @@ async function readTheLake(o: RunnerOptions, warehouse: DuckWarehouse, events: E
       await lease?.release();
       const err = croftError(e);
       if (!err || err.code === "DB_BUSY" || err.code === "LAKE_LEASE_LOST" || err.code === "INTERRUPTED") throw e;
+      // Every delay is tried, also after an attach that waited out its connect timeouts: a host that was away that
+      // long may be back after the next one, and a run that waits is better than one that fails.
       const delay = delays[attempt];
       if (!err.problem.retryable || delay === undefined) return { why: err };
       const event: RunEvent = { type: "retry", asset: "the lake", code: err.code, nextRetryAt: formatInstant(new Date(Date.now() + delay), o.project.timezone) };
@@ -917,6 +920,8 @@ async function runSteps(o: RunnerOptions): Promise<RunOutcome> {
       // the lake is refused it (db/lease-lost.ts), and its next run sends it.
       const sent = lakeRead && warehouse
         ? await sendHistory({ project, env, warehouse, runs, ending: { runId, status, summary: stored } }) : null;
+      // On the run's own result, so that whoever follows it or asks `croft wait` is told.
+      stored.problems.push(...redactValue(takeUnsent(), env));
       runs.finishRun(runId, status, stored);
       sent?.();
       // Whatever the run's end: a failed run kept its staging for 3 days "for inspection" (7 MB in a lake trial), and nothing reads it: the

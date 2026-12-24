@@ -32,7 +32,7 @@ import type { ProjectEnv } from "../project/env.ts";
 import type { Project } from "../project/root.ts";
 import { adoptLakeSources, bunEngine } from "../project/source-hash.ts";
 import type { CatalogAsset } from "./catalog.ts";
-import { applyHistory, type LakeHistory, readHistory } from "./lake-history.ts";
+import { applyHistory, type LakeHistory, machineClock, readHistory } from "./lake-history.ts";
 import { probeLake } from "./lake-mark.ts";
 import { type CatalogEntry, RUNS_DB_FILE, RunsDb } from "./runs-db.ts";
 
@@ -161,7 +161,7 @@ async function readLake(catalog: Catalog, project: Project, env: () => ProjectEn
     await addPendingWrites(catalog, sql, entries);
     // What the lake's code hashes were made from (project/source-hash.ts).
     await adoptLakeSources(sql, project.paths.stateDir, entries);
-    return { entries, history: await readHistory(sql, runs) };
+    return { entries, history: await readHistory(sql, runs, { postgres: project.config.lake?.kind === "postgres", machine: () => machineClock(env()) }) };
   };
   const read = { purpose: "read what the lake records" };
   try {

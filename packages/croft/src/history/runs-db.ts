@@ -8,6 +8,7 @@ import { randomInt } from "node:crypto";
 import { CroftError, problem } from "../core/errors.ts";
 import { currentIdentity, type ProcessIdentity } from "../core/proc.ts";
 import type { LockHolder, Problem, StepResult } from "../core/types.ts";
+import { AFTER_PENDING_RECORD, readRunRecord } from "./logs.ts";
 import type { SchedulingSetting } from "../schedule/os.ts";
 
 export const RUNS_DB_FILE = "runs.sqlite";
@@ -789,11 +790,13 @@ export class RunsDb {
 
   /** When a job last ran to a good end, and when it first ran at all; null for a job with no ended run. */
   jobTimes(job: string): { lastGood: string | null; first: string } | null {
-    const row = this.sqlite.query(
-      `SELECT max(CASE WHEN status = 'succeeded' THEN coalesce(finished_at, started_at) END) AS good, min(started_at) AS first
-       FROM runs WHERE job = ? AND status <> 'running'`,
-    ).get(job) as { good: string | null; first: string | null };
-    return row.first === null ? null : { lastGood: row.good, first: row.first };
+    const { first } = this.sqlite.query("SELECT min(started_at) AS first FROM runs WHERE job = ? AND status <> 'running'").get(job) as { first: string | null };
+    if (first === null) return null;
+    const succeeded = this.sqlite.query("SELECT id, coalesce(finished_at, started_at) AS at FROM runs WHERE job = ? AND status = 'succeeded' ORDER BY at DESC")
+      .iterate(job) as IterableIterator<{ id: string; at: string }>;
+    // One whose after command has not ended (killed meanwhile, or still going) is not good yet, here as on every machine.
+    for (const run of succeeded) if (!readRunRecord(this.stateDir, run.id, AFTER_PENDING_RECORD)) return { lastGood: run.at, first };
+    return { lastGood: null, first };
   }
 
   /** The requests a run sent to budgeted hosts, counted by host and minute. */

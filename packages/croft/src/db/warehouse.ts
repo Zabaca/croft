@@ -773,7 +773,7 @@ export class DuckWarehouse implements Warehouse {
    * earlier holder can commit from then on. A command calls it before it reads anything it will decide from, and
    * releases it when it has written the last of it. Null on any other warehouse. Waits up to `waitMs` (else as a write waits) while another machine holds it.
    */
-  async holdLease(o: { what: string; runId?: string | null; waitMs?: number; signal?: AbortSignal }): Promise<Lease | null> {
+  async holdLease(o: { what: string; runId?: string | null; waitMs?: number; signal?: AbortSignal; onWait?: (holder: LockHolder) => void }): Promise<Lease | null> {
     if (!this.lake?.lease) return null;
     const lease = await this.takeLease(o);
     await testPause("taken");
@@ -797,11 +797,15 @@ export class DuckWarehouse implements Warehouse {
     }
   }
 
-  private takeLease(o: { what: string; runId?: string | null; waitMs?: number; signal?: AbortSignal }): Promise<Lease> {
+  private takeLease(o: { what: string; runId?: string | null; waitMs?: number; signal?: AbortSignal; onWait?: (holder: LockHolder) => void }): Promise<Lease> {
     return holdLease(this.lake!.lease!(), {
       what: o.what, runId: o.runId || null, waitMs: o.waitMs ?? this.waitCap("write"), ...(o.signal ? { signal: o.signal } : {}),
       ...(this.o.noticeAfterMs !== undefined ? { noticeAfterMs: this.o.noticeAfterMs } : {}),
-      onWait: (h, ms) => this.told({ pid: null, program: "croft", action: "write", since: h.since, host: h.host, what: h.what, ...(h.runId ? { runId: h.runId } : {}) }, ms),
+      onWait: (h, ms) => {
+        const holder: LockHolder = { pid: null, program: "croft", action: "write", since: h.since, host: h.host, what: h.what, ...(h.runId ? { runId: h.runId } : {}) };
+        if (o.onWait) o.onWait(holder);
+        else this.told(holder, ms);
+      },
     });
   }
 
@@ -983,7 +987,10 @@ export class DuckWarehouse implements Warehouse {
   /** Close synchronously at process exit. */
   closeSyncForExit(): void {
     if (this.closeTimer) clearTimeout(this.closeTimer);
-    if (this.abandoned) return;
+    // A lake still in use when the process ends (a stopped run gave up waiting for it) may have a statement the catalog
+    // never answers, holding DuckDB's lock: closing would block this thread for good, inside process.exit, where no
+    // timer fires. Nothing of a lake is on this disk to close.
+    if (this.abandoned || (this.lake && this.leases > 0)) return;
     for (const c of this.conns) {
       try {
         c.disconnectSync();

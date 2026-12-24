@@ -11,6 +11,7 @@ import { CODES, CroftError, EXIT, exitCodeFor, problem } from "../core/errors.ts
 import type { Confirmation, Envelope, Problem } from "../core/types.ts";
 import { armEnder, forgetLostLeases } from "../db/lease-lost.ts";
 import { staysHere } from "../history/lake-scrub.ts";
+import { takeUnsent } from "../history/lake-unsent.ts";
 import { didYouMean } from "../project/suggest.ts";
 import { listenForStop } from "../run/stop.ts";
 import type { Command, CommandResult, OptionSpec } from "./command.ts";
@@ -126,6 +127,7 @@ export async function main(argv: readonly string[], io: MainIO = {}): Promise<nu
   let failure: { problem: Problem; exit: number } | undefined;
   // A lake a command before this one lost is taken again by this one (db/lease-lost.ts).
   forgetLostLeases();
+  takeUnsent();
   /** The exit code once the command's output is out: a process still running then is only waiting on a stuck call. */
   let emitted: number | undefined;
   // croft serve answers on after anything it loses, and takes no lake itself.
@@ -182,17 +184,24 @@ export async function main(argv: readonly string[], io: MainIO = {}): Promise<nu
     // An unattended run that stopped with no result: nobody reads this output, so it is alerted (D213). A run that
     // returns a result is told by the run itself (run/unattended.ts).
     if (stop) await alertStopped(ctx, argv, failure);
-  } finally {
-    stop?.dispose();
   }
 
+  // A run told to stop must end: a step it gave up on, stuck on a catalog that answers nothing, would hold the process.
+  if (io.endStuck && stop?.signal.aborted) setTimeout(() => process.exit(emitted), STOPPED_LINGER_MS).unref();
   try {
     return (emitted = emit(ctx, render, name, cmd, result, failure));
   } catch (e) {
     // Data that cannot be serialized (a cycle, say) is croft's bug; report it rather than crash.
     return (emitted = emit(ctx, render, name, cmd, undefined, toFailure(e)));
+  } finally {
+    // Only now, and never in the croft bin: one stop often arrives twice, and a copy that found nobody listening
+    // would end the process before its result was out, or with the signal's exit code in place of the run's.
+    if (!io.endStuck) stop?.dispose();
   }
 }
+
+/** How long a stopped unattended run may stay after its output is out. */
+const STOPPED_LINGER_MS = 3_000;
 
 /** `--unattended` on a command line, also one croft then refuses. */
 function wantsUnattended(argv: readonly string[]): boolean {
@@ -236,9 +245,12 @@ function emit(ctx: CliContext, render: Render, name: string, cmd: Command | unde
   let envelope: Envelope<unknown>;
   let exit: number;
   if (result?.confirmation && !failure) result = keptHere(ctx, result, result.confirmation);
+  // History the command could not put into its lake, from whichever send it made (history/lake-unsent.ts).
+  const unsent = takeUnsent();
+  if (result && unsent.length) result = { ...result, problems: [...result.problems, ...unsent] };
   if (failure || !result) {
     const p = failure?.problem ?? internalProblem(new Error("command returned no result"));
-    envelope = buildEnvelope({ command: name, ok: false, data: null, problems: [p], next: [], ...meta, durationMs });
+    envelope = buildEnvelope({ command: name, ok: false, data: null, problems: [p, ...unsent], next: [], ...meta, durationMs });
     exit = failure?.exit ?? EXIT.FAILED;
   } else {
     envelope = buildEnvelope({

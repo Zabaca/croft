@@ -26,7 +26,7 @@ import {
   type StepName,
 } from "./lake-maintenance.ts";
 import { markerStatement } from "./modes.ts";
-import { syncHistory } from "../history/lake-history.ts";
+import { lakeNow, syncHistory } from "../history/lake-history.ts";
 import { ensureState, MAINTENANCE_RETRY, maintenanceDue, type MaintenanceState, type PassSummary, writeState } from "./lake-maintenance-state.ts";
 import { storeTlsProblem } from "./store-tls.ts";
 import { openWarehouse } from "./warehouse.ts";
@@ -316,7 +316,7 @@ export async function planProject(project: Project, env: ProjectEnv, o: { now: D
     return await w.read(async (db) => {
       const stats = await lakeStats(db);
       const { snapshots, tables } = await readPlanInput(db);
-      const plan = planExpiry(snapshots, tables, { now: o.now, pins });
+      const plan = planExpiry(snapshots, tables, { now: await lakeNow(db, o.now, project.config.lake!.kind === "postgres"), pins });
       const expiryOptions = await ageBasedExpiryOptions(db);
       const supersededLogRows = await countSuperseded(db);
       return { stats, expire: plan.expire.length, total: plan.total, kept: plan.kept, because: plan.because, assets: plan.assets, pins, expiryOptions, supersededLogRows };

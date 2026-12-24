@@ -5,12 +5,14 @@
 //
 // The rows stay in the catalog: an insert has one row, which DuckLake inlines, and the maintenance flushes the assets'
 // tables only. A row is replaced by its id, so sending one twice leaves one.
+import { CroftError } from "../core/errors.ts";
+import type { LockHolder } from "../core/types.ts";
 import { randomUUID } from "node:crypto";
 import { existsSync, mkdirSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { bookkeepingOf, inliningLimit, inLake, stateObjects } from "../db/bookkeeping.ts";
 import { METADATA_ALIAS } from "../db/lake-alias.ts";
-import { believable, isAhead, mergeClock, readState, sharedClock, type SharedClock, writeState } from "../db/lake-maintenance-state.ts";
+import { believable, CLOCK_SKEW_MS, isAhead, mergeClock, readState, sharedClock, type SharedClock, writeState } from "../db/lake-maintenance-state.ts";
 import { ensureState, hasState } from "../db/state.ts";
 import type { DeadHolder } from "../db/lake-lease.ts";
 import type { DuckWarehouse } from "../db/warehouse.ts";
@@ -21,7 +23,8 @@ import { recordAlive } from "../core/proc.ts";
 import { AFTER_LOG_FILE } from "../run/after.ts";
 import { redactValue } from "../run/redact.ts";
 import { Confirmations, type StoredConfirmation } from "../safety/confirm.ts";
-import { mapStrings, scrubUrls, staysHere } from "./lake-scrub.ts";
+import { mapStrings, scrubRecord, scrubText, staysHere } from "./lake-scrub.ts";
+import { sayUnsent } from "./lake-unsent.ts";
 import { AFTER_PENDING_RECORD, logDir, logPath, readChildRecord, readRunRecord, tail } from "./logs.ts";
 import { FAILED_STATUSES, isRunId, type RunRecord, RunsDb, type StepRecord } from "./runs-db.ts";
 
@@ -55,7 +58,42 @@ export interface LakeHistory {
   runs: { rev: string; record: LakeRun }[];
   confirmations: StoredConfirmation[];
   clock: SharedClock | null;
+  /** How far the lake's clock is ahead of this machine's (skewOf). The times above are the lake's. */
+  skewMs?: number;
 }
+
+// ---- One clock --------------------------------------------------------------------------------------------------------
+// The times a lake holds that another machine goes by (requests to budgets, tokens' ends, the maintenance's stamps) are
+// its Postgres's, whatever the clock of the machine that wrote them: written moved by how far that machine's is off,
+// and read moved back by how far the reader's is. A lake with no server is one machine's folder.
+
+/** This machine's own clock. Not CROFT_NOW, which says what time a command takes it to be, not that the clock is wrong. */
+export function machineClock(env: ProjectEnv): number {
+  const wrong = env.lookup("CROFT_TEST_HARNESS")?.value === "1" ? Number(env.lookup("CROFT_TEST_CLOCK_SKEW_MS")?.value ?? 0) : 0;
+  return Date.now() + wrong;
+}
+
+/** The lake's Postgres's time, and how far it is from this machine's (`machine`), to the minute: nothing within what two
+ *  clocks differ by. The machine's is read on both sides of the question and the nearer one counts: a machine that
+ *  slept while it was asked is not thereby wrong. */
+async function lakeClock(sql: Sql, machine: () => number): Promise<{ nowMs: number; skewMs: number }> {
+  const before = machine();
+  const [row] = await sql.all<{ ms: number | bigint }>(`SELECT * FROM postgres_query('${METADATA_ALIAS}', 'SELECT (extract(epoch FROM clock_timestamp()) * 1000)::bigint AS ms')`);
+  const nowMs = Number(row!.ms);
+  const off = [nowMs - before, nowMs - machine()].reduce((a, b) => (Math.abs(a) <= Math.abs(b) ? a : b));
+  return { nowMs, skewMs: Math.abs(off) > CLOCK_SKEW_MS ? Math.round(off / 60_000) * 60_000 : 0 };
+}
+
+const moved = <T extends string | null>(at: T, ms: number): T => (at === null || !ms ? at : new Date(Date.parse(at) + ms).toISOString() as T);
+/** Requests are counted by the minute: `YYYY-MM-DDTHH:MM`. */
+const movedRequests = (requests: LakeRun["requests"], ms: number): LakeRun["requests"] =>
+  (ms ? requests.map(([host, at, n]) => [host, moved(`${at}:00.000Z`, ms).slice(0, 16), n]) : requests);
+const movedToken = (t: StoredConfirmation, ms: number): StoredConfirmation =>
+  ({ ...t, created_at: moved(t.created_at, ms), expires_at: moved(t.expires_at, ms), used_at: moved(t.used_at, ms) });
+const movedClock = (c: SharedClock, ms: number): SharedClock => (ms ? {
+  baselineAt: moved(c.baselineAt, ms), lastAttemptAt: moved(c.lastAttemptAt, ms), lastOkAt: moved(c.lastOkAt, ms),
+  last: c.last && { ...c.last, startedAt: moved(c.last.startedAt, ms) }, lastError: c.lastError && { ...c.lastError, at: moved(c.lastError.at, ms) },
+} : c);
 
 // ---- To the lake ------------------------------------------------------------------------------------------------------
 
@@ -72,6 +110,10 @@ export interface SendOptions {
   now?: Date;
   /** How long to wait while another machine holds the lake. */
   waitMs?: number;
+  /** Ends that wait; what was not sent is sent by the next command. */
+  signal?: AbortSignal;
+  /** Called once, when the wait has gone on for a while, with who holds the lake. */
+  onWait?: (holder: LockHolder) => void;
 }
 
 /**
@@ -88,31 +130,113 @@ export async function sendHistory(o: SendOptions): Promise<() => void> {
     const ending = o.ending ? o.runs.getRun(o.ending.runId) : null;
     const ended = [...o.runs.unsentRuns(), ...(ending && o.ending ? [{ ...ending, status: o.ending.status, summary: o.ending.summary, finishedAt: (o.now ?? o.runs.now()).toISOString() }] : [])];
     if (!ended.length && !tokens.length && !o.clock) return nothing;
-    const records = ended.map((run) => ({ rev: randomUUID(), record: recordOf(o, run) }));
-    const lease = await o.warehouse.holdLease({ what: "a write", waitMs: o.waitMs ?? SEND_WAIT_MS });
+    // What cannot even be made into a record is left behind like one the lake refuses.
+    const refused: { id: string; why: unknown }[] = [];
+    const records: Sending["records"] = [];
+    for (const run of ended) {
+      try {
+        records.push({ rev: randomUUID(), record: recordOf(o, run) });
+      } catch (e) {
+        refused.push({ id: run.id, why: e });
+      }
+    }
+    const sent: Sending = { records: [], dead: [], tokens: [], clock: false };
     try {
-      const dead = lease ? (await lease.dead()).filter((d) => isRunId(d.runId)) : [];
-      await o.warehouse.write("record the history", async (tx) => {
-        await ensureHistory(tx);
-        await putRuns(tx, records);
-        await putRuns(tx, dead.map((d) => ({ rev: randomUUID(), record: unrecorded(d, o.runs.now()) })), { onlyNew: true });
-        await putConfirmations(tx, tokens, o.runs.now(), o.project.config.lake!.kind === "postgres");
-        await putClock(tx, o.runs, o.env, o.now ?? o.runs.now());
-      }, { runId: o.ending?.runId ?? "", unrecorded: true });
-      if (dead.length) await lease!.buried();
+      await put(o, { records, tokens }, sent, refused);
     } finally {
-      await lease?.release();
+      if (refused.length) sayUnsent(reason(o.env, refused[0]!.why), refused.map((r) => r.id));
     }
     return () => {
       try {
-        for (const r of records) o.runs.markSent(r.record.run.id, r.rev);
-        confirmations.markSent(tokens);
+        for (const r of sent.records) o.runs.markSent(r.record.run.id, r.rev);
+        confirmations.markSent(sent.tokens);
       } catch {
         // Sent again next time, which leaves the lake as it is.
       }
     };
-  } catch {
+  } catch (e) {
+    // Waiting out another machine, or stopped: sent by the next command, and nothing is wrong.
+    const code = ours(e)?.code;
+    if (code !== "DB_BUSY" && code !== "INTERRUPTED") sayUnsent(reason(o.env, e));
     return nothing;
+  }
+}
+
+const ours = (e: unknown): CroftError | null => (e instanceof CroftError ? e : null);
+
+/** Why, in one line, with what a lake's readers may not see taken out. */
+const reason = (env: ProjectEnv, e: unknown): string =>
+  scrubText(env.redact(ours(e)?.problem.message ?? String((e as { message?: unknown } | null)?.message ?? e))).split("\n")[0]!.slice(0, 300);
+
+interface Sending {
+  records: { rev: string; record: LakeRun }[];
+  dead: DeadHolder[];
+  tokens: StoredConfirmation[];
+  clock: boolean;
+}
+
+/** A failure that says nothing of what was being written: the lake is away, held or lost, or the command was stopped. */
+function lakeGone(e: unknown): boolean {
+  const err = ours(e);
+  return err !== null && (err.problem.retryable === true || err.code === "DB_BUSY" || err.code === "INTERRUPTED" || err.code === "LAKE_LEASE_LOST");
+}
+
+/**
+ * One write for all of it. Where the lake takes writes and will not take this one, each part is written by itself, so
+ * that one record it refuses (`refused`) keeps back nothing else. What was written is added to `sent`.
+ */
+async function put(o: SendOptions, what: Pick<Sending, "records" | "tokens">, sent: Sending, refused: { id: string; why: unknown }[]): Promise<void> {
+  const stop = o.signal ? { signal: o.signal } : {};
+  const lease = await o.warehouse.holdLease({ what: "a write", waitMs: o.waitMs ?? SEND_WAIT_MS, ...stop, ...(o.onWait ? { onWait: o.onWait } : {}) });
+  try {
+    const dead = lease ? (await lease.dead()).filter((d) => isRunId(d.runId)) : [];
+    const write = (part: Sending) => o.warehouse.write("record the history", async (tx) => {
+      await ensureHistory(tx);
+      const postgres = o.project.config.lake!.kind === "postgres";
+      const clock = postgres ? await lakeClock(tx, () => machineClock(o.env)) : null;
+      const skew = clock?.skewMs ?? 0;
+      await putRuns(tx, part.records.map((r) => ({ rev: r.rev, record: { ...r.record, requests: movedRequests(r.record.requests, skew) } })));
+      await putRuns(tx, part.dead.map((d) => ({ rev: randomUUID(), record: unrecorded(d, o.runs.now()) })), { onlyNew: true });
+      await putConfirmations(tx, part.tokens.map((t) => movedToken(t, skew)), o.runs.now(), postgres);
+      if (part.clock) await putClock(tx, o.runs, o.env, o.now ?? o.runs.now(), clock);
+    }, { runId: o.ending?.runId ?? "", unrecorded: true, ...stop });
+    const took = (part: Sending) => {
+      sent.records.push(...part.records);
+      sent.dead.push(...part.dead);
+      sent.tokens.push(...part.tokens);
+    };
+    const all: Sending = { records: what.records, dead, tokens: what.tokens, clock: true };
+    try {
+      await write(all);
+      took(all);
+    } catch (first) {
+      if (lakeGone(first)) throw first;
+      const none: Sending = { records: [], dead: [], tokens: [], clock: false };
+      let wrote = false;
+      let other: unknown;
+      for (const part of [{ ...none, dead }, { ...none, tokens: what.tokens }, { ...none, clock: true },
+        ...what.records.map((r) => ({ ...none, records: [r] }))]) {
+        if (!part.records.length && !part.dead.length && !part.tokens.length && !part.clock) continue;
+        try {
+          await write(part);
+          took(part);
+          wrote = true;
+        } catch (e) {
+          if (lakeGone(e)) throw e;
+          if (part.records.length) refused.push({ id: part.records[0]!.record.run.id, why: e });
+          else other = e;
+        }
+      }
+      // Nothing at all went in: the fault is the lake's, not a record's.
+      if (!wrote) {
+        refused.length = 0;
+        throw first;
+      }
+      if (other !== undefined) sayUnsent(reason(o.env, other));
+    }
+    if (dead.length && sent.dead.length === dead.length) await lease!.buried();
+  } finally {
+    await lease?.release();
   }
 }
 
@@ -122,7 +246,8 @@ export async function syncHistory(o: Omit<SendOptions, "ending">): Promise<void>
 }
 
 /** syncHistory for a command that has no warehouse open: one is opened only when there is something to send. */
-export async function syncProject(project: Project, env: ProjectEnv, o: { runId?: string; waitMs?: number } = {}): Promise<boolean> {
+export async function syncProject(project: Project, env: ProjectEnv,
+  o: { runId?: string; waitMs?: number; signal?: AbortSignal; onWait?: (holder: LockHolder) => void } = {}): Promise<boolean> {
   if (!project.config.lake) return true;
   try {
     const runs = RunsDb.open(project.paths.stateDir);
@@ -135,7 +260,7 @@ export async function syncProject(project: Project, env: ProjectEnv, o: { runId?
         ...lakeOption(project, env), isTTY: false, register: false,
       });
       try {
-        await syncHistory({ project, env, warehouse, runs, ...(o.waitMs !== undefined ? { waitMs: o.waitMs } : {}) });
+        await syncHistory({ project, env, warehouse, runs, ...(o.waitMs !== undefined ? { waitMs: o.waitMs } : {}), ...(o.signal ? { signal: o.signal } : {}), ...(o.onWait ? { onWait: o.onWait } : {}) });
       } finally {
         await warehouse.close();
       }
@@ -161,7 +286,7 @@ export function recordOf(o: Pick<SendOptions, "project" | "env" | "runs">, run: 
   const logs: Record<string, string[]> = {};
   const keep = (key: string, path: string) => {
     // Scrubbed before the cut to size, which could leave half a URL that reads as none.
-    const lines = lastLines(path, (x) => scrubUrls(o.env.redact(x)));
+    const lines = lastLines(path, (x) => scrubText(o.env.redact(x)));
     if (lines.length) logs[key] = lines;
   };
   for (const s of steps) {
@@ -171,7 +296,7 @@ export function recordOf(o: Pick<SendOptions, "project" | "env" | "runs">, run: 
   // A command as it was typed holds any .env value the person typed; the data policy would leave a short one.
   const typed = (text: string) => o.env.redact(text);
   const summary = run.summary as { next?: { command: string }[]; confirmation?: { command: string } } | null;
-  return mapStrings(redactValue({
+  return scrubRecord(redactValue({
     run: {
       ...run, argv: run.argv.map(typed), pid: null, procStart: null, bootId: null,
       summary: summary && {
@@ -182,7 +307,7 @@ export function recordOf(o: Pick<SendOptions, "project" | "env" | "runs">, run: 
     },
     steps: steps.map((s) => ({ ...s, logPath: null })),
     logs, requests: o.runs.runRequests(run.id),
-  }, o.env), scrubUrls);
+  }, o.env));
 }
 
 function lastLines(path: string, redact: (text: string) => string): string[] {
@@ -290,13 +415,15 @@ async function readClock(sql: Sql): Promise<SharedClock | null> {
   return row ? JSON.parse(row.value) as SharedClock : null;
 }
 
-async function putClock(tx: Sql, runs: RunsDb, env: ProjectEnv, now: Date): Promise<void> {
+async function putClock(tx: Sql, runs: RunsDb, env: ProjectEnv, now: Date, clock: { nowMs: number; skewMs: number } | null): Promise<void> {
+  const skew = clock?.skewMs ?? 0;
   const read = await readClock(tx);
-  const there = read && believable(read, now);
+  // Judged by the lake's clock: a machine that is behind takes no stamp of the lake's for one from the future.
+  const there = read && believable(read, new Date(Math.max(now.getTime() + skew, clock?.nowMs ?? 0)));
   const local = readState(runs);
   // A failed pass quotes what the store or the catalog answered.
-  const merged = mergeClock(there, local ? mapStrings(sharedClock(local), (t) => scrubUrls(env.redact(t)))
-    : { baselineAt: now.toISOString(), lastAttemptAt: null, lastOkAt: null, last: null, lastError: null });
+  const merged = mergeClock(there, local ? movedClock(mapStrings(sharedClock(local), (t) => scrubText(env.redact(t))), skew)
+    : { baselineAt: moved(now.toISOString(), skew), lastAttemptAt: null, lastOkAt: null, last: null, lastError: null });
   // The row is rewritten only when the clock moved, which a run that made no pass does not do.
   if (there && sameClock(read!, merged)) return;
   await (await bookkeepingOf(tx)).upsert("meta", { key: "$1", value: "$2" }, [CLOCK_KEY, JSON.stringify(merged)]);
@@ -306,7 +433,8 @@ async function putClock(tx: Sql, runs: RunsDb, env: ProjectEnv, now: Date): Prom
 
 /** What the lake has that runs.sqlite lacks. `have`: its runs' revisions (RunsDb lakeRevisions); one this machine has not
  *  sent, or keeps to itself, is not asked for. */
-export async function readHistory(sql: Sql, have: ReadonlyMap<string, string | null>): Promise<LakeHistory> {
+export async function readHistory(sql: Sql, have: ReadonlyMap<string, string | null>,
+  o: { postgres?: boolean; machine?: () => number } = {}): Promise<LakeHistory> {
   const out: LakeHistory = { runs: [], confirmations: [], clock: null };
   if (!(await hasState(sql))) return out;
   out.clock = await readClock(sql);
@@ -324,6 +452,9 @@ export async function readHistory(sql: Sql, have: ReadonlyMap<string, string | n
       `SELECT rev, record FROM _croft.history WHERE run_id IN (${chunk.map((_, i) => `$${i + 1}`).join(", ")})`, chunk.map((w) => w.run_id))) {
       out.runs.push({ rev: r.rev, record: JSON.parse(r.record) as LakeRun });
     }
+  }
+  if (o.postgres && (out.clock || out.confirmations.length || out.runs.some((r) => r.record.requests.length))) {
+    out.skewMs = (await lakeClock(sql, o.machine ?? Date.now)).skewMs;
   }
   return out;
 }
@@ -350,8 +481,8 @@ function atLatestNow(record: LakeRun, now: Date): LakeRun {
 }
 
 /** `now`, or the catalog's clock where it is a Postgres and this machine's is far ahead of it: what is removed for its
- *  age is every machine's. */
-async function lakeNow(sql: Sql, now: Date, postgres: boolean): Promise<Date> {
+ *  age is every machine's (records and tokens here, snapshots in db/lake-maintenance.ts). */
+export async function lakeNow(sql: Sql, now: Date, postgres: boolean): Promise<Date> {
   if (!postgres) return now;
   const [row] = await sql.all<{ ms: number | bigint }>(`SELECT * FROM postgres_query('${METADATA_ALIAS}', 'SELECT (extract(epoch FROM clock_timestamp()) * 1000)::bigint AS ms')`);
   const theirs = new Date(Number(row!.ms));
@@ -360,6 +491,7 @@ async function lakeNow(sql: Sql, now: Date, postgres: boolean): Promise<Date> {
 
 /** Put what was read into runs.sqlite and the run logs' folder. */
 export function applyHistory(db: RunsDb, stateDir: string, h: LakeHistory, now: Date = db.now()): void {
+  const back = -(h.skewMs ?? 0);
   db.transaction(() => {
     const have = db.lakeRevisions();
     for (const { rev, record } of h.runs) {
@@ -368,15 +500,15 @@ export function applyHistory(db: RunsDb, stateDir: string, h: LakeHistory, now: 
       // Another machine took the lake from a run that had not recorded itself yet, and noted that. This one knows better
       // while that run's process is alive here; its own record replaces the note when it is sent.
       if (record.run.status === "unrecorded" && aliveHere(stateDir, record.run.id)) continue;
-      const { run, steps, requests } = atLatestNow(record, now);
+      const { run, steps, requests } = atLatestNow({ ...record, requests: movedRequests(record.requests, back) }, now);
       db.putLakeRun(run, steps, rev);
       db.putRunRequests(run.id, requests, new Date(now.getTime() - DAY_MS).toISOString());
     }
-    new Confirmations(db).receive(h.confirmations);
+    new Confirmations(db).receive(h.confirmations.map((t) => movedToken(t, back)));
     if (h.clock) {
       const local = readState(db);
       // This machine's own stamps stay as they are (maintenanceDue reads past one that is ahead); the lake's are filtered.
-      const merged = mergeClock(believable(h.clock, now), local ? sharedClock(local) : null);
+      const merged = mergeClock(believable(movedClock(h.clock, back), now), local ? sharedClock(local) : null);
       writeState(db, { running: null, spawnedAt: null, ...local, ...merged });
     }
   });

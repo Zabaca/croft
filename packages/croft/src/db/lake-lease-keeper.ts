@@ -75,6 +75,9 @@ export const LEASE_DDL = `CREATE TABLE IF NOT EXISTS ${LEASE_TABLE} (name text P
   run_id text, what text NOT NULL, host text NOT NULL, taken_at timestamptz NOT NULL, expires_at timestamptz NOT NULL,
   clean boolean NOT NULL DEFAULT false, dead text)`;
 
+/** For a table made before the list of dead holders (main between the lease and the history): the one column it lacks. */
+export const LEASE_UPGRADE = `ALTER TABLE ${LEASE_TABLE} ADD COLUMN IF NOT EXISTS dead text`;
+
 const EXPIRES = (param: number) => `clock_timestamp() + $${param}::float8 * interval '1 millisecond'`;
 
 /** The row's list of holders that did not give it up cleanly and whose runs nobody has recorded yet, with the one being
@@ -152,7 +155,9 @@ class Keeper {
   }
 
   private async prepare(): Promise<void> {
-    const [there] = await this.query(`SELECT (to_regclass('${LEASE_TABLE}') IS NOT NULL)::text AS there`);
+    const [there] = await this.query(`SELECT (to_regclass('${LEASE_TABLE}') IS NOT NULL)::text AS there,
+      EXISTS (SELECT 1 FROM pg_attribute WHERE attrelid = to_regclass('${LEASE_TABLE}') AND attname = 'dead' AND NOT attisdropped)::text AS listed`);
+    if (there?.there === "true" && there.listed !== "true") await this.query(LEASE_UPGRADE);
     if (there?.there !== "true") {
       try {
         await this.query(LEASE_DDL);
