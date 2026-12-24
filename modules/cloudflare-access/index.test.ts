@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, test } from 'bun:test'
+import { afterEach, beforeEach, describe, expect, test } from 'bun:test'
 import { createTestContext } from '../../src/testing'
 import {
   type AccessPolicy,
@@ -19,6 +19,7 @@ import {
   serviceTokenPolicyNameFor,
   signInWith,
   appDiffers,
+  tokenLag,
 } from './index'
 
 /**
@@ -645,6 +646,11 @@ interface World {
   policies: Array<AccessPolicy & { appId: string }>
   calls: Array<{ method: string; url: string; body?: Record<string, unknown> }>
   rotations: number
+  /**
+   * How many of the reads that refuse are still refused. Until then every list
+   * answers empty, as Cloudflare does to a token that may not read it.
+   */
+  refusals: number
   /** Simulate a rename that also moves the team domain. */
   renameMovesAuthDomain?: string
   /** Simulate a token without the Organizations Read scope. */
@@ -659,6 +665,7 @@ const emptyWorld = (over: Partial<World> = {}): World => ({
   policies: [],
   calls: [],
   rotations: 0,
+  refusals: 0,
   ...over,
 })
 
@@ -676,6 +683,28 @@ function installFetch(world: World): void {
     world.calls.push({ method, url, body })
     const { pathname } = new URL(url)
     const B = `/client/v4/accounts/${ACCOUNT}`
+
+    const probed = pathname.match(
+      new RegExp(
+        `^${B}/access/(apps/ca|(?:policies|identity_providers|service_tokens)/ffffffff-.*)$`,
+      ),
+    )
+    if (probed) {
+      const refused = world.refusals > 0
+      if (refused) world.refusals--
+      if (!refused && probed[1] === 'apps/ca') return ok([])
+      const status = refused ? 403 : 404
+      return new Response(
+        JSON.stringify({
+          success: false,
+          result: null,
+          errors: [{ code: refused ? 10000 : 12135 }],
+        }),
+        { status },
+      )
+    }
+    const listed = /\/access\/(apps|identity_providers|service_tokens|apps\/[^/]+\/policies)$/
+    if (world.refusals > 0 && method === 'GET' && listed.test(pathname)) return ok([])
 
     if (pathname === `${B}/access/organizations`) {
       if (world.orgUnreadable) {
@@ -2218,5 +2247,112 @@ describe('the audience tag', () => {
     }
     expect(out.aud).toBe('')
     expect(lines.join('\n')).toMatch(/no audience tag/)
+  })
+})
+
+/** What was made, by the path under `access/`. */
+const posts = (world: World) =>
+  world.calls
+    .filter((call) => call.method === 'POST')
+    .map((call) => new URL(call.url).pathname.replace(/^.*\/access\//, ''))
+
+describe('an apply does not create what it may only have failed to see', () => {
+  const waited: number[] = []
+  const { sleep } = tokenLag
+  beforeEach(() => {
+    waited.length = 0
+    tokenLag.sleep = async (ms) => void waited.push(ms)
+  })
+  afterEach(() => {
+    tokenLag.sleep = sleep
+  })
+
+  const declared = { identityProviders: ['onetimepin'] }
+
+  /** A world an apply has already converged, with nothing recorded of it. */
+  async function converged(config: Record<string, unknown> = declared): Promise<World> {
+    const world = emptyWorld()
+    installFetch(world)
+    await apply(config)
+    world.calls.length = 0
+    return world
+  }
+
+  test('what appears once the token is let read is not made again', async () => {
+    const world = await converged()
+    world.refusals = 3
+
+    await apply(declared)
+
+    expect(posts(world)).toEqual([])
+    expect(world.apps).toHaveLength(1)
+    expect(waited).toEqual([2000, 2000, 2000])
+  })
+
+  test('a token never let read fails the apply, naming the permission', async () => {
+    for (const [config, permission] of [
+      [declared, 'Access: Identity Providers Read'],
+      [{}, 'Access: Apps and Policies Read'],
+    ] as const) {
+      const world = await converged(config)
+      world.refusals = Number.POSITIVE_INFINITY
+
+      await expect(apply(config)).rejects.toThrow(`Grant "${permission}"`)
+      expect(posts(world)).toEqual([])
+    }
+  })
+
+  test('a rate limit or a server failing is waited out as a refusal is', async () => {
+    for (const status of [429, 503]) {
+      const world = await converged({})
+      waited.length = 0
+      let failures = 2
+      const real = globalThis.fetch
+      // The application is not listed, so the apply asks whether it may be read.
+      globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
+        const { pathname } = new URL(String(input))
+        if (pathname.endsWith('/access/apps/ca') && failures > 0) {
+          failures--
+          return new Response('<html>', { status })
+        }
+        if (pathname.endsWith('/access/apps') && failures > 0) return ok([])
+        return real(input, init)
+      }) as typeof fetch
+
+      await apply({})
+
+      expect(waited).toEqual([2000, 2000])
+      expect(posts(world)).toEqual([])
+    }
+  })
+
+  test('a policy missing from a list the token may not read is not added again', async () => {
+    const world = await converged({})
+    const policies = world.policies.splice(0)
+    world.refusals = Number.POSITIVE_INFINITY
+    // The application is listed; only its policies are kept from the token.
+    const real = globalThis.fetch
+    globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
+      const url = new URL(String(input))
+      if (url.pathname.endsWith('/access/apps') && !init?.method?.startsWith('P')) {
+        return ok(world.apps)
+      }
+      return real(input, init)
+    }) as typeof fetch
+
+    await expect(apply({})).rejects.toThrow(/refusing to create the policy "allowed people"/)
+    expect(posts(world)).toEqual([])
+    expect(policies).toHaveLength(1)
+  })
+
+  test('mint does not make a second service token of a name it may only not see', async () => {
+    const world = emptyWorld()
+    installFetch(world)
+    world.refusals = Number.POSITIVE_INFINITY
+
+    const doorman = { emails: [], serviceTokenName: 'edge', serviceTokenSecret: 'DOOR_SECRET' }
+
+    await expect(act('mint', doorman)).rejects.toThrow('Grant "Access: Service Tokens Read"')
+    expect(posts(world)).toEqual([])
   })
 })

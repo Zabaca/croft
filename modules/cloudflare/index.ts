@@ -1041,6 +1041,9 @@ function scriptNameOf(
   return wranglerEnv && wranglerConfig?.legacy_env !== false ? `${name}-${wranglerEnv}` : name
 }
 
+/** Said of a "create" read off a list that no read by name can check. */
+const NOT_LISTED = 'none listed, though one this token may not see reads the same'
+
 /** Whether Cloudflare has a Worker of this name. Throws when it will not say. */
 async function workerExists(apiToken: string, accountId: string, script: string): Promise<boolean> {
   const res = await fetch(
@@ -1893,7 +1896,7 @@ export const cloudflareModule = defineModule({
         const what = `custom domain ${host}`
         const held = live.find((each) => each.hostname.toLowerCase() === host.toLowerCase())
         if (!held) {
-          const why = 'wrangler takes the hostname over from any DNS record it has'
+          const why = `${NOT_LISTED}; wrangler takes the hostname over from any DNS record it has`
           steps.push({ action: 'create', what, why })
         } else if (held.service === name) {
           steps.push({ action: 'keep', what, why: 'attached' })
@@ -1934,7 +1937,11 @@ export const cloudflareModule = defineModule({
         steps.push(
           held.includes(pattern)
             ? { action: 'keep', what: `route ${pattern}`, why: 'live' }
-            : { action: 'create', what: `route ${pattern}` },
+            : {
+                action: 'create',
+                what: `route ${pattern}`,
+                ...(exists ? { why: NOT_LISTED } : {}),
+              },
         )
       }
       for (const pattern of held) {
