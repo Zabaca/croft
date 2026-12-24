@@ -338,13 +338,13 @@ export default ingest({ key: "id", async *rows({ http }) { yield await (await ht
     expect((await own(b, ["delete", "noisy"], ahead)).exit).toBe(5);
     const c = machine(lake, "machine-c", { from: a });
     const view = (await croft(c, ["status"])).json.data.lake.maintenance;
-    expect([view.lastOkAt, Date.parse(view.nextDueAt) < Date.now() + 2 * 86_400_000], JSON.stringify(view)).toEqual([null, true]);
+    expect([view.lastOkAt, Date.parse(view.nextDueAt) < Date.now() + 2 * 86_400_000], JSON.stringify(view)).toEqual([null, true]); // timing-gap: a stamp, not a duration; wrong is a year away
     const done = await croft(c, ["confirm", asked.json.confirmation.token]);
     expect([done.exit, done.json.data?.outcome], done.stdout).toEqual([0, "used"]);
     // A pass by hand on a machine whose clock is right is the lake's last pass from then on.
     expect((await own(c, ["maintain"])).exit).toBe(0);
     const seen = (await croft(machine(lake, "machine-d", { from: a }), ["status"])).json.data.lake.maintenance;
-    expect([seen.lastOkAt !== null && Date.parse(seen.lastOkAt) <= Date.now()], JSON.stringify(seen)).toEqual([true]);
+    expect([seen.lastOkAt !== null && Date.parse(seen.lastOkAt) <= Date.now()], JSON.stringify(seen)).toEqual([true]); // timing-gap: a stamp of the past; wrong is a year ahead
   }, 180_000);
 
   maybe("logs shows this machine's records, and says they are its own, when the lake or its secrets cannot be had", async () => {
