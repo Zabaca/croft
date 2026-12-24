@@ -2,7 +2,7 @@ import { z } from 'zod'
 import { assertCanStore } from '../../src/context'
 import { defineModule } from '../../src/define-module'
 import type { ApplyContext, PlanStep } from '../../src/types'
-import { cf } from '../cloudflare-api'
+import { cf, CfError } from '../cloudflare-api'
 // Reached through the namespace: an older `cloudflare-api` beside this module
 // then costs it the plan and not the apply, where a named import would not load.
 import * as cloudflareApi from '../cloudflare-api'
@@ -1075,6 +1075,105 @@ interface ServiceToken {
   client_secret?: string
 }
 
+// ── Telling "there is none" from "not shown" ──────────────────────────────
+
+/** `access.api.error.not_found`, of a read by id the token was let make. */
+const NOT_FOUND = 12135
+
+/** A well-formed id nothing has. */
+export const NO_SUCH_ID = 'ffffffff-0000-4000-8000-000000000000'
+
+/**
+ * The Access lists answer success with nothing in them to a token that may not
+ * read them (seen 2026-12-23). Each of these is a read of the same permission
+ * that refuses instead, and `expect` is the only answer of it that says the
+ * token was let look: read live on 2026-12-23 with a token that may, `apps/ca`
+ * answers a list and each id nothing has 404 with `NOT_FOUND`. Not a read of an
+ * application by id: it answers "no such application" (11021) with the
+ * permission and without.
+ */
+const READS = {
+  apps: {
+    path: '/access/apps/ca',
+    expect: 'a list',
+    permission: 'Access: Apps and Policies Read',
+  },
+  policies: {
+    path: `/access/policies/${NO_SUCH_ID}`,
+    expect: 'no such thing',
+    permission: 'Access: Apps and Policies Read',
+  },
+  providers: {
+    path: `/access/identity_providers/${NO_SUCH_ID}`,
+    expect: 'no such thing',
+    permission: 'Access: Identity Providers Read',
+  },
+  serviceTokens: {
+    path: `/access/service_tokens/${NO_SUCH_ID}`,
+    expect: 'no such thing',
+    permission: 'Access: Service Tokens Read',
+  },
+} as const
+
+type Read = keyof typeof READS
+
+/** A rate limit or a server's failure says neither, and may not last. */
+const passing = (err: unknown): boolean =>
+  err instanceof CfError && (err.status === 429 || err.status >= 500)
+
+/** Throws on an answer that says neither and may not last. */
+async function look(
+  token: string,
+  account: string,
+  read: Read,
+): Promise<'yes' | 'refused' | 'unclear'> {
+  const { path, expect } = READS[read]
+  try {
+    const result = await cf<unknown>(token, 'GET', `${account}${path}`)
+    return expect === 'a list' && Array.isArray(result) ? 'yes' : 'unclear'
+  } catch (err) {
+    if (!(err instanceof CfError) || passing(err)) throw err
+    if (err.status === 401 || err.status === 403) return 'refused'
+    const none = err.status === 404 && err.has(NOT_FOUND)
+    return expect === 'no such thing' && none ? 'yes' : 'unclear'
+  }
+}
+
+/**
+ * How long a refusal, or an answer that may not last, is waited out: a fresh
+ * token's permissions lag (see `cloudflare-token`'s readiness). Exported so a test need
+ * not sit it out.
+ */
+export const tokenLag = {
+  attempts: 15,
+  intervalMs: 2_000,
+  sleep: (ms: number): Promise<void> => new Promise((resolve) => setTimeout(resolve, ms)),
+}
+
+/**
+ * Before an apply creates what a list did not show: the list may be empty only
+ * because the token is not yet, or not at all, let read it, and Cloudflare
+ * takes the create as soon as the permission arrives. The caller lists again.
+ */
+async function awaitRead(token: string, account: string, read: Read, what: string): Promise<void> {
+  for (let attempt = 1; ; attempt++) {
+    let failure: unknown
+    try {
+      if ((await look(token, account, read)) !== 'refused') return
+      failure = new Error(
+        `refusing to create ${what}: this token is refused a read of these, so a list without ` +
+          `it says nothing about whether it exists. Grant "${READS[read].permission}" to the ` +
+          `token this instance imports.`,
+      )
+    } catch (err) {
+      if (!passing(err)) throw err
+      failure = err
+    }
+    if (attempt >= tokenLag.attempts) throw failure
+    await tokenLag.sleep(tokenLag.intervalMs)
+  }
+}
+
 /** The token this instance owns, looked up by name. */
 async function findServiceToken(
   token: string,
@@ -1210,6 +1309,15 @@ function teamDomainRefusal(
 
 const listApps = (token: string, account: string): Promise<CfApp[]> =>
   cf<CfApp[]>(token, 'GET', `${account}/access/apps?per_page=500`)
+
+/** What a plan says of something a list does not show to a token that may not read it. */
+const unreadable = (what: string, permission: string): PlanStep => ({
+  action: 'unknown',
+  what,
+  why:
+    'not listed, and this token was not shown to be able to read these, so it may well exist. ' +
+    `Reading them needs "${permission}"`,
+})
 
 const serviceTokenAbsent = (name: string, heldElsewhere: boolean): string =>
   `Service token "${name}" does not exist yet. An apply does not create it, ` +
@@ -1476,12 +1584,20 @@ export const cloudflareAccessModule = defineModule({
     const undeclaredIdps: string[] = []
     let idpsCreated = 0
     try {
-      const actual = await cf<IdentityProvider[]>(
-        token,
-        'GET',
-        `${account}/access/identity_providers`,
-      )
-      const plan = planIdentityProviders({ declared: config.identityProviders, actual })
+      const listed = async () =>
+        planIdentityProviders({
+          declared: config.identityProviders,
+          actual: await cf<IdentityProvider[]>(
+            token,
+            'GET',
+            `${account}/access/identity_providers`,
+          ),
+        })
+      let plan = await listed()
+      if (plan.create.length > 0) {
+        await awaitRead(token, account, 'providers', `the sign-in method "${plan.create[0]}"`)
+        plan = await listed()
+      }
 
       for (const type of plan.create) {
         await cf(token, 'POST', `${account}/access/identity_providers`, {
@@ -1540,7 +1656,11 @@ export const cloudflareAccessModule = defineModule({
       )
     }
 
-    const found = findApp(apps, { name: config.name, domain })
+    let found = findApp(apps, { name: config.name, domain })
+    if (!found) {
+      await awaitRead(token, account, 'apps', `the Access application on ${domain}`)
+      found = findApp(await listApps(token, account), { name: config.name, domain })
+    }
     const body = appBody({ ...config, domain })
 
     let app: CfApp
@@ -1582,7 +1702,12 @@ export const cloudflareAccessModule = defineModule({
     let mintedTokenId = ''
     let clientId = ''
     if (config.serviceTokenName !== undefined) {
-      const svc = await findServiceToken(token, account, config.serviceTokenName)
+      let svc = await findServiceToken(token, account, config.serviceTokenName)
+      if (!svc) {
+        const what = `the policy of service token "${config.serviceTokenName}"`
+        await awaitRead(token, account, 'serviceTokens', what)
+        svc = await findServiceToken(token, account, config.serviceTokenName)
+      }
       if (!svc) {
         throw new Error(
           serviceTokenAbsent(config.serviceTokenName, config.serviceTokenHeldElsewhere === true),
@@ -1603,12 +1728,18 @@ export const cloudflareAccessModule = defineModule({
     //    look acceptable.
     const declared = declaredPolicies(config, serviceTokenIds)
 
-    const actual = await cf<AccessPolicy[]>(
-      token,
-      'GET',
-      `${account}/access/apps/${app.id}/policies`,
-    )
-    const plan = planPolicies({ declared, actual })
+    const listed = async () =>
+      planPolicies({
+        declared,
+        actual: await cf<AccessPolicy[]>(token, 'GET', `${account}/access/apps/${app.id}/policies`),
+      })
+    let plan = await listed()
+    // An application made a moment ago holds none, so there is nothing to miss on it.
+    const missing = found && plan.plans.find((step) => step.action === 'create')
+    if (missing) {
+      await awaitRead(token, account, 'policies', `the policy "${missing.declared.name}"`)
+      plan = await listed()
+    }
 
     const policyIds: string[] = []
     let rewrote = false
@@ -1779,6 +1910,15 @@ export const cloudflareAccessModule = defineModule({
       }
     }
 
+    // Every Access list here answers empty, not refused, to a token that may not
+    // read it, so nothing is "to create" until a read that does refuse has answered.
+    const reads = new Map<Read, Promise<boolean>>()
+    const mayRead = (kind: Read) => {
+      const asked = reads.get(kind) ?? look(token, account, kind).then((said) => said === 'yes')
+      reads.set(kind, asked)
+      return asked
+    }
+
     // Identity providers: only a declared one is ever added.
     try {
       const actual = await cf<IdentityProvider[]>(
@@ -1788,7 +1928,12 @@ export const cloudflareAccessModule = defineModule({
       )
       const providers = planIdentityProviders({ declared: config.identityProviders, actual })
       for (const type of providers.create) {
-        steps.push({ action: 'create', what: `sign-in method ${type}` })
+        const what = `sign-in method ${type}`
+        steps.push(
+          (await mayRead('providers'))
+            ? { action: 'create', what }
+            : unreadable(what, READS.providers.permission),
+        )
       }
     } catch (err) {
       if (config.identityProviders.length > 0) throw err
@@ -1798,7 +1943,11 @@ export const cloudflareAccessModule = defineModule({
     const body = appBody({ ...config, domain })
     const what = `application "${config.name}" on ${domain}`
     if (!found) {
-      steps.push({ action: 'create', what })
+      steps.push(
+        (await mayRead('apps'))
+          ? { action: 'create', what }
+          : unreadable(what, READS.apps.permission),
+      )
     } else {
       const live = found.app as unknown as Record<string, unknown>
       const differing = appDiffers(body, live)
@@ -1826,20 +1975,27 @@ export const cloudflareAccessModule = defineModule({
 
     let mintedTokenId = ''
     let clientId = ''
+    // Stands in for the id of a service token this token cannot look up.
+    let unreadTokenId = ''
     if (config.serviceTokenName !== undefined) {
       const svc = await findServiceToken(token, account, config.serviceTokenName)
-      if (!svc) {
+      if (svc) {
+        mintedTokenId = svc.id
+        clientId = svc.client_id
+      } else if (await mayRead('serviceTokens')) {
         throw new Error(
           serviceTokenAbsent(config.serviceTokenName, config.serviceTokenHeldElsewhere === true),
         )
+      } else {
+        const named = `service token "${config.serviceTokenName}"`
+        steps.push(unreadable(named, READS.serviceTokens.permission))
+        unreadTokenId = `the id of ${config.serviceTokenName}`
       }
-      mintedTokenId = svc.id
-      clientId = svc.client_id
     }
 
     const declared = declaredPolicies(config, [
       ...referencedTokenIds,
-      ...(mintedTokenId ? [mintedTokenId] : []),
+      ...[mintedTokenId, unreadTokenId].filter(Boolean),
     ])
     // A new application holds no policy yet, so there is none to read.
     const actual = found
@@ -1850,12 +2006,20 @@ export const cloudflareAccessModule = defineModule({
     for (const step of plan.plans) {
       const policy = `policy "${step.declared.name}"`
       if (step.action === 'create') {
-        steps.push({ action: 'create', what: policy, to: `admits ${admits(step.declared)}` })
-      } else if (step.declared.admits === 'service-tokens' && unknownTokens > 0) {
+        // On an application that is itself to be made, the policy is new with it.
+        const kind = found ? 'policies' : 'apps'
+        steps.push(
+          (await mayRead(kind))
+            ? { action: 'create', what: policy, to: `admits ${admits(step.declared)}` }
+            : unreadable(policy, READS[kind].permission),
+        )
+      } else if (step.declared.admits === 'service-tokens' && (unknownTokens || unreadTokenId)) {
         steps.push({
           action: 'unknown',
           what: policy,
-          why: 'it names a service token whose id exists only after an apply',
+          why: unreadTokenId
+            ? 'it names a service token this token cannot read'
+            : 'it names a service token whose id exists only after an apply',
         })
       } else if (step.action === 'update') {
         steps.push({
@@ -1902,7 +2066,11 @@ export const cloudflareAccessModule = defineModule({
         assertCanStore(ctx, environment)
         const token = resolveAccessToken(config.apiToken, ctx)
         const account = `/accounts/${config.accountId}`
-        const existing = await findServiceToken(token, account, name)
+        let existing = await findServiceToken(token, account, name)
+        if (!existing) {
+          await awaitRead(token, account, 'serviceTokens', `service token "${name}"`)
+          existing = await findServiceToken(token, account, name)
+        }
         if (existing) {
           throw new Error(
             `Service token "${name}" (${existing.id}) already exists, and Cloudflare does not show an ` +

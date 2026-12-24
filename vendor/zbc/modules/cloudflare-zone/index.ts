@@ -992,7 +992,11 @@ export const cloudflareZoneModule = defineModule({
         return { steps }
       }
       if (!config.createIfAbsent) throw new Error(zoneAbsent(config.zone))
-      steps.push({ action: 'create', what: `zone ${config.zone}` })
+      steps.push({
+        action: 'create',
+        what: `zone ${config.zone}`,
+        why: 'the token lists none. One it may not see reads the same, and Cloudflare then refuses the create',
+      })
       for (const record of config.records) {
         const wanted = desiredRecord(record, config.zone)
         steps.push({ action: 'create', what: recordName(wanted), to: recordValue(wanted) })
