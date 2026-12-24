@@ -109,7 +109,7 @@ describe("which workflows can publish", () => {
     expect(onPullRequest(job)).toBe(true);
     expect(job.name).toContain(`bun ${BUN_TESTED} ·`);
     expect(job.steps.find((st: any) => /oven-sh\/setup-bun/.test(st.uses ?? "")).with["bun-version"]).toBe(BUN_TESTED);
-    expect(job.steps.map((st: any) => st.run ?? "").join("\n")).toMatch(/bun test --timeout 60000 src\/testing src\/history\/lake-mark\.test\.ts src\/db\/lake-lease-keeper\.test\.ts src\/project\/source-hash\.test\.ts$/m);
+    expect(job.steps.map((st: any) => st.run ?? "").join("\n")).toMatch(/bun test --timeout 60000 src\/testing src\/history\/lake-mark\.test\.ts src\/db\/lake-lease-keeper\.test\.ts src\/project\/source-hash\.test\.ts src\/project\/own-imports\.test\.ts src\/project\/code-hash-0\.6\.test\.ts$/m);
   });
 
   test("the other platforms and Bun versions run the smoke and, on BUN_TESTED, the tests of D217; there is a daily run of what a push runs (D191, D206, D217)", () => {

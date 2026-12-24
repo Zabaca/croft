@@ -147,8 +147,9 @@ function bare(file: string): string {
 /** A `secrets` list of plain strings, whose names are read off the text. */
 const PLAIN_SECRETS = /\bsecrets["']?\s*:\s*\[\s*(?:(["'`])[A-Za-z_][\w.-]*\1\s*,?\s*)*\](?=\s*[,}])/g;
 /** Any other place a spec's `secrets` could be set from: `secrets: KEYS`, `[KEY]`, `{ secrets }`, `.secrets =`,
- *  `get secrets()`. */
-const OTHER_SECRETS = /\bsecrets\b["'`]?\]?\s*[:,}=(]/;
+ *  `get secrets()`. Read in what the transpiler prints, where a key or a member starts a line or follows what opens or
+ *  separates one, so the word in the middle of a string ("see secrets: here") is not one. */
+const OTHER_SECRETS = /(?:^|[{,;.[(]|\b(?:get|set|static|accessor)\s)\s*["'`]?secrets\b["'`]?\]?\s*[:,}=(]/m;
 
 /** Those of `names` that the environment has a value under. */
 export const inEnvironment = (names: readonly string[]): string[] => names.filter((name) => process.env[name] !== undefined);

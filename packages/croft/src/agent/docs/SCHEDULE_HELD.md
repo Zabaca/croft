@@ -14,6 +14,9 @@ asset edited since it was last run by hand is held as always.
 A new Bun holds nothing, where croft recorded the asset's source before the upgrade (croft docs
 EDITED_SINCE_LAST_RUN says when it could not). After a Bun upgrade, croft schedule status shows what is held.
 
+croft 0.7.0 holds an asset that imports the project's own code by a "#subpath", by the package's name or by a tsconfig
+baseUrl path, once, though nothing was edited: it began to count those files (croft docs EDITED_SINCE_LAST_RUN).
+
 What to do: check the change, then run it by hand once.
 
 - croft validate --json, then croft preview <asset>: read columns, checks, diff and samples. A preview that

@@ -9,6 +9,7 @@ import { join, relative } from "node:path";
 import { problem } from "../core/errors.ts";
 import { currentIdentity } from "../core/proc.ts";
 import { tryAcquire } from "../history/leases.ts";
+import { resolveProject } from "../project/resolve.ts";
 import { tsFingerprint } from "../project/ts-asset.ts";
 import { writeChildRecord } from "../history/logs.ts";
 import { cleanupProjects } from "../run/testkit.ts";
@@ -474,6 +475,68 @@ export default ingest({
       expect(w.groups).toEqual([["feed"]]);
       minute++;
     }
+  });
+
+  test("a \"#subpath\" pointed elsewhere in package.json is seen, though no code file changed", async () => {
+    const feed = `import { ingest } from "@zabaca/croft";
+import { tag } from "#tag";
+export default ingest({ key: "id", schedule: "every hour", async *rows() { yield [{ id: 1, v: tag }]; } });
+`;
+    const manifest = (to: string) => JSON.stringify({ type: "module", imports: { "#tag": to } });
+    const p = schedProject({
+      "assets/feed.ts": feed, "package.json": manifest("./helpers/one.ts"),
+      "helpers/one.ts": `export const tag = "one";\n`, "helpers/two.ts": `export const tag = "two";\n`,
+    });
+    await work(p, "2026-09-22T10:05:00Z");
+    const first = factsOf(p).feed!.codeHash;
+    const db = p.db();
+    db.approveCode("feed", first!);
+    db.close();
+    recordStep(p, { asset: "feed", at: "2026-09-22T10:05:00Z", status: "ok" });
+    expect(view(await work(p, "2026-09-22T11:00:30Z"), "feed").held).toBeNull();
+
+    writeFileSync(join(p.root, "package.json"), manifest("./helpers/two.ts"));
+    utimesSync(join(p.root, "package.json"), at("2026-09-22T10:51:00Z"), at("2026-09-22T10:51:00Z"));
+    // Bun keeps a package.json it has read for the life of a process, and a tick is a process: judged in one of its own.
+    const script = `const { loadProject } = await import(${JSON.stringify(join(import.meta.dir, "../project/root.ts"))});
+const { RunsDb } = await import(${JSON.stringify(join(import.meta.dir, "../history/runs-db.ts"))});
+const { dueWork } = await import(${JSON.stringify(join(import.meta.dir, "due.ts"))});
+const project = loadProject({ root: process.argv[1] }), now = new Date("2026-09-22T11:05:00Z");
+const db = RunsDb.open(project.paths.stateDir, { now: () => now });
+const w = await dueWork({ project, runs: db, now, store: true });
+db.close();
+console.log(JSON.stringify(w.views.find((v) => v.asset === "feed").held?.code ?? null));`;
+    const tick = Bun.spawnSync([process.execPath, "-e", script, p.root], { cwd: p.root });
+    expect(tick.stdout.toString().trim(), tick.stderr.toString()).toBe(`"SCHEDULE_HELD"`);
+    expect(factsOf(p).feed!.codeHash).not.toBe(first);
+  });
+
+  test("a hold that only the upgrade made says so, not \"code edited\"", async () => {
+    const feed = `import { ingest } from "@zabaca/croft";
+import { tag } from "#tag";
+export default ingest({ key: "id", schedule: "every hour", async *rows() { yield [{ id: 1, v: tag }]; } });
+`;
+    const p = schedProject({
+      "assets/feed.ts": feed, "package.json": JSON.stringify({ type: "module", imports: { "#tag": "./helpers/one.ts" } }),
+      "helpers/one.ts": `export const tag = "one";\n`,
+    });
+    await work(p, "2026-09-22T10:05:00Z");
+    const { uncounted, codeHash } = factsOf(p).feed!;
+    expect(uncounted).toBeDefined();
+    expect(uncounted).not.toBe(codeHash);
+    // What a person ran under croft 0.6.0.
+    const db = p.db();
+    db.approveCode("feed", uncounted!);
+    db.close();
+    recordStep(p, { asset: "feed", at: "2026-09-22T10:05:00Z", status: "ok" });
+    const held = view(await work(p, "2026-09-22T11:00:30Z"), "feed").held;
+    expect(held?.code).toBe("SCHEDULE_HELD");
+    expect(held?.reason).toContain("croft now counts the files");
+    expect(held?.reason).not.toContain("edited");
+    // status hands the scheduler the project as it resolved it itself.
+    const resolved = (await resolveProject({ root: p.root, timezone: "UTC" })).assets;
+    const [shown] = await scheduleView({ root: p.root, now: at("2026-09-22T11:00:30Z"), resolved });
+    expect(shown!.held?.reason).toContain("croft now counts the files");
   });
 
   test("an approval since the facts were read looks again, even if the key missed a change", async () => {

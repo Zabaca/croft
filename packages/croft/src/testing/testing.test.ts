@@ -711,7 +711,7 @@ export default ingest({ secrets: [KEY], async *rows() { yield [{ id: 1 }]; } });
     await withReal("CROFT_KIT_REGION", async () => {
       process.env.CROFT_KIT_REGION = "eu";
       const root = makeProject({
-        "assets/a.ts": `// The secrets, and where they are: see .env. secrets = none here.\n${REGION}`,
+        "assets/a.ts": `// The secrets, and where they are: see .env. secrets = none here.\n${REGION}export const note = "see secrets: here, and secrets = there";\n`,
         "assets/broken.ts": `import { ingest } from "@zabaca/croft";\nconst at = "CROFT_KIT_REGION";\nthrow new Error("broken " + at);\nexport default ingest({ async *rows() {} });\n`,
         // Loads only with a key of the right form, so it is planned again in the build that has one.
         "assets/keyed.ts": `import { ingest } from "@zabaca/croft";\nif (!process.env.CROFT_KIT_FORM?.startsWith("sk_")) throw new Error("no key");\nexport default ingest({ secrets: [\n  "CROFT_KIT_FORM", // the shop's\n], async *rows() { yield [{ id: 1 }]; } });\n`,
@@ -762,6 +762,8 @@ export default ingest({ secrets: [KEY], async *rows() { yield [{ id: 1 }]; } });
         "assigned, strings": `const spec: any = { rows };\nspec["secrets"] = ["CROFT_KIT_KEYED"];\nexport default ingest(spec);`,
         "assigned, a constant": `const spec: any = { rows };\nspec.secrets = [KEY];\nexport default ingest(spec);`,
         "a getter": `export default ingest({ get secrets() { return [KEY]; }, rows });`,
+        "a shorthand": `const secrets = [KEY];\nexport default ingest({ secrets, rows });`,
+        "a key on a line of its own": `export default ingest({\n  rows,\n  secrets\n    : [KEY],\n});`,
       };
       for (const [form, body] of Object.entries(forms)) {
         const { v, saw } = await run({ "assets/a.ts": `${base}${body}\n` }, { CROFT_KIT_KEYED: "sk_test" }).catch((e) => ({ v: String(e.message).split("\n")[0]!, saw: [] as string[] }));

@@ -148,7 +148,7 @@ whose machine stopped holding the lake without saying how it ended, noted by the
 
 A run that could not send its record tries again at the machine's next command that writes the lake, and unless
 another machine just held the lake or the command was stopped, warns LAKE_HISTORY_UNSENT. One record the lake will
-not take is left behind with that warning, and the rest is sent. A confirmation asked for while another machine holds
+not take is left behind with that warning, and tried once a day; the rest is sent. A confirmation asked for while another machine holds
 the lake (croft waits 5 s for it) is sent the same way: until then only the machine that asked can confirm it.
 The lake keeps 90 days of history and always the last 20 runs of each job; the maintenance pass removes the rest.
 
@@ -177,8 +177,10 @@ Machines on different versions of Bun agree on whether a TypeScript asset change
 later and has had a run since (croft docs EDITED_SINCE_LAST_RUN says where they cannot): Bun prints some code differently from one version to the next, and croft
 records in the lake what each code hash was made from. After a comment edit, the machine on the other Bun may rebuild the
 table once. A machine on croft 0.6.0 or older cannot tell: with one in
-the project, use the same Bun on every machine that runs the lake, or an asset reads as edited on the other one, its
-schedule is held, and a full-refresh transform rebuilds by turns on every tick, paid calls included.
+the project, use the same Bun and the same croft version on every machine that runs the lake, or an asset reads as
+edited on the other one, its schedule is held, and a full-refresh transform rebuilds by turns on every tick, paid calls
+included. croft 0.7.0 also counts files 0.6.0 left out of some code hashes (EDITED_SINCE_LAST_RUN), so those assets do
+the same between the two on one Bun.
 
 ## One writing machine at a time
 
