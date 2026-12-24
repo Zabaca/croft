@@ -58,8 +58,6 @@ export interface FillOptions {
   warehouse?: DuckWarehouse;
   /** The lease the command holds on the lake: the database's clock came with it. */
   lease?: Lease;
-  /** The lake has been held since the last fill, so the history holds nothing new but this machine's own. */
-  mine?: boolean;
   /** The command decides what to do from the mirror: a lake that cannot be read is its error, thrown. */
   required?: boolean;
   /** Read the lake even when nothing was written since the last fill (a run, which opens it either way, and must not
@@ -165,7 +163,7 @@ async function readLake(catalog: Catalog, project: Project, env: () => ProjectEn
       entries,
       history: await readHistory(sql, before.runs, {
         postgres: project.config.lake?.kind === "postgres", machineMs: machineClock(env()), lake: project.databaseLabel, seen: before.seen,
-        ...(o.lease ? { dbAheadMs: o.lease.dbAheadMs } : {}), ...(o.mine ? { mine: true } : {}),
+        ...(o.lease ? { dbAheadMs: o.lease.dbAheadMs } : {}),
       }),
     };
   };

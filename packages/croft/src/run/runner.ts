@@ -923,7 +923,7 @@ async function runSteps(o: RunnerOptions): Promise<RunOutcome> {
       // Into the lake before runs.sqlite says ended: whoever sees the run ended finds it there (D216). A run that lost
       // the lake is refused it (db/lease-lost.ts), and its next run sends it.
       const sent = lakeRead && warehouse
-        ? await sendHistory({ project, env, warehouse, runs, ending: { runId, status, summary: stored } }) : null;
+        ? await sendHistory({ project, env, warehouse, runs, ending: { runId, status, summary: stored }, heldSinceRead: true }) : null;
       runs.finishRun(runId, status, stored);
       sent?.();
       // Whatever the run's end: a failed run kept its staging for 3 days "for inspection" (7 MB in a lake trial), and nothing reads it: the
@@ -1440,8 +1440,7 @@ async function runSteps(o: RunnerOptions): Promise<RunOutcome> {
     }
   } finally {
     // What this run wrote, and any other machine meanwhile, so that the next command need not read it again.
-    const held = lease && !lease.signal.aborted ? { lease, mine: true } : {};
-    if (lakeRead && warehouse) await fillMirror(project, () => env, { writes: true, warehouse, ...held }).catch(() => {});
+    if (lakeRead && warehouse) await fillMirror(project, () => env, { writes: true, warehouse, ...(lease ? { lease } : {}) }).catch(() => {});
     // Given up once the run has written the last of it; its maintenance takes it again.
     await lease?.release();
     // A run refused before it existed may have waited for the file too.

@@ -131,6 +131,8 @@ export interface SendOptions {
   signal?: AbortSignal;
   /** Called once, when the wait has gone on for a while, with who holds the lake. */
   onWait?: (holder: LockHolder) => void;
+  /** The caller has held the lake since it last read the history: everything committed meanwhile is its own. */
+  heldSinceRead?: boolean;
 }
 
 /**
@@ -165,7 +167,8 @@ export async function sendHistory(o: SendOptions): Promise<() => void> {
         // Whether the lake now holds something of another machine's that this one has not taken in.
         return { base, unread: kept > 0 || dead.length > 0 || spent || theirClock.unread, clock: theirClock.key };
       }, { runId: o.ending?.runId ?? "", unrecorded: true, ...stop });
-      note(o.runs, o.project.databaseLabel, sent, records.length + tokens.length > 0);
+      // The commit went through, so the lease held to here (D215): a caller that held it since it read lacks nothing.
+      note(o.runs, o.project.databaseLabel, sent, records.length + tokens.length > 0, o.heldSinceRead === true && lease !== null);
       if (sent.clock !== null) o.runs.setSetting(CLOCK_SENT_SETTING, sent.clock);
       if (dead.length) await lease!.buried();
     } finally {
@@ -185,11 +188,11 @@ export async function sendHistory(o: SendOptions): Promise<() => void> {
 }
 
 /** What the send did to how far runs.sqlite's copy reaches: its own commit is the one after `base`, and adds only what is here. */
-function note(runs: RunsDb, lake: string, sent: { base: number; unread: boolean }, wrote: boolean): void {
+function note(runs: RunsDb, lake: string, sent: { base: number; unread: boolean }, wrote: boolean, held: boolean): void {
   const seen = runs.getSetting<Seen>(SEEN_SETTING);
   if (seen?.lake !== lake) return;
   if (sent.unread) runs.setSetting(SEEN_SETTING, { ...seen, unread: true });
-  else if (wrote && seen.snapshot === sent.base) runs.setSetting(SEEN_SETTING, { ...seen, snapshot: sent.base + 1 });
+  else if (wrote && (held || seen.snapshot === sent.base)) runs.setSetting(SEEN_SETTING, { ...seen, snapshot: sent.base + 1 });
 }
 
 /** sendHistory, marked sent at once: for what runs.sqlite already says. */
@@ -393,16 +396,15 @@ async function putClock(tx: Sql, runs: RunsDb, env: ProjectEnv, now: Date, clock
 // ---- From the lake ----------------------------------------------------------------------------------------------------
 
 /** What the lake has that runs.sqlite lacks. `have`: its runs' revisions (RunsDb lakeRevisions); one this machine has not
- *  sent, or keeps to itself, is not asked for. Nothing is read where `seen` reaches the lake's snapshot, or where `mine`
- *  says that the caller has held the lake since it last read, so that only its own writes are new. */
+ *  sent, or keeps to itself, is not asked for. Nothing is read where `seen` reaches the lake's snapshot. */
 export async function readHistory(sql: Sql, have: ReadonlyMap<string, string | null>,
-  o: { postgres?: boolean; machineMs?: number; dbAheadMs?: number; lake?: string; seen?: Seen | null; mine?: boolean } = {}): Promise<LakeHistory> {
+  o: { postgres?: boolean; machineMs?: number; dbAheadMs?: number; lake?: string; seen?: Seen | null } = {}): Promise<LakeHistory> {
   const out: LakeHistory = { runs: [], confirmations: [], clock: null };
   if (!(await hasState(sql))) return out;
   if (o.lake !== undefined) {
     const snapshot = await snapshotOf(sql);
     out.seen = { lake: o.lake, snapshot };
-    if (o.seen?.lake === o.lake && !o.seen.unread && (o.mine || o.seen.snapshot === snapshot)) return out;
+    if (o.seen?.lake === o.lake && !o.seen.unread && o.seen.snapshot === snapshot) return out;
   }
   out.clock = await readClock(sql);
   const tables = await stateObjects(sql);
