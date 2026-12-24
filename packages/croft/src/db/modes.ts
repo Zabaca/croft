@@ -324,6 +324,16 @@ export function folderInUse(folder: string, catalog: string): CroftError {
   });
 }
 
+/**
+ * libpq waits for good by default: for a catalog that takes the connection and answers nothing, and, when packets are
+ * dropped on a connection already made, for as long as the system keeps it. $PGCONNECT_TIMEOUT is libpq's own name for
+ * the first, kept here.
+ */
+export function libpqLimits(env: Record<string, string | undefined> = process.env): string {
+  const seconds = Math.trunc(Number(env.PGCONNECT_TIMEOUT)) || 15;
+  return `connect_timeout=${seconds} keepalives_idle=30 keepalives_interval=10 keepalives_count=3`;
+}
+
 /** Create the lake's two named secrets and attach it; the password and keys are in the statements below and nowhere else. */
 async function attachLake(conn: DuckDBConnection, lake: LakeSpec, secrets: string[]): Promise<void> {
   const { catalog, data, access } = lake;
@@ -351,7 +361,7 @@ async function attachLake(conn: DuckDBConnection, lake: LakeSpec, secrets: strin
   // httpfs checks the store's certificate against this file, and may read it only because modePaths allows it (D160).
   if (data.caFile)await attempt(conn, `SET GLOBAL ca_cert_file = ${q(data.caFile)}`, fail);
   if (lake.storeOnly) return; // croft doctor's probe of the bucket (D165): the store's secret and CA, no catalog is reached
-  const attach = (more: string) => `ATTACH 'ducklake:postgres:' AS ${LAKE_ALIAS} (DATA_PATH ${q(data.path)}, META_SECRET ${LAKE_CATALOG_SECRET}, DUCKLAKE_VERSION ${q(DUCKLAKE_FORMAT)}${more})`;
+  const attach = (more: string) => `ATTACH 'ducklake:postgres:${libpqLimits()}' AS ${LAKE_ALIAS} (DATA_PATH ${q(data.path)}, META_SECRET ${LAKE_CATALOG_SECRET}, DUCKLAKE_VERSION ${q(DUCKLAKE_FORMAT)}${more})`;
   if (access === "read") {
     await attempt(conn, attach(", READ_ONLY"), fail);
     return;

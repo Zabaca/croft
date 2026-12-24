@@ -6,6 +6,7 @@ import { cpSync, existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, wri
 import { hostname, tmpdir } from "node:os";
 import { join } from "node:path";
 import { cli, cleanup, makeProject, type CliResult, writeFiles } from "../cli/commands/inspect-testkit.ts";
+import { libpqLimits } from "../db/modes.ts";
 import { lakeRigReady, type LakeRig, type RigLake, startLakeRig, useLake } from "../db/lake-testkit.ts";
 import { closeAllWarehouses, openWarehouse } from "../db/warehouse.ts";
 import { currentIdentity } from "../core/proc.ts";
@@ -388,6 +389,29 @@ export default ingest({ key: "id", async *rows({ http }) { yield await (await ht
     expect(refused.json.problems[0].message, refused.stdout).toContain(`is on the machine ${hostname()}, not on this one`);
     // Unspent, so the machine that has it still can.
     expect((await croft(a, ["confirm", asked.json.confirmation.token])).json.data.outcome).toBe("used");
+  }, 180_000);
+
+  maybe("a catalog that takes the connection and answers nothing is given up on, not waited for for good", async () => {
+    const lake = await rig.lake();
+    const a = machine(lake, "machine-a");
+    await run(a);
+    // As a network that drops packets looks to a client: the connection opens, and nothing ever comes back.
+    const silent = Bun.listen({ hostname: "127.0.0.1", port: 0, socket: { data() {} } });
+    const file = join(a.root, "croft.json");
+    const config = JSON.parse(readFileSync(file, "utf8"));
+    writeFileSync(file, JSON.stringify({ ...config, lake: { ...config.lake, catalog: { ...config.lake.catalog, port: silent.port } } }));
+    try {
+      const child = Bun.spawnSync([process.execPath, join(import.meta.dir, "../../bin/croft.mjs"), "query", "select count(*) from noisy", "--json"], {
+        cwd: a.root, env: { PATH: process.env.PATH!, HOME: process.env.HOME!, ...a.env, PGCONNECT_TIMEOUT: "2" }, timeout: 90_000,
+      });
+      expect([child.exitCode, child.signalCode ?? null], child.stdout.toString()).toEqual([2, null]);
+      expect(child.stdout.toString()).toContain("LAKE_ATTACH_FAILED");
+      // croft's own limits are what libpq was given, with $PGCONNECT_TIMEOUT in place of its 15 s.
+      expect(child.stdout.toString()).toContain("connect_timeout=2 keepalives_idle=30");
+      expect(libpqLimits({})).toStartWith("connect_timeout=15 ");
+    } finally {
+      silent.stop(true);
+    }
   }, 180_000);
 
   maybe("the note of a holder that stopped replaces no record its run had made", async () => {
