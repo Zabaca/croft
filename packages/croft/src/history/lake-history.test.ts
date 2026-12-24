@@ -3,7 +3,7 @@
 // against a real Postgres and a test bucket, as in lake-mirror.test.ts.
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { cpSync, existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { hostname, tmpdir } from "node:os";
 import { join } from "node:path";
 import { cli, cleanup, makeProject, type CliResult, writeFiles } from "../cli/commands/inspect-testkit.ts";
 import { lakeRigReady, type LakeRig, type RigLake, startLakeRig, useLake } from "../db/lake-testkit.ts";
@@ -370,6 +370,24 @@ export default ingest({ key: "id", async *rows({ http }) { yield await (await ht
       const one = await own({ ...a, env: { CROFT_EXTENSION_DIR: ready.dir } }, ["logs", "noisy"]);
       expect([one.exit, one.json.data.steps[0].runId, one.json.data.note.includes("on this machine")], one.stdout).toEqual([0, id, true]);
     }
+  }, 180_000);
+
+  maybe("a restore says where the trash is when it asks, and again on a machine that has not got it", async () => {
+    const lake = await rig.lake();
+    const a = machine(lake, "machine-a");
+    await run(a);
+    const gone = await croft(a, ["delete", "noisy"]);
+    expect((await croft(a, ["confirm", gone.json.confirmation.token])).exit).toBe(0);
+    const asked = await croft(a, ["restore", "noisy"]);
+    expect([asked.exit, asked.json.confirmation.impact.trashOn], asked.stdout).toEqual([5, { host: hostname(), machine: expect.any(String) }]);
+    expect(asked.json.problems.map((p: any) => p.hint).join(" "), asked.stdout).toContain(`on this machine (${hostname()})`);
+    const b = machine(lake, "machine-b", { from: a });
+    // A process of its own: the machine's id is read from the process's environment.
+    const refused = await own(b, ["confirm", asked.json.confirmation.token]);
+    expect([refused.exit, refused.json.data.outcome], refused.stdout).toEqual([2, "unused"]);
+    expect(refused.json.problems[0].message, refused.stdout).toContain(`is on the machine ${hostname()}, not on this one`);
+    // Unspent, so the machine that has it still can.
+    expect((await croft(a, ["confirm", asked.json.confirmation.token])).json.data.outcome).toBe("used");
   }, 180_000);
 
   maybe("the note of a holder that stopped replaces no record its run had made", async () => {

@@ -123,9 +123,10 @@ start or within the hour. `croft serve` asks when `/status` is requested, at mos
 Each run is recorded in the lake as it ends, so every machine has it: `croft logs --runs`, `croft logs <asset>` and
 `croft wait` show another machine's runs, a failed step with its error and the last 200 lines of its log (64 KB, secrets
 redacted). That is all of a log that leaves its machine, and it is rows of the catalog, not files in the bucket. A
-confirmation asked for on one machine is confirmed on another, once; a `restore` is confirmed where the trash is. Request
-budgets (`croft docs HTTP_BUDGET_SPENT`) count what every machine sent, to the minute; a run that was killed leaves its
-count on its own machine. Maintenance has one clock.
+confirmation asked for on one machine is confirmed on another, once. A `restore` is confirmed where the trash is: each
+machine keeps its own, the asking names the machine, and confirming elsewhere is refused with that name. Request budgets
+(`croft docs HTTP_BUDGET_SPENT`) count what every machine sent, to the minute; a run that was killed leaves its count on
+its own machine. Maintenance has one clock.
 
 The lake is read by others, so beyond the .env values croft redacts everywhere, what goes to it loses the user and
 password of every URL and the value of every signature or token parameter. A confirmation whose command holds a secret

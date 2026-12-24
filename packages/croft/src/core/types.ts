@@ -76,7 +76,9 @@ export interface Impact { asset: string; action: string; rows: number; bytes?: n
   files?: number;
   /** The instant the impact was counted as of, when the count depends on one: the cutoff of the files croft maintain --orphans lists, which the
    *  confirmation carries so that the deletion is for the files that were shown. */
-  asOf?: string }
+  asOf?: string;
+  /** For croft restore in a lake project: the machine whose trash holds the version, the only one that can do it. */
+  trashOn?: { host: string; machine: string } }
 export interface Confirmation { token: string; expiresAt: string; command: string; impact: Impact;
   /** A lake project: the command holds a secret, so the lake has no such token and no other machine can confirm it. */
   onThisMachineOnly?: true }
