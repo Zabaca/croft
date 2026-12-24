@@ -177,8 +177,10 @@ Machines on different versions of Bun agree on whether a TypeScript asset change
 later and has had a run since (croft docs EDITED_SINCE_LAST_RUN says where they cannot): Bun prints some code differently from one version to the next, and croft
 records in the lake what each code hash was made from. After a comment edit, the machine on the other Bun may rebuild the
 table once. A machine on croft 0.6.0 or older cannot tell: with one in
-the project, use the same Bun on every machine that runs the lake, or an asset reads as edited on the other one, its
-schedule is held, and a full-refresh transform rebuilds by turns on every tick, paid calls included.
+the project, use the same Bun and the same croft version on every machine that runs the lake, or an asset reads as
+edited on the other one, its schedule is held, and a full-refresh transform rebuilds by turns on every tick, paid calls
+included. croft 0.7.0 also counts files 0.6.0 left out of some code hashes (EDITED_SINCE_LAST_RUN), so those assets do
+the same between the two on one Bun.
 
 ## One writing machine at a time
 

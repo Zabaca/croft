@@ -18,8 +18,8 @@
 //   3. import() in isolation: a file that throws or does not parse fails only its own asset.
 //   4. Hand-written validation of the default export against the public types, so every message names
 //      the key, what was expected and what was found.
-import { existsSync, readFileSync, realpathSync } from "node:fs";
-import { builtinModules } from "node:module";
+import { existsSync, readFileSync, realpathSync, statSync } from "node:fs";
+import { builtinModules, createRequire } from "node:module";
 import { dirname, extname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { pathToFileURL } from "node:url";
 import { CroftError, problem, type Code, type ProblemInit } from "../core/errors.ts";
@@ -32,6 +32,7 @@ import { safeType } from "../load/evolve.ts";
 import { NAME_PATTERN, type DiscoveredAsset } from "./discover.ts";
 import { ProjectEnv } from "./env.ts";
 import { didYouMean } from "./suggest.ts";
+import { nearest, settingsOf } from "./tsconfig.ts";
 
 export interface TsProject {
   root: string;
@@ -79,6 +80,9 @@ export interface LoadedTsAsset {
   localFiles: string[];
   /** Packages in the bundle and their installed versions (null when not found). */
   packages: Record<string, string | null>;
+  /** Where the code imports its own in a way croft 0.6.0 left out of the code hash: the hash 0.6.0 computed
+   *  (schedule/due.ts says why such an asset is held after the upgrade). */
+  uncounted?: string;
   problems: Problem[];
 }
 
@@ -146,9 +150,10 @@ export async function loadTsAsset(asset: Pick<DiscoveredAsset, "name" | "file" |
     out.problems.push(buildProblem(bundle.errors, name, file, root));
     return finish();
   }
-  out.packages = packageVersions(bundle.imports, path, bundle.importedFrom);
+  out.packages = bundleVersions(bundle, path);
   const printed = fingerprintOf(normalizeBundle(bundle.code, path), out.packages, project.timezone);
   out.codeHash = o.isolated ? printed : await (await import("./source-hash.ts")).recordedCodeHash(printed, path, project, { since, bundle });
+  if (Object.keys(bundle.stands).length > 0) out.uncounted = fingerprintOf(normalizeBundle(bundle.code, path), packageVersions(bundle.imports, path, bundle.importedFrom), project.timezone);
   const requests = detectRequests(bundle.code, bundle.imports);
   out.usesHttp = requests.length > 0;
   out.readsNewRows = detectNewRows(bundle.code);
@@ -379,12 +384,33 @@ export type BundleResult =
     /** Where each external package is first imported from (a folder): a package only a local package imports is
      *  looked up from that package, as Bun finds it at run time. */
     importedFrom: Record<string, string>;
+    /** What an import of the project's own, left to the run, stands for (ownImport): its code as a build of its own
+     *  prints it, the bytes of another file, or the package a "#subpath" goes to. Counted like a package's version. */
+    stands: Record<string, string>;
+    /** Those imports, and the builds made of the ones that load code (source-hash.ts). */
+    own: OwnImport[];
+    parts: BuiltPart[];
+    /** Files besides `inputs` that say what the code hash counts: a change to one is read again (the tick). */
+    reads: string[];
     /** The files the build read, absolute. */
     inputs: string[];
     /** Each import of each of those files, as this build resolved it (source-hash.ts). */
     edges: BundledImport[];
   }
   | { ok: false; errors: BuildError[] };
+
+/** An import the build left to the run that loads the project's own, not an installed package by that name. */
+export interface OwnImport {
+  importer: string;
+  specifier: string;
+  kind: string;
+  /** The file it loads, absolute; null for a package or a builtin, which `stands` names. */
+  file: string | null;
+  stands: string;
+}
+
+/** The build of one file an own import loads. */
+export type BuiltPart = Extract<BundleResult, { ok: true }> & { entry: string };
 
 /** One import statement, import() or require() of a file the build read. */
 export interface BundledImport {
@@ -411,8 +437,19 @@ const BUILD = {
   throw: false,
 } as const;
 
-/** The plugin that bundles local packages like lib/ and notes where each other package is imported from. */
-function localPackages(importedFrom: Record<string, string>, linked: Map<string, string>): Bun.BunPlugin {
+/** What the plugin saw of the imports, for BundleResult. */
+interface Seen {
+  importedFrom: Record<string, string>;
+  linked: Map<string, string>;
+  own: OwnImport[];
+  reads: Set<string>;
+}
+
+const nothingSeen = (): Seen => ({ importedFrom: {}, linked: new Map(), own: [], reads: new Set() });
+
+/** The plugin that bundles local packages like lib/, and notes where each other package is imported from and which of
+ *  the imports left to the run are the project's own. It sends nothing else anywhere: what Bun builds is the same. */
+function localPackages({ importedFrom, linked, own, reads }: Seen): Bun.BunPlugin {
   return {
     name: "croft-local-packages",
     setup(build) {
@@ -421,8 +458,13 @@ function localPackages(importedFrom: Record<string, string>, linked: Map<string,
         const file = linkedPackageFile(args.path, args.importer);
         if (file) {
           // Bun 1.3.14's list of the build's imports does not say where a plugin sent one.
-          linked.set(`${realpathSync(args.importer)}\0${args.path}`, file);
+          linked.set(`${realpathSync(args.importer)}\0${args.kind}\0${args.path}`, file);
           return { path: file };
+        }
+        const found = args.kind === "require-resolve" ? null : ownImport(args.path, args.importer, args.kind);
+        if (found) {
+          own.push({ importer: realpathSync(args.importer), specifier: args.path, kind: args.kind, file: found.file, stands: found.stands });
+          for (const f of found.reads) reads.add(f);
         }
         importedFrom[packageName(args.path)] ??= dirname(args.importer);
         // Anything else as without the plugin: a tsconfig alias is bundled, a package stays external.
@@ -432,16 +474,130 @@ function localPackages(importedFrom: Record<string, string>, linked: Map<string,
   };
 }
 
-/** Bundle one asset with its project imports and its local packages (linkedPackageFile). Registry packages stay
- *  external, so only the user's own code is hashed; their versions count instead. The one build gives the
- *  fingerprint and, in its list of what it read and resolved, what the source hash is made of (source-hash.ts):
- *  asking for that list changes nothing Bun prints. */
-export async function bundleTs(entry: string): Promise<BundleResult> {
-  const importedFrom: Record<string, string> = {};
-  const linked = new Map<string, string>();
+const CODE = new Set([".ts", ".tsx", ".js", ".jsx", ".mts", ".cts", ".mjs", ".cjs"]);
+const sha = (data: string | Uint8Array): string => new Bun.CryptoHasher("sha256").update(data).digest("hex");
+const bytesOf = (file: string) => `file:${sha(readFileSync(file))}`;
+
+/** The folder of the package.json a file belongs to, and what that file says. */
+function packageOf(path: string): { dir: string; manifest: { name?: unknown; version?: unknown; imports?: unknown; exports?: unknown } } | null {
+  const file = nearest(dirname(path), ["package.json"]);
+  if (!file) return null;
+  try {
+    return { dir: dirname(file), manifest: JSON.parse(readFileSync(file, "utf8")) as object };
+  } catch {
+    return null;
+  }
+}
+
+/** Whether a package by the name a specifier starts with is installed where code in `dir` looks for it. */
+const installed = (specifier: string, dir: string): boolean => isInstalled(packageName(specifier), dir);
+
+/** Asking Bun's resolver for a name that is no file here and no installed package makes it fetch one from the
+ *  registry (a project with no node_modules), so a "#…" is only asked about when every target its entry in
+ *  package.json names is a file of the package, a builtin or an installed package. */
+function safeSubpath(specifier: string, imports: unknown, dir: string): boolean {
+  if (typeof imports !== "object" || imports === null) return false;
+  const targets = Object.entries(imports).filter(([key]) => {
+    const [head, tail] = key.split("*");
+    return key === specifier || (tail !== undefined && specifier.startsWith(head!) && specifier.endsWith(tail));
+  });
+  const leaves = (v: unknown): string[] => typeof v === "string" ? [v] : typeof v === "object" && v !== null ? Object.values(v).flatMap(leaves) : [];
+  return targets.length > 0 && targets.flatMap(([, v]) => leaves(v)).every((t) => t.startsWith(".") || isBuiltin(t) || installed(t, dir));
+}
+
+/** Whether a bare path names a file in the folder a tsconfig baseUrl gives: then Bun loads that, and asks no registry. */
+function underBaseUrl(specifier: string, from: string): boolean {
+  const base = settingsOf(dirname(from), installed)?.baseUrl;
+  if (!base) return false;
+  const at = resolve(base, specifier);
+  const endings = [...CODE, ".json"];
+  const names = [at, ...endings.map((e) => at + e), join(at, "package.json"), ...endings.map((e) => join(at, `index${e}`))];
+  // TypeScript's way of naming a .ts file by what it compiles to.
+  if (/\.[mc]?jsx?$/.test(at)) names.push(at.replace(/js(x?)$/, "ts$1"));
+  return names.some((n) => {
+    try {
+      return statSync(n).isFile();
+    } catch {
+      return false;
+    }
+  });
+}
+
+/**
+ * What an import that looks like a package's loads, when that is the project's own: a "#subpath" of package.json's
+ * "imports", a package's import of itself, or a path only a tsconfig baseUrl finds. `packages: "external"` leaves all
+ * three to the run, so without this an edit to what they load would not change the code hash. null for a package, and
+ * for whatever cannot be asked about without Bun fetching something.
+ */
+function ownImport(specifier: string, importer: string, kind: string): { file: string | null; stands: string; reads: string[] } | null {
+  if (packageName(specifier) === "@zabaca/croft") return null;
+  try {
+    const from = realpathSync(importer);
+    const home = packageOf(from);
+    const subpath = specifier.startsWith("#");
+    const self = !subpath && home?.manifest.exports !== undefined && packageName(specifier) === home.manifest.name;
+    if (subpath ? !home || !safeSubpath(specifier, home.manifest.imports, home.dir) : !self && !underBaseUrl(specifier, from)) return null;
+    const resolved = kind === "require-call" ? createRequire(from).resolve(specifier) : Bun.resolveSync(specifier, dirname(from));
+    if (!isAbsolute(resolved)) return subpath ? { file: null, stands: resolved, reads: [] } : null;
+    const file = realpathSync(resolved);
+    if (inNodeModules(file)) {
+      if (!subpath) return null;
+      // Which package, its version, and which of its files: an entry can be pointed at another one.
+      const at = file.lastIndexOf(`${sep}node_modules${sep}`) + `${sep}node_modules${sep}`.length;
+      const rest = file.slice(at).split(sep);
+      const name = rest.slice(0, rest[0]!.startsWith("@") ? 2 : 1);
+      const dir = join(file.slice(0, at), ...name);
+      const manifest = join(dir, "package.json");
+      const { version } = JSON.parse(readFileSync(manifest, "utf8")) as { version?: unknown };
+      return { file: null, stands: `${name.join("/")}@${String(version)}/${rest.slice(name.length).join("/")}`, reads: [manifest] };
+    }
+    return { file, stands: CODE.has(extname(file)) ? "" : bytesOf(file), reads: [file] };
+  } catch {
+    return null;                                      // Unresolvable: the build says so, or the run does.
+  }
+}
+
+/** The package.json over each file the build read, and the tsconfig.json or jsconfig.json with what it extends: they
+ *  say where a "#subpath" or an alias goes. */
+function settingsOver(files: readonly string[]): string[] {
+  const out = new Set<string>();
+  for (const dir of new Set(files.map((f) => dirname(f)))) {
+    const manifest = nearest(dir, ["package.json"]);
+    if (manifest) out.add(manifest);
+    const config = settingsOf(dir, installed);
+    if (config) for (const [path] of config.files) out.add(path);
+    else {
+      const unread = nearest(dir, ["tsconfig.json", "jsconfig.json"]);
+      if (unread) out.add(unread);
+    }
+  }
+  return [...out];
+}
+
+type Built = Extract<BundleResult, { ok: true }>;
+
+const MACRO = /\btype["']?\s*:\s*["']macro["']|["']macro:/;
+
+/** For the build of a file the asset's own build leaves out: Bun would run a macro there that nothing has run, and
+ *  1.3.14 cannot be told not to, so a file that may use one fails the build before Bun reads it. */
+const noMacros: Bun.BunPlugin = {
+  name: "croft-no-macros",
+  setup(build) {
+    build.onLoad({ filter: /\.[mc]?[jt]sx?$/ }, (args) => {
+      const contents = readFileSync(args.path, "utf8");
+      if (MACRO.test(contents)) throw new Error("a macro");
+      return { contents, loader: /\.[mc]?ts$/.test(args.path) ? "ts" : args.path.endsWith(".tsx") ? "tsx" : "jsx" };
+    });
+  },
+};
+
+/** One Bun.build of `entry`, with `own` as the plugin saw them and nothing yet counted for them. `part`: of a file
+ *  an own import loads, not of the asset. */
+async function buildOne(entry: string, part = false): Promise<BundleResult> {
+  const seen = nothingSeen();
   let result: Awaited<ReturnType<typeof Bun.build>>;
   try {
-    result = await Bun.build({ entrypoints: [entry], ...BUILD, plugins: [localPackages(importedFrom, linked)], metafile: true });
+    result = await Bun.build({ entrypoints: [entry], ...BUILD, plugins: part ? [localPackages(seen), noMacros] : [localPackages(seen)], metafile: true });
   } catch (e) {
     // With throwing on, Bun.build rejects with an AggregateError of BuildMessages [verified]; keep the
     // same result shape should it ever do so with throw: false.
@@ -454,7 +610,60 @@ export async function bundleTs(entry: string): Promise<BundleResult> {
   }
   const code = await result.outputs[0]!.text();
   const imports = new Bun.Transpiler({ loader: "js" }).scanImports(code).map((i) => i.path);
-  return { ok: true, code, imports, importedFrom, ...read((result as { metafile?: Metafile }).metafile, linked) };
+  const { inputs, edges } = read((result as { metafile?: Metafile }).metafile, seen.linked);
+  // Only what the build did leave to the run (an alias it bundled is not), and of the import statements only those the
+  // output still has: one nothing uses is not loaded. A require() is in no list of the output's.
+  const real = (file: string) => (existsSync(file) ? realpathSync(file) : file);
+  const left = new Set(edges.filter((e) => e.external).map((e) => `${real(e.importer)}\0${e.kind}\0${e.specifier}`));
+  const own = seen.own.filter((o) => left.has(`${o.importer}\0${o.kind}\0${o.specifier}`) && (o.kind !== "import-statement" || imports.includes(o.specifier)));
+  return { ok: true, code, imports, importedFrom: seen.importedFrom, inputs, edges, own, stands: {}, parts: [], reads: [...seen.reads, ...settingsOver(inputs)] };
+}
+
+/** An import attribute ("with { … }"): what it says is not in any list Bun gives, and can make a code file a text. */
+const ATTRIBUTES = /\b(?:with|assert)["']?\s*:?\s*\{/;
+
+/**
+ * What each own import of a build counts as, filled into its `stands`. A code file is built by itself, so that what it
+ * imports is counted too and its comments are not; where it cannot be, or the importer may read it as something else
+ * than code, its bytes are counted. None of this can stop the asset from building. `parts` gathers the builds.
+ */
+async function countOwn(built: Built, done: Map<string, string>, parts: BuiltPart[]): Promise<void> {
+  const stands = new Map<string, Set<string>>();
+  const order = (o: OwnImport) => `${o.specifier}\0${o.importer}\0${o.kind}`;
+  for (const o of [...built.own].sort((a, b) => (order(a) < order(b) ? -1 : 1))) {
+    let to = o.stands;
+    if (o.file && CODE.has(extname(o.file))) {
+      let counted = done.get(o.file);
+      if (counted === undefined) {
+        done.set(o.file, "cycle");
+        const part = await buildOne(o.file, true);
+        if (part.ok) {
+          parts.push({ ...part, entry: o.file });
+          const self = parts.at(-1)!;
+          await countOwn(self, done, parts);
+          counted = `code:${sha(normalizeBundle(self.code, o.file) + JSON.stringify(Object.entries(bundleVersions(self, o.file)).sort()))}`;
+        } else counted = bytesOf(o.file);
+        done.set(o.file, counted);
+      }
+      to = ATTRIBUTES.test(readFileSync(o.importer, "utf8")) ? `${counted} ${bytesOf(o.file)}` : counted;
+    }
+    stands.set(o.specifier, (stands.get(o.specifier) ?? new Set()).add(to));
+  }
+  built.stands = Object.fromEntries([...stands].map(([s, to]) => [s, [...to].sort().join(" ")]));
+}
+
+/** Bundle one asset with its project imports and its local packages (linkedPackageFile). Registry packages stay
+ *  external, so only the user's own code is hashed; their versions count instead. The one build gives the
+ *  fingerprint and, in its list of what it read and resolved, what the source hash is made of (source-hash.ts):
+ *  asking for that list changes nothing Bun prints. */
+export async function bundleTs(entry: string): Promise<BundleResult> {
+  const built = await buildOne(entry);
+  if (!built.ok || built.own.length === 0) return built;
+  const parts: BuiltPart[] = [];
+  await countOwn(built, new Map([[existsSync(entry) ? realpathSync(entry) : entry, "cycle"]]), parts);
+  built.parts = parts;
+  built.reads = [...new Set([...built.reads, ...parts.flatMap((p) => [...p.inputs, ...p.reads])])];
+  return built;
 }
 
 interface Metafile {
@@ -473,7 +682,7 @@ function read(metafile: Metafile | undefined, linked: ReadonlyMap<string, string
       const specifier = i.original ?? i.path;
       const external = i.external === true;
       const untold = i.path === specifier && !/^[./]/.test(specifier);
-      const file = external ? i.path : linked.get(`${real}\0${specifier}`) ?? (untold ? null : resolve(i.path));
+      const file = external ? i.path : linked.get(`${real}\0${i.kind}\0${specifier}`) ?? (untold ? null : resolve(i.path));
       edges.push({ importer, specifier, kind: i.kind, external, path: file, attributes: i.with ?? null });
     }
   }
@@ -484,7 +693,7 @@ function read(metafile: Metafile | undefined, linked: ReadonlyMap<string, string
  *  1.3.14 does not know the option and says yes, so a macro is told there by the import the build left out. */
 export async function bundlesWithoutMacros(entry: string): Promise<boolean> {
   try {
-    const result = await Bun.build({ entrypoints: [entry], ...BUILD, plugins: [localPackages({}, new Map())], macros: false } as Parameters<typeof Bun.build>[0]);
+    const result = await Bun.build({ entrypoints: [entry], ...BUILD, plugins: [localPackages(nothingSeen())], macros: false } as Parameters<typeof Bun.build>[0]);
     return result.success;
   } catch {
     return false;
@@ -530,6 +739,11 @@ export function packageVersions(imports: readonly string[], from: string, import
   return out;
 }
 
+/** What the code hash counts beside the code: the installed packages' versions, and BundleResult's `stands`. */
+export function bundleVersions(bundle: Extract<BundleResult, { ok: true }>, entry: string): Record<string, string | null> {
+  return { ...packageVersions(bundle.imports, entry, bundle.importedFrom), ...bundle.stands };
+}
+
 function installedVersion(name: string, dir: string): string | null {
   for (let cur = dir; ; cur = dirname(cur)) {
     const pkg = join(cur, "node_modules", name, "package.json");
@@ -561,7 +775,7 @@ export async function tsFingerprint(entry: string, project: TsProject): Promise<
     const { severity: _s, code: _c, docs: _d, ...init } = buildProblem(bundle.errors, name, rel(project.root, entry), project.root);
     throw new CroftError("ASSET_INVALID", init);
   }
-  const printed = fingerprintOf(normalizeBundle(bundle.code, entry), packageVersions(bundle.imports, entry, bundle.importedFrom), project.timezone);
+  const printed = fingerprintOf(normalizeBundle(bundle.code, entry), bundleVersions(bundle, entry), project.timezone);
   const { recordedCodeHash } = await import("./source-hash.ts");
   return recordedCodeHash(printed, entry, project, { since, bundle });
 }

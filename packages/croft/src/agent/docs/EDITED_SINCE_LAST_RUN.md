@@ -1,7 +1,8 @@
 # EDITED_SINCE_LAST_RUN: the asset's code changed since its table was built (warning)
 
-croft status and croft context report an asset whose code changed since its last run: its file, the lib/ code
-it imports, or croft.json's timezone. Whitespace and comments do not count. Its table still holds what the
+croft status and croft context report an asset whose code changed since its last run: its file, the code of the
+project it imports (however it names it: a relative path, a "#subpath", a tsconfig alias), or croft.json's
+timezone. Whitespace and comments do not count. Its table still holds what the
 older code made.
 
 A new DuckDB alone is not an edit. An SQL asset's code hash is a hash of DuckDB's parse tree, so croft 0.4's
@@ -27,8 +28,16 @@ code was made from:
   "yaml", "text", "file");
 - an import() or require() of a computed name;
 - an import that nothing uses, which looks like a macro: write import type for a type;
-- an import croft cannot follow, such as a bare path that only a tsconfig baseUrl finds;
+- an import croft cannot follow, such as a "#..." entry that names a package that is not installed;
 - a tsconfig.json or package.json that changed while the croft command that ran the asset was running.
+
+**After an upgrade to croft 0.7.0 an asset can read as edited with nothing edited.** It imports the project's own code
+by a "#subpath" of package.json, by the project's own package name, or by a bare path a tsconfig baseUrl finds, which
+croft 0.6.0 and older left out of the code hash. Check those files (croft cannot tell whether one changed since the
+last run), then croft run <asset>.
+
+croft counts such a file when its own code changes, its comments not. It does not see an edit behind require.resolve or
+import.meta.resolve, and a require() of an installed package does not count the package's version.
 
 What the next run does depends on the kind of asset:
 

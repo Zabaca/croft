@@ -170,6 +170,8 @@ export interface AssetFacts {
   approved?: string | null;
   /** The code hash differs from approved_code_hash only because croft.json's timezone changed. */
   timeZoneChanged?: { from: string; to: string };
+  /** TS assets that import their own code in a way croft 0.6.0 left out of the hash: what 0.6.0 computed. */
+  uncounted?: string;
   /** The file defines no asset (a name the naming rules refuse): not looked at again until it changes. */
   notAsset?: boolean;
 }
@@ -188,7 +190,7 @@ export interface ImportedAsset {
   codeHash?: string;
   timeZoneChanged?: { from: string; to: string };
   problems: Problem[];
-  ts?: { localFiles: string[]; packages: Record<string, string | null> };
+  ts?: { localFiles: string[]; packages: Record<string, string | null>; uncounted?: string };
 }
 
 /** Imports `names` (SQL assets whose file changed, TS assets whose code is approved) and returns what each
@@ -234,7 +236,7 @@ export const resolveAssets: FactsResolver = async (i) => {
         name: a.name, file: a.file, kind: spec ? (spec.role === "transform" ? "ts" : "ingest") : sniff(a.path).kind, ok: t.ok,
         inputs: spec?.role === "transform" ? [...spec.inputs] : [], incremental: spec?.incremental ?? NONE,
         ...(parsed?.ok ? { schedule: parsed.schedule } : {}), ...(t.codeHash ? { codeHash: t.codeHash } : {}),
-        problems: t.problems, ts: { localFiles: t.localFiles, packages: t.packages },
+        problems: t.problems, ts: { localFiles: t.localFiles, packages: t.packages, ...(t.uncounted ? { uncounted: t.uncounted } : {}) },
       });
     }
   }
@@ -266,6 +268,8 @@ function listAssetFiles(root: string, assetsDir: string): AssetFile[] {
 
 const relPath = (root: string, path: string) => relative(root, path).split(sep).join("/");
 
+const FACTS = "own-imports";
+
 /** The installed version of a package, as ts-asset.ts packageVersions finds it (walking up node_modules). */
 function installedVersion(name: string, from: string): string | null {
   for (let cur = dirname(from); ; cur = dirname(cur)) {
@@ -295,8 +299,10 @@ export function keyOf(root: string, path: string, timezone: string, deps: { file
     return "";
   }
   // The engine: an SQL asset's code hash is DuckDB's parse tree (run/engine-change.ts), so a new DuckDB reads it again.
+  // FACTS (TS): what croft itself counts into a code hash changed (D219), so what an older croft cached is read again.
   const h = createHash("sha256").update(bytes).update("\0").update(timezone).update("\0").update(duckdbVersion());
   if (deps) {
+    h.update(FACTS);
     for (const rel of [...new Set(deps.files ?? [])].sort()) {
       const abs = resolve(root, rel);
       if (abs === path) continue;
@@ -341,6 +347,7 @@ interface Bundled {
   hashIn: ((timezone: string) => string) | null;
   files: string[];
   packages: Record<string, string | null>;
+  uncounted?: string;
 }
 
 /** Bundle a TS asset as its fingerprint does (project/ts-asset.ts), and list every file the bundle read. The code
@@ -364,10 +371,12 @@ async function bundle(root: string, path: string, timezone: string): Promise<Bun
   } catch {
     return { hashIn: null, files: [...files], packages: {} };
   }
-  const packages = ts.packageVersions(b.imports, path);
+  for (const f of b.reads) files.add(relPath(root, f));
+  const packages = ts.bundleVersions(b, path);
   const code = ts.normalizeBundle(b.code, path);
   // In another zone (a time zone change): the same fingerprint of the same bundle.
-  return { hashIn: (z) => (z === timezone ? current : ts.fingerprintOf(code, packages, z)), files: [...files], packages };
+  const uncounted = Object.keys(b.stands).length > 0 ? ts.fingerprintOf(code, ts.packageVersions(b.imports, path, b.importedFrom), timezone) : undefined;
+  return { hashIn: (z) => (z === timezone ? current : ts.fingerprintOf(code, packages, z)), files: [...files], packages, ...(uncounted ? { uncounted } : {}) };
 }
 
 /** The files a bundle of `path` reads (Bun.build's metafile inputs), absolute. */
@@ -523,10 +532,10 @@ async function loadFacts(o: {
     const b = await bundle(root, f.path, timezone);
     const key = keyOf(root, f.path, timezone, { files: b.files, packages: b.packages });
     const code = b.hashIn ? b.hashIn(timezone) : null;
-    const base = { files: b.files, packages: b.packages, fileHash: key, codeHash: code, approved, timezone };
+    const base = { files: b.files, packages: b.packages, fileHash: key, codeHash: code, approved, timezone, ...(b.uncounted ? { uncounted: b.uncounted } : {}) };
     if (code !== null && prev?.readFrom === code && prev.kind !== null && (prev.ok || !prev.failedAt || now.getTime() < Date.parse(prev.failedAt) + LOAD_RETRY_MS)) {
       // The same code as the facts were read from (a comment edited, say): nothing to import.
-      const { timeZoneChanged: _was, ...same } = prev;
+      const { timeZoneChanged: _was, uncounted: _old, ...same } = prev;
       set({ ...same, ...base, ...tzShift(b, prev, timezone, approved, code) });
     } else if (code !== null && (code === approved || o.importUnapproved)) {
       toImport.set(f.name, { file: f, key, bundled: b, deps: { files: b.files, packages: b.packages } });
@@ -641,7 +650,7 @@ function factsOf(a: ImportedAsset, f: AssetFile, key: string, timezone: string, 
   return {
     asset: a.name, file: f.file, kind: a.kind, fileHash: key, schedule: a.schedule ?? null, inputs: [...a.inputs], codeHash: code,
     incremental: a.incremental.kind === "new-rows", ok: a.ok, timezone, ...(deps ?? {}), readFrom: code, approved,
-    ...(a.timeZoneChanged && code !== approved ? { timeZoneChanged: a.timeZoneChanged } : {}),
+    ...(a.timeZoneChanged && code !== approved ? { timeZoneChanged: a.timeZoneChanged } : {}), ...(a.ts?.uncounted ? { uncounted: a.ts.uncounted } : {}),
   };
 }
 
@@ -911,6 +920,8 @@ export function waitHeld(asset: string, file: string, w: KnownWait, timezone: st
 export function scheduleHeld(o: {
   asset: string; file: string; approved: string | null; editedAt: number | null; loads: boolean; now: Date;
   timeZoneChanged?: { from: string; to: string } | null;
+  /** The approval is of the hash croft 0.6.0 computed for this code (AssetFacts.uncounted). */
+  upgraded?: boolean;
   /** croft delete removed its table (safety/trash.ts deletedByCroft): held whatever the approved code. */
   deleted?: boolean;
 }): { reason: string; problem: Problem } {
@@ -934,21 +945,26 @@ export function scheduleHeld(o: {
   }
   const zone = o.approved !== null && o.loads && o.timeZoneChanged ? o.timeZoneChanged : null;
   const edited = `${o.approved === null ? "new: " : ""}code edited${o.editedAt !== null ? ` ${spanText(o.now.getTime() - o.editedAt)} ago` : ""}`;
+  const upgraded = o.upgraded && !zone && o.loads;
+  const counted = `croft now counts the files it imports as "#…", by its package's name or by a tsconfig baseUrl path`;
   const reason = zone
     ? `the project time zone changed (${zone.from} → ${zone.to}) since it was last run by hand; ${run} releases it`
-    : o.loads
-      ? `${edited}, not run by hand yet; ${run} releases it`
-      : `${edited} and it does not load; fix it, then ${run} releases it`;
+    : upgraded
+      ? `${counted}, so it reads as changed once; check those files, then ${run} releases it`
+      : o.loads
+        ? `${edited}, not run by hand yet; ${run} releases it`
+        : `${edited} and it does not load; fix it, then ${run} releases it`;
   const p = problem("SCHEDULE_HELD", {
     asset: o.asset, file: o.file,
     message: `${o.asset} is held from the scheduler: ${o.approved === null ? "it has never been run by hand"
-      : zone ? `the project time zone changed (${zone.from} → ${zone.to}) since it was last run by hand` : "its code changed since it was last run by hand"}`,
+      : zone ? `the project time zone changed (${zone.from} → ${zone.to}) since it was last run by hand`
+        : upgraded ? `${counted} (croft docs EDITED_SINCE_LAST_RUN), and croft cannot tell whether one was edited since it was last run by hand` : "its code changed since it was last run by hand"}`,
     hint: `the scheduler only runs code a person has run; check the change, then ${run} (a run from a terminal or Claude Code) releases it`,
     effect: "scheduled runs skip it, and it stays due",
     fix: { kind: "command", description: `run ${o.asset} by hand once`, command: run },
     details: {
       approvedCodeHash: o.approved,
-      ...(zone ? { timeZoneChanged: zone } : o.editedAt !== null ? { editedAt: new Date(o.editedAt).toISOString() } : {}),
+      ...(zone ? { timeZoneChanged: zone } : !upgraded && o.editedAt !== null ? { editedAt: new Date(o.editedAt).toISOString() } : {}),
     },
   });
   // A hold is the scheduler's news, not a failure of the run that skips the asset.
@@ -1262,7 +1278,7 @@ function holdOf(f: AssetFacts, h: History, c: HoldContext): { code: HoldCode; re
   if (c.deleted || f.codeHash === null || (f.codeHash !== c.approved && !c.approvalCarries)) {
     return { code: "SCHEDULE_HELD", reason: scheduleHeld({
       asset: f.asset, file: f.file, approved: c.approved, editedAt: editedAt(c.project.root, f.file), loads: f.ok && f.codeHash !== null, now: c.now,
-      timeZoneChanged: f.timeZoneChanged ?? null, deleted: c.deleted,
+      timeZoneChanged: f.timeZoneChanged ?? null, deleted: c.deleted, upgraded: f.uncounted !== undefined && f.uncounted === c.approved,
     }).reason };
   }
   if (c.secretsHeld) {
@@ -1446,7 +1462,7 @@ export function duePlanning(o: { project: Project; runs: RunsDb; now: Date; fire
         const zone = known && known.codeHash === (step.codeHash ?? null) && known.approved === approved ? known.timeZoneChanged ?? null : null;
         const h = scheduleHeld({
           asset: step.asset, file: step.file, approved, editedAt: editedAt(project.root, step.file), loads: step.ok && step.codeHash !== undefined, now,
-          timeZoneChanged: zone, deleted,
+          timeZoneChanged: zone, deleted, upgraded: known?.uncounted !== undefined && known.uncounted === approved,
         });
         return { hold: "code_not_run_by_hand" as Hold, reason: `held: ${h.reason}`, problem: h.problem };
       }
