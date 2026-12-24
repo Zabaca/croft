@@ -128,10 +128,15 @@ machine keeps its own, the asking names the machine, and confirming elsewhere is
 (`croft docs HTTP_BUDGET_SPENT`) count what every machine sent, to the minute; a run that was killed leaves its count on
 its own machine. Maintenance has one clock.
 
-The lake is read by others, so beyond the .env values croft redacts everywhere, what goes to it loses the user and
-password of every URL and the value of every signature or token parameter. A confirmation whose command holds a secret
-(a `delete --where` with a .env value in it) is not sent at all: the asking says so, and only that machine can confirm
-it (`confirmation.onThisMachineOnly` in --json).
+The lake is read by others, so beyond the .env values croft redacts everywhere, a run's record loses what reads as a
+secret: the user and password of a URL (percent-encoded too) and its signature and token parameters, Authorization,
+x-api-key and Cookie headers, values named like passwords, keys and tokens (`DB_PASSWORD=`, `"client_secret": "..."`),
+keys of well-known shapes (sk-, AKIA, ghp_, a JWT), and the values an error quotes from your rows when they do not cast.
+This is guessing by shape, and it is not promised: a key of a shape croft does not know quoted in a vendor's sentence,
+a secret in the path of a URL, one split over lines, a row another error quotes, or anything your own code logs under
+another name goes to the lake as it is. Put a secret in .env and name it in the asset's `secrets`: those values never
+leave. A confirmation whose command holds a secret (a `delete --where` with a .env value in it) is not sent at all: the
+asking says so, and only that machine can confirm it (`confirmation.onThisMachineOnly` in --json).
 
 Two statuses say that the lake was never told a run's end, and neither counts as a good run (`croft docs
 RUN_OUTCOME_UNKNOWN`): `after_pending`, an unattended run whose after command had not ended, and `unrecorded`, a run

@@ -104,7 +104,7 @@ async function finish(ctx: Ctx, project: Project, result: CommandResult<RunData>
   }
   // Last, so that waiting for the lake delays no alert: the lake's record of the run says its after command has not
   // ended, and this replaces it (D216).
-  if (followed && project.config.lake && !(await syncProject(project, env, { runId: out.data.runId, waitMs: o.signal.aborted ? undefined : OUTCOME_WAIT_MS }))) {
+  if (followed && project.config.lake && !(await tellLake(project, env, out.data.runId, o.signal, say))) {
     say("the lake could not be told how the after command ended, so other machines show this run as after command pending; the next croft command here that writes tells them");
   }
   return out;
@@ -112,6 +112,35 @@ async function finish(ctx: Ctx, project: Project, result: CommandResult<RunData>
 
 /** How long the end of an unattended run waits for the lake while another machine holds it, to record the outcome. */
 const OUTCOME_WAIT_MS = 10 * 60_000;
+/** How long a run that was told to stop still tries: with the alert's one try, well within a 30 s stop grace. */
+const STOPPED_SEND_MS = 10_000;
+
+/** Record in the lake how the after command ended. A stop ends the wait for a lake another machine holds; a run already
+ *  stopped records it only if the lake is free. Either way it gives up STOPPED_SEND_MS after the stop. */
+async function tellLake(project: Project, env: ProjectEnv, runId: string, stop: AbortSignal, say: (text: string) => void): Promise<boolean> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  let bound = () => {};
+  const late = new Promise<boolean>((resolve) => {
+    bound = () => { timer = setTimeout(resolve, STOPPED_SEND_MS, false); };
+    if (stop.aborted) bound();
+    else stop.addEventListener("abort", bound, { once: true });
+  });
+  const sent = syncProject(project, env, {
+    runId,
+    ...(stop.aborted ? { waitMs: 0 } : {
+      waitMs: OUTCOME_WAIT_MS,
+      signal: stop,
+      onWait: (h) => say(`waiting up to ${OUTCOME_WAIT_MS / 60_000} min to record in the lake how the after command ended: ${h.what}${
+        h.runId ? ` (${h.runId})` : ""} on ${h.host} has held the lake since ${h.since}. The run itself is done; a stop signal ends this wait`),
+    }),
+  });
+  try {
+    return await Promise.race([sent, late]);
+  } finally {
+    clearTimeout(timer);
+    stop.removeEventListener("abort", bound);
+  }
+}
 
 const NOBODY = "croft.json names no notify.webhook or notify.webhookSecret, so nobody was alerted";
 

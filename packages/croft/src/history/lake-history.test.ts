@@ -234,13 +234,18 @@ export default ingest({ key: "id", async *rows({ http }) { yield await (await ht
     const child = Bun.spawn([process.execPath, join(import.meta.dir, "../../bin/croft.mjs"), "run", "--unattended", "--job", "nightly", "--json"], {
       cwd: a.root, stdout: "pipe", stderr: "pipe", env: { PATH: process.env.PATH!, HOME: process.env.HOME!, ...a.env },
     });
+    let said = "";
+    const heard = (async () => { const d = new TextDecoder(); for await (const chunk of child.stderr) said += d.decode(chunk, { stream: true }); })();
     await until(() => existsSync(join(a.root, "files/started")), 90_000);
-    const end = async (exit: number) => {
-      writeFiles(a.root, { "files/go": String(exit) });
-      const [stdout, stderr, code] = await Promise.all([new Response(child.stdout).text(), new Response(child.stderr).text(), child.exited]);
-      return { stdout, stderr, code, json: JSON.parse(stdout) };
+    const finished = async () => {
+      const [stdout, code] = await Promise.all([new Response(child.stdout).text(), child.exited, heard]);
+      return { stdout, stderr: said, code, json: JSON.parse(stdout) };
     };
-    return { a, child, end };
+    const end = (exit: number) => {
+      writeFiles(a.root, { "files/go": String(exit) });
+      return finished();
+    };
+    return { a, child, end, finished, said: () => said };
   }
   /** The runs another machine lists, by status. */
   const statuses = async (m: Machine): Promise<string[]> => {
@@ -269,6 +274,21 @@ export default ingest({ key: "id", async *rows({ http }) { yield await (await ht
     const done = await end(1);
     expect([done.code, codes(done as never).includes("AFTER_FAILED")], done.stdout + done.stderr).toEqual([1, true]);
     expect(await statuses(machine(lake, "machine-b", { from: a }))).toEqual(["failed"]);
+  }, 180_000);
+
+  maybe("a stop ends the wait for a lake another machine holds, and the run keeps its own result", async () => {
+    const lake = await rig.lake();
+    const { a, child, finished, said } = await inAfter(lake);
+    // Another machine's, for longer than this test may run.
+    await rig.pg.sql(`UPDATE public.croft_lease SET holder = 'other', run_id = NULL, what = 'a scheduled run', host = 'elsewhere', clean = false,
+      expires_at = clock_timestamp() + interval '20 minutes' WHERE name = 'writer'`, lake.db);
+    writeFiles(a.root, { "files/go": "0" });
+    await until(() => said().includes("waiting up to 10 min"), 90_000);
+    expect(said()).toContain("a scheduled run on elsewhere has held the lake since");
+    for (const pid of tree(child.pid)) signal(pid, "SIGTERM");
+    const done = await finished();
+    expect([done.code, done.json.data.status], done.stdout + done.stderr).toEqual([0, "succeeded"]);
+    expect(done.stderr).toContain("the lake could not be told how the after command ended");
   }, 180_000);
 
   maybe("a run killed in its after command, on a machine that is gone, never counts as good", async () => {

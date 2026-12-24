@@ -5,6 +5,7 @@
 //
 // The rows stay in the catalog: an insert has one row, which DuckLake inlines, and the maintenance flushes the assets'
 // tables only. A row is replaced by its id, so sending one twice leaves one.
+import type { LockHolder } from "../core/types.ts";
 import { randomUUID } from "node:crypto";
 import { existsSync, mkdirSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
@@ -21,7 +22,7 @@ import { recordAlive } from "../core/proc.ts";
 import { AFTER_LOG_FILE } from "../run/after.ts";
 import { redactValue } from "../run/redact.ts";
 import { Confirmations, type StoredConfirmation } from "../safety/confirm.ts";
-import { mapStrings, scrubUrls, staysHere } from "./lake-scrub.ts";
+import { mapStrings, scrubRecord, scrubText, staysHere } from "./lake-scrub.ts";
 import { AFTER_PENDING_RECORD, logDir, logPath, readChildRecord, readRunRecord, tail } from "./logs.ts";
 import { FAILED_STATUSES, isRunId, type RunRecord, RunsDb, type StepRecord } from "./runs-db.ts";
 
@@ -72,6 +73,10 @@ export interface SendOptions {
   now?: Date;
   /** How long to wait while another machine holds the lake. */
   waitMs?: number;
+  /** Ends that wait; what was not sent is sent by the next command. */
+  signal?: AbortSignal;
+  /** Called once, when the wait has gone on for a while, with who holds the lake. */
+  onWait?: (holder: LockHolder) => void;
 }
 
 /**
@@ -89,7 +94,8 @@ export async function sendHistory(o: SendOptions): Promise<() => void> {
     const ended = [...o.runs.unsentRuns(), ...(ending && o.ending ? [{ ...ending, status: o.ending.status, summary: o.ending.summary, finishedAt: (o.now ?? o.runs.now()).toISOString() }] : [])];
     if (!ended.length && !tokens.length && !o.clock) return nothing;
     const records = ended.map((run) => ({ rev: randomUUID(), record: recordOf(o, run) }));
-    const lease = await o.warehouse.holdLease({ what: "a write", waitMs: o.waitMs ?? SEND_WAIT_MS });
+    const stop = o.signal ? { signal: o.signal } : {};
+    const lease = await o.warehouse.holdLease({ what: "a write", waitMs: o.waitMs ?? SEND_WAIT_MS, ...stop, ...(o.onWait ? { onWait: o.onWait } : {}) });
     try {
       const dead = lease ? (await lease.dead()).filter((d) => isRunId(d.runId)) : [];
       await o.warehouse.write("record the history", async (tx) => {
@@ -98,7 +104,7 @@ export async function sendHistory(o: SendOptions): Promise<() => void> {
         await putRuns(tx, dead.map((d) => ({ rev: randomUUID(), record: unrecorded(d, o.runs.now()) })), { onlyNew: true });
         await putConfirmations(tx, tokens, o.runs.now(), o.project.config.lake!.kind === "postgres");
         await putClock(tx, o.runs, o.env, o.now ?? o.runs.now());
-      }, { runId: o.ending?.runId ?? "", unrecorded: true });
+      }, { runId: o.ending?.runId ?? "", unrecorded: true, ...stop });
       if (dead.length) await lease!.buried();
     } finally {
       await lease?.release();
@@ -122,7 +128,8 @@ export async function syncHistory(o: Omit<SendOptions, "ending">): Promise<void>
 }
 
 /** syncHistory for a command that has no warehouse open: one is opened only when there is something to send. */
-export async function syncProject(project: Project, env: ProjectEnv, o: { runId?: string; waitMs?: number } = {}): Promise<boolean> {
+export async function syncProject(project: Project, env: ProjectEnv,
+  o: { runId?: string; waitMs?: number; signal?: AbortSignal; onWait?: (holder: LockHolder) => void } = {}): Promise<boolean> {
   if (!project.config.lake) return true;
   try {
     const runs = RunsDb.open(project.paths.stateDir);
@@ -135,7 +142,7 @@ export async function syncProject(project: Project, env: ProjectEnv, o: { runId?
         ...lakeOption(project, env), isTTY: false, register: false,
       });
       try {
-        await syncHistory({ project, env, warehouse, runs, ...(o.waitMs !== undefined ? { waitMs: o.waitMs } : {}) });
+        await syncHistory({ project, env, warehouse, runs, ...(o.waitMs !== undefined ? { waitMs: o.waitMs } : {}), ...(o.signal ? { signal: o.signal } : {}), ...(o.onWait ? { onWait: o.onWait } : {}) });
       } finally {
         await warehouse.close();
       }
@@ -161,7 +168,7 @@ export function recordOf(o: Pick<SendOptions, "project" | "env" | "runs">, run: 
   const logs: Record<string, string[]> = {};
   const keep = (key: string, path: string) => {
     // Scrubbed before the cut to size, which could leave half a URL that reads as none.
-    const lines = lastLines(path, (x) => scrubUrls(o.env.redact(x)));
+    const lines = lastLines(path, (x) => scrubText(o.env.redact(x)));
     if (lines.length) logs[key] = lines;
   };
   for (const s of steps) {
@@ -171,7 +178,7 @@ export function recordOf(o: Pick<SendOptions, "project" | "env" | "runs">, run: 
   // A command as it was typed holds any .env value the person typed; the data policy would leave a short one.
   const typed = (text: string) => o.env.redact(text);
   const summary = run.summary as { next?: { command: string }[]; confirmation?: { command: string } } | null;
-  return mapStrings(redactValue({
+  return scrubRecord(redactValue({
     run: {
       ...run, argv: run.argv.map(typed), pid: null, procStart: null, bootId: null,
       summary: summary && {
@@ -182,7 +189,7 @@ export function recordOf(o: Pick<SendOptions, "project" | "env" | "runs">, run: 
     },
     steps: steps.map((s) => ({ ...s, logPath: null })),
     logs, requests: o.runs.runRequests(run.id),
-  }, o.env), scrubUrls);
+  }, o.env));
 }
 
 function lastLines(path: string, redact: (text: string) => string): string[] {
@@ -295,7 +302,7 @@ async function putClock(tx: Sql, runs: RunsDb, env: ProjectEnv, now: Date): Prom
   const there = read && believable(read, now);
   const local = readState(runs);
   // A failed pass quotes what the store or the catalog answered.
-  const merged = mergeClock(there, local ? mapStrings(sharedClock(local), (t) => scrubUrls(env.redact(t)))
+  const merged = mergeClock(there, local ? mapStrings(sharedClock(local), (t) => scrubText(env.redact(t)))
     : { baselineAt: now.toISOString(), lastAttemptAt: null, lastOkAt: null, last: null, lastError: null });
   // The row is rewritten only when the clock moved, which a run that made no pass does not do.
   if (there && sameClock(read!, merged)) return;

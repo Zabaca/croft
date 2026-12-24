@@ -186,6 +186,8 @@ export async function main(argv: readonly string[], io: MainIO = {}): Promise<nu
     stop?.dispose();
   }
 
+  // A run told to stop must end: a step it gave up on, stuck on a catalog that answers nothing, would hold the process.
+  if (io.endStuck && stop?.signal.aborted) setTimeout(() => process.exit(emitted), STOPPED_LINGER_MS).unref();
   try {
     return (emitted = emit(ctx, render, name, cmd, result, failure));
   } catch (e) {
@@ -193,6 +195,9 @@ export async function main(argv: readonly string[], io: MainIO = {}): Promise<nu
     return (emitted = emit(ctx, render, name, cmd, undefined, toFailure(e)));
   }
 }
+
+/** How long a stopped unattended run may stay after its output is out. */
+const STOPPED_LINGER_MS = 3_000;
 
 /** `--unattended` on a command line, also one croft then refuses. */
 function wantsUnattended(argv: readonly string[]): boolean {
