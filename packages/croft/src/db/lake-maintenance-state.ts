@@ -106,13 +106,15 @@ export function maintenanceDue(state: MaintenanceState | null, cfg: LakeMaintena
   if (!state) return { due: false, why: "waiting", at: new Date(now.getTime() + cfg.everyHours * HOUR_MS).toISOString() };
   if (state.running && alive(state.running)) return { due: false, why: "running", at: null };
   if (state.spawnedAt && now.getTime() - Date.parse(state.spawnedAt) < SPAWN_GRACE_MS) return { due: false, why: "running", at: null };
+  // This machine's own stamps too: its clock may have been ahead and been set right.
+  const seen = believable(state, now);
   const interval = cfg.everyHours * HOUR_MS;
-  const failedLast = state.lastError !== null && state.lastAttemptAt !== null && (state.lastOkAt === null || state.lastAttemptAt > state.lastOkAt);
+  const failedLast = seen.lastError !== null && seen.lastAttemptAt !== null && (seen.lastOkAt === null || seen.lastAttemptAt > seen.lastOkAt);
   if (failedLast) {
-    const at = Date.parse(state.lastAttemptAt!) + Math.min(interval, RETRY_AFTER_FAILURE_MS);
+    const at = Date.parse(seen.lastAttemptAt!) + Math.min(interval, RETRY_AFTER_FAILURE_MS);
     return now.getTime() >= at ? { due: true, why: "retry", at: null } : { due: false, why: "waiting", at: new Date(at).toISOString() };
   }
-  const at = Date.parse(state.lastOkAt ?? state.baselineAt) + interval;
+  const at = Date.parse(seen.lastOkAt ?? seen.baselineAt) + interval;
   return now.getTime() >= at ? { due: true, why: "interval", at: null } : { due: false, why: "waiting", at: new Date(at).toISOString() };
 }
 

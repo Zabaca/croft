@@ -25,7 +25,7 @@
 import { existsSync } from "node:fs";
 import { join } from "node:path";
 import { CroftError } from "../core/errors.ts";
-import { parseInstant, spanText } from "../core/time.ts";
+import { now as clockNow, parseInstant, spanText } from "../core/time.ts";
 import type { Problem, Sql } from "../core/types.ts";
 import type { DuckWarehouse } from "../db/warehouse.ts";
 import type { ProjectEnv } from "../project/env.ts";
@@ -86,7 +86,8 @@ export async function fillMirror(project: Project, env: () => ProjectEnv, o: Fil
       if (!(o.writes && !o.warehouse && e instanceof CroftError)) throw e;
       read = await readLake(catalog, project, env, "write", o.required === true, before.runs);
     }
-    apply(catalog, stateDir, read, before.rows, mark);
+    // The command's clock ($CROFT_NOW where that is set): what the lake holds is judged against it.
+    apply(catalog, stateDir, read, before.rows, mark, clockNow({ CROFT_NOW: env().lookup("CROFT_NOW")?.value }));
     return { filled: true };
   } catch (e) {
     if (o.required) throw e;
@@ -206,13 +207,13 @@ async function addPendingWrites(catalog: Catalog, sql: Sql, entries: CatalogAsse
 /** Make the mirror say what `entries` say, in one transaction of runs.sqlite. `before`: the mirror as it was when the
  *  lake was about to be read; an entry that changed since is left as it is. */
 function apply({ allCatalog, getCatalog, putCatalog }: Catalog, stateDir: string, { entries, history }: Read,
-  before: ReadonlyMap<string, string>, mark: string | null): void {
+  before: ReadonlyMap<string, string>, mark: string | null, now: Date): void {
   // A read-only command in a project with no history and an empty lake creates nothing.
   if (entries.length === 0 && history.runs.length === 0 && !existsSync(join(stateDir, RUNS_DB_FILE))) return;
   const db = RunsDb.open(stateDir);
   try {
     // First the history: an entry names the run that wrote its table only where that run is in it.
-    applyHistory(db, stateDir, history);
+    applyHistory(db, stateDir, history, now);
     const built = (runId: string, asset: string) => db.stepsFor(runId).some((s) => s.asset === asset && s.status === "ok");
     db.transaction(() => {
       const there = new Map<string, CatalogEntry>(db.catalogAll().map((row) => [row.asset, row]));

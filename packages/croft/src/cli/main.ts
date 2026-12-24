@@ -213,7 +213,7 @@ async function alertStopped(ctx: CliContext, argv: readonly string[], failure: {
 
 /** A lake project's token is good on every machine, unless its command holds a secret: then the asking says so. */
 function keptHere(ctx: CliContext, result: CommandResult, confirmation: Confirmation): CommandResult {
-  if (!ctx.project.config.lake || !staysHere(confirmation, ctx.env)) return result;
+  if (!ctx.findProject()?.config.lake || !staysHere(confirmation, ctx.env)) return result;
   const command = `croft confirm ${confirmation.token}`;
   const why = "on this machine only: the command holds a secret, so the lake was not given this token";
   const next = result.next ?? [];

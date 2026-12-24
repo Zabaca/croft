@@ -39,6 +39,13 @@ test("a run, its requests and a token from a machine far ahead count as of now",
     const token = { token: "c_bbbbbb", command: "croft delete a", impact: "{}", impact_hash: "h", created_at: FAR, expires_at: FAR, used_at: null };
     applyHistory(db, stateDir, { runs: [{ rev: "x", record }], confirmations: [token], clock: { baselineAt: DAY_AGO, lastAttemptAt: FAR, lastOkAt: FAR, last: null, lastError: null } });
     expect(db.getRun("r_1")!.finishedAt).toBe(NOW.toISOString());
+    // And a fresh machine takes none of the lake's future stamps.
+    const fresh = mkdtempSync(join(tmpdir(), "croft-clock-"));
+    const other = RunsDb.open(fresh, { now: () => NOW });
+    applyHistory(other, fresh, { runs: [], confirmations: [], clock: { baselineAt: DAY_AGO, lastAttemptAt: FAR, lastOkAt: FAR, last: null, lastError: null } });
+    expect([readState(other)!.lastOkAt, readState(other)!.lastAttemptAt]).toEqual([null, null]);
+    other.close();
+    rmSync(fresh, { recursive: true, force: true });
     expect(db.stepsFor("r_1")[0]!.finishedAt).toBe(NOW.toISOString());
     // An hour after it, the job is overdue by the hour croft.json allows it, not in 400 days.
     const later = new Date(NOW.getTime() + 2 * 3_600_000);
@@ -46,7 +53,8 @@ test("a run, its requests and a token from a machine far ahead count as of now",
     const requests = db.sqlite.query("SELECT at FROM http_requests").all() as { at: string }[];
     expect(requests.map((r) => r.at.slice(0, 16))).toEqual([NOW.toISOString().slice(0, 16), NOW.toISOString().slice(0, 16)]);
     expect(new Confirmations(db).get("c_bbbbbb")!.expiresAt).toBe(new Date(NOW.getTime() + CONFIRMATION_TTL_MS).toISOString());
-    expect(readState(db)!.lastOkAt).toBeNull();
+    // This machine's own stamps stay; a pass is due all the same.
+    expect(maintenanceDue(readState(db), { enabled: true, everyHours: 24 }, new Date(NOW.getTime() + 2 * 86_400_000)).due).toBe(true);
   } finally {
     db.close();
     rmSync(stateDir, { recursive: true, force: true });

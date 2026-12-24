@@ -359,8 +359,7 @@ async function lakeNow(sql: Sql, now: Date, postgres: boolean): Promise<Date> {
 }
 
 /** Put what was read into runs.sqlite and the run logs' folder. */
-export function applyHistory(db: RunsDb, stateDir: string, h: LakeHistory): void {
-  const now = db.now();
+export function applyHistory(db: RunsDb, stateDir: string, h: LakeHistory, now: Date = db.now()): void {
   db.transaction(() => {
     const have = db.lakeRevisions();
     for (const { rev, record } of h.runs) {
@@ -376,7 +375,8 @@ export function applyHistory(db: RunsDb, stateDir: string, h: LakeHistory): void
     new Confirmations(db).receive(h.confirmations);
     if (h.clock) {
       const local = readState(db);
-      const merged = mergeClock(believable(h.clock, now), local ? believable(sharedClock(local), now) : null);
+      // This machine's own stamps stay as they are (maintenanceDue reads past one that is ahead); the lake's are filtered.
+      const merged = mergeClock(believable(h.clock, now), local ? sharedClock(local) : null);
       writeState(db, { running: null, spawnedAt: null, ...local, ...merged });
     }
   });
