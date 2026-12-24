@@ -158,7 +158,7 @@ export const CONFIG_KEYS: { key: string; type: string; default: string; descript
   { key: "after.command", type: "string[]", default: "null", description: "a command, run from the project folder without a shell, after each good `croft run --unattended`, e.g. [\"bun\", \"scripts/publish.ts\"] (croft docs unattended)" },
   { key: "after.timeout", type: "string", default: `"${DEFAULTS.after.timeout}"`, description: "how long the after command may take before it is stopped, e.g. \"10m\" (1 second to 24 hours)" },
   { key: "after.secrets", type: "string[]", default: "[]", description: "the NAMES of the secrets (or other variables) the after command is handed; besides them it gets only what a program needs to run (PATH, HOME and the like)" },
-  { key: "jobs", type: "object", default: "{}", description: "named jobs for `croft run --unattended --job <name>`, each with its own \"after\", or false to run nothing; a job without one uses the top-level \"after\": {\"nightly\": {\"after\": false}}. With \"overdueAfterHours\": 30, every run and croft status warn once the job has had no good run for that long" },
+  { key: "jobs", type: "object", default: "{}", description: "named jobs for `croft run --unattended --job <name>`, each with its own \"after\", or false to run nothing; a job without one uses the top-level \"after\": {\"nightly\": {\"after\": false}}. With \"overdueAfterHours\": 30, every run and croft status warn once the job has had no good run for that long, and status --check fails" },
 ];
 
 const TOP_KEYS = ["$schema", "database", "timezone", "readCopy", "serverMode", "lake", "notify", "concurrency", "run", "http", "serve", "stateDir", "secretsFrom", "after", "jobs"];
