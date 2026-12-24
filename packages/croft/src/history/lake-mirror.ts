@@ -32,7 +32,8 @@ import type { ProjectEnv } from "../project/env.ts";
 import type { Project } from "../project/root.ts";
 import { adoptLakeSources, bunEngine } from "../project/source-hash.ts";
 import type { CatalogAsset } from "./catalog.ts";
-import { applyHistory, type LakeHistory, machineClock, readHistory } from "./lake-history.ts";
+import { applyHistory, type LakeHistory, machineClock, readHistory, type Seen, SEEN_SETTING } from "./lake-history.ts";
+import type { Lease } from "../db/lake-lease.ts";
 import { probeLake } from "./lake-mark.ts";
 import { type CatalogEntry, RUNS_DB_FILE, RunsDb } from "./runs-db.ts";
 
@@ -58,6 +59,8 @@ export interface FillOptions {
   writes?: boolean;
   /** A warehouse the command has open already, so that the lake is attached once. It is left open. */
   warehouse?: DuckWarehouse;
+  /** The lease the command holds on the lake: the database's clock came with it. */
+  lease?: Lease;
   /** The command decides what to do from the mirror: a lake that cannot be read is its error, thrown. */
   required?: boolean;
   /** Read the lake even when nothing was written since the last fill (a run, which opens it either way, and must not
@@ -68,7 +71,7 @@ export interface FillOptions {
 export async function fillMirror(project: Project, env: () => ProjectEnv, o: FillOptions = {}): Promise<MirrorFill> {
   if (!project.config.lake) return { filled: false };
   const stateDir = project.paths.stateDir;
-  let before: Before = { rows: new Map(), runs: new Map(), filled: null };
+  let before: Before = { rows: new Map(), runs: new Map(), filled: null, seen: null };
   try {
     // What the mirror says before the lake is read: an entry that changes meanwhile (a run of this machine) is newer
     // than what was read.
@@ -83,11 +86,11 @@ export async function fillMirror(project: Project, env: () => ProjectEnv, o: Fil
     const catalog = await import("./catalog.ts");
     let read: Read;
     try {
-      read = await readLake(catalog, project, env, o.warehouse ?? "read", o.required === true, before.runs);
+      read = await readLake(catalog, project, env, o.warehouse ?? "read", o, before);
     } catch (e) {
       // A command that writes needs no reader login: a machine that only ever writes may have none, or a stale one.
       if (!(o.writes && !o.warehouse && e instanceof CroftError)) throw e;
-      read = await readLake(catalog, project, env, "write", o.required === true, before.runs);
+      read = await readLake(catalog, project, env, "write", o, before);
     }
     // The command's clock ($CROFT_NOW where that is set): what the lake holds is judged against it.
     apply(catalog, stateDir, read, before.rows, mark, clockNow({ CROFT_NOW: env().lookup("CROFT_NOW")?.value }));
@@ -104,17 +107,17 @@ export async function fillMirror(project: Project, env: () => ProjectEnv, o: Fil
   }
 }
 
-interface Before { rows: Map<string, string>; runs: Map<string, string | null>; filled: Filled | null }
+interface Before { rows: Map<string, string>; runs: Map<string, string | null>; filled: Filled | null; seen: Seen | null }
 interface Read { entries: CatalogAsset[]; history: LakeHistory }
 const NOTHING: Read = { entries: [], history: { runs: [], confirmations: [], clock: null } };
 
 function mirrorNow(stateDir: string): Before {
-  if (!existsSync(join(stateDir, RUNS_DB_FILE))) return { rows: new Map(), runs: new Map(), filled: null };
+  if (!existsSync(join(stateDir, RUNS_DB_FILE))) return { rows: new Map(), runs: new Map(), filled: null, seen: null };
   const db = RunsDb.open(stateDir);
   try {
     return {
       rows: new Map(db.catalogAll().map((row) => [row.asset, JSON.stringify(row)])), runs: db.lakeRevisions(),
-      filled: db.getSetting<Filled>(FILLED_SETTING),
+      filled: db.getSetting<Filled>(FILLED_SETTING), seen: db.getSetting<Seen>(SEEN_SETTING),
     };
   } finally {
     db.close();
@@ -155,13 +158,19 @@ type Catalog = typeof import("./catalog.ts");
 
 /** The entries the lake records and the history this machine lacks, nothing when nothing has written the lake yet. */
 async function readLake(catalog: Catalog, project: Project, env: () => ProjectEnv, from: DuckWarehouse | "read" | "write",
-  required: boolean, runs: ReadonlyMap<string, string | null>): Promise<Read> {
+  o: FillOptions, before: Before): Promise<Read> {
   const body = async (sql: Sql): Promise<Read> => {
     const entries = await catalog.readLakeEntries(sql);
     await addPendingWrites(catalog, sql, entries);
     // What the lake's code hashes were made from (project/source-hash.ts).
     await adoptLakeSources(sql, project.paths.stateDir, entries);
-    return { entries, history: await readHistory(sql, runs, { postgres: project.config.lake?.kind === "postgres", machine: () => machineClock(env()) }) };
+    return {
+      entries,
+      history: await readHistory(sql, before.runs, {
+        postgres: project.config.lake?.kind === "postgres", machine: () => machineClock(env()), lake: project.databaseLabel, seen: before.seen,
+        ...(o.lease ? { dbAheadMs: o.lease.dbAheadMs } : {}),
+      }),
+    };
   };
   const read = { purpose: "read what the lake records" };
   try {
@@ -173,7 +182,7 @@ async function readLake(catalog: Catalog, project: Project, env: () => ProjectEn
       path: join(project.paths.stateDir, `lake-mirror-${from}`), mode: from === "read" ? "read_only" : "read_write",
       timezone: project.timezone, root: project.root, stateDir: project.paths.stateDir, ...lakeOption(project, env()), isTTY: false, register: false,
       // A command that only shows the mirror attaches once: it has something to show without the lake.
-      ...(required ? {} : { connectRetries: 0 }),
+      ...(o.required === true ? {} : { connectRetries: 0 }),
     });
     try {
       return await warehouse.read(body, read);

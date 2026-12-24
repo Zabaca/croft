@@ -14,7 +14,7 @@ import { signal, tree } from "../db/lease-machines-testkit.ts";
 import { until } from "../run/testkit.ts";
 import { writeChildRecord } from "./logs.ts";
 import { RunsDb } from "./runs-db.ts";
-import { applyHistory, ensureHistory, KEEP_HISTORY, type LakeRun, pruneHistory, putConfirmations, putRuns, readHistory, syncHistory } from "./lake-history.ts";
+import { applyHistory, ensureHistory, KEEP_HISTORY, type LakeRun, pruneHistory, putConfirmations, putRuns, readHistory, syncHistory, syncProject } from "./lake-history.ts";
 import { takeUnsent } from "./lake-unsent.ts";
 import { CroftError } from "../core/errors.ts";
 import { ProjectEnv } from "../project/env.ts";
@@ -167,10 +167,23 @@ describe("a lake's history on a second machine", () => {
     const done = await croft(b, ["confirm", asked.json.confirmation.token]);
     expect([done.exit, done.json.data?.outcome], done.stdout).toEqual([0, "used"]);
 
-    // Once it can be written it is, and nothing more is said.
+    // It costs a write of its own each time, so it is tried once a day, and said to be unsent meanwhile.
     local("UPDATE runs SET finished_at = ? WHERE id = ?", finished_at, bad);
-    expect(codes(await run(a))).toEqual([]);
-    expect((await croft(b, ["logs", "--runs"])).json.data.runs.map((r: { runId: string }) => r.runId)).toContain(bad);
+    const meanwhile = await run(a);
+    expect([codes(meanwhile), meanwhile.json.problems[0].details.runIds], meanwhile.stdout).toEqual([["LAKE_HISTORY_UNSENT"], [bad]]);
+    const unsent = () => {
+      const db = new Database(join(a.stateDir, "runs.sqlite"), { readonly: true });
+      try {
+        return (db.query("SELECT id FROM runs WHERE lake IS NULL").all() as { id: string }[]).map((r) => r.id);
+      } finally {
+        db.close();
+      }
+    };
+    expect(unsent()).toEqual([bad]);
+    // Once it can be written it is, and nothing more is said.
+    const tomorrow = await own(a, ["run", "--foreground"], { CROFT_NOW: new Date(Date.now() + 25 * 3_600_000).toISOString() });
+    expect([tomorrow.exit, codes(tomorrow)], tomorrow.stdout).toEqual([0, []]);
+    expect(unsent()).toEqual([]);
   }, 180_000);
 
   test("a send that fails as a whole is said, and one that only waits for another machine is not", async () => {
@@ -190,6 +203,24 @@ describe("a lake's history on a second machine", () => {
       await send(new Error("permission denied for table ducklake_snapshot"));
       expect(takeUnsent()).toMatchObject([{ code: "LAKE_HISTORY_UNSENT", severity: "warning", message: expect.stringContaining("permission denied") }]);
       expect(runs.unsentRuns().map((r) => r.id)).toEqual([run.id]);
+    } finally {
+      runs.close();
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  test("a command with nothing to send but a record the lake refused today opens no lake and says it is unsent", async () => {
+    const root = mkdtempSync(join(tmpdir(), "croft-unsent-"));
+    const runs = RunsDb.open(join(root, ".croft"));
+    try {
+      const run = runs.createRun({ trigger: "manual", human: true, argv: ["run"], timeZone: "UTC" });
+      runs.finishRun(run.id, "succeeded", null);
+      runs.setSetting("lake_refused", { [run.id]: { at: runs.now().toISOString(), why: "not a time" } });
+      takeUnsent();
+      // A project whose lake cannot be opened: opening it would fail the send.
+      const project = { config: { lake: { kind: "sqlite" } }, paths: { stateDir: join(root, ".croft") } } as never;
+      expect(await syncProject(project, ProjectEnv.load(root, {}), { runId: run.id })).toBe(false);
+      expect(takeUnsent()).toMatchObject([{ code: "LAKE_HISTORY_UNSENT", details: { runIds: [run.id], reason: "not a time" } }]);
     } finally {
       runs.close();
       rmSync(root, { recursive: true, force: true });
@@ -429,6 +460,36 @@ export default ingest({ key: "id", async *rows({ http }) { yield await (await ht
     expect(Date.now() - stopped).toBeLessThan(8_000);
     expect([done.code, done.json.data.status], done.stdout + done.stderr).toEqual([0, "succeeded"]);
     expect(done.stderr).toContain("the lake could not be told how the after command ended");
+  }, 180_000);
+
+  // The machine that records it writes the record itself, and reads the lake's history only where something is new to it.
+  maybe("the run of a holder that died is in the history of the machine that records it", async () => {
+    const lake = await rig.lake();
+    const env = { CROFT_TEST_HARNESS: "1", CROFT_TEST_LEASE: "3000,400,80" };
+    const a = machine(lake, "machine-a", { files: { "assets/slow.ts": `import { ingest } from "@zabaca/croft";
+import { existsSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+const file = (name: string) => join(import.meta.dir, "../files", name);
+export default ingest({ key: "id", async *rows() {
+  writeFileSync(file("started"), "");
+  if (existsSync(file("hold"))) await new Promise(() => {}); // until the test kills it
+  yield [{ id: 1 }];
+} });
+` } });
+    const b = machine(lake, "machine-b", { from: a });
+    writeFiles(a.root, { "files/started": "" });
+    await run(a, [], env);
+    await run(b, [], env);
+    rmSync(join(a.root, "files/started"));
+    writeFiles(a.root, { "files/hold": "" });
+    const child = Bun.spawn([process.execPath, join(import.meta.dir, "../../bin/croft.mjs"), "run", "--foreground", "--json"], {
+      cwd: a.root, stdout: "ignore", stderr: "ignore", env: { PATH: process.env.PATH!, HOME: process.env.HOME!, ...a.env, ...env },
+    });
+    await until(() => existsSync(join(a.root, "files/started")), 90_000);
+    for (const pid of tree(child.pid)) signal(pid, "SIGKILL");
+    await child.exited;
+    await run(b, [], env);
+    expect(await statuses(b)).toContain("unrecorded");
   }, 180_000);
 
   maybe("a run killed in its after command, on a machine that is gone, never counts as good", async () => {
@@ -683,7 +744,7 @@ describe("the records themselves", () => {
       // The lake's time is asked only where there is something of it to move, as a token.
       await warehouse.write("test", async (tx) => {
         await ensureHistory(tx);
-        await putConfirmations(tx, [{ token: "c_aaaaaa", command: "croft delete a", impact: "{}", impact_hash: "h", created_at: NOW.toISOString(), expires_at: NOW.toISOString(), used_at: null }], NOW, true);
+        await putConfirmations(tx, [{ token: "c_aaaaaa", command: "croft delete a", impact: "{}", impact_hash: "h", created_at: NOW.toISOString(), expires_at: NOW.toISOString(), used_at: null }], NOW);
       }, { runId: "x" });
       const HOUR = 3_600_000;
       const skew = (behind: number[]) => warehouse.read(async (sql) => (await readHistory(sql, new Map(), { postgres: true, machine: () => Date.now() - behind.shift()! })).skewMs, { purpose: "test" });

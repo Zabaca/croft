@@ -131,6 +131,10 @@ function sampleValues(value: unknown, into: Set<string>): Set<string> {
 const hidden = (s: unknown): unknown => (s && typeof s === "object" && !Array.isArray(s)
   ? Object.fromEntries(Object.entries(s).map(([k, x]) => [k, k === "row" || x === null ? x : "[redacted]"])) : "[redacted]");
 
+/** A value where it stands by itself: a sampled month is not to be cut out of the date of every line of a log. */
+const alone = (v: string): RegExp =>
+  new RegExp(`(?<![A-Za-z0-9]|\\d-)${v.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}(?![A-Za-z0-9]|-\\d)`, "g");
+
 /** The fields of a record that are words: an error's, where a sampled row may be quoted. */
 const PROSE = new Set(["message", "hint", "effect", "description", "details", "skippedBecause", "logs"]);
 /** And those that hold typed or fetched text, where a secret may stand: a command, a condition, a cursor. */
@@ -152,8 +156,8 @@ const entries = (from: Record<string, unknown>, value: (x: unknown, k: string) =
 export function scrubRecord<T>(record: T): T {
   // Long enough to be told from the words around it; a shorter one is taken where it is quoted.
   const quoted = [...sampleValues(record, new Set())].sort((a, b) => b.length - a.length)
-    .flatMap((v) => [JSON.stringify(v), `'${v}'`, ...(v.length >= 6 ? [v] : [])]);
-  const prose = (t: string) => scrubText(quoted.reduce((out, q) => out.replaceAll(q, "[redacted]"), t));
+    .flatMap((v) => [JSON.stringify(v), `'${v}'`, ...(v.length >= 6 ? [alone(v)] : [])]);
+  const prose = (t: string) => scrubText(quoted.reduce((out: string, q) => out.replaceAll(q, "[redacted]"), t));
   type Scrub = ((t: string) => string) | null;
   const walk = (v: unknown, scrub: Scrub, key?: string): unknown => {
     if (typeof v === "string") return key !== undefined && SECRET_KEY.test(key) ? "[redacted]" : scrub ? scrub(v) : v;
