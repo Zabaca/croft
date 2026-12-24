@@ -29,13 +29,20 @@ The global `croft` is only a launcher. Every project pins its own croft version 
 
 Read this before you change the version a project pins.
 
-The first 0.7 command in a project upgrades its state folder, and croft 0.6 then refuses the folder with `DB_NEWER_FORMAT`. To go back to 0.6, stop whatever runs croft there (the scheduler, `croft serve`), pin the old version with `bun add @zabaca/croft@0.6.0`, and run this once in the project folder:
+The first 0.7 command in a project upgrades its state folder, and croft 0.6 then refuses the folder with `DB_NEWER_FORMAT`. To go back to 0.6, do this in the project folder, in this order:
+
+1. Stop what runs croft there: `croft schedule pause` if scheduling is on, stop `croft serve`, and let a run that is going end (`croft status`).
+2. Copy the history first, with its `-wal` and `-shm` files.
+3. Pin the old version and set the schema number back.
+4. Start again what you stopped (`croft schedule on`).
 
 ```sh
+mkdir .croft/before-0.6 && cp .croft/runs.sqlite* .croft/before-0.6/
+bun add @zabaca/croft@0.6.0
 bun -e 'new (require("bun:sqlite").Database)(".croft/runs.sqlite").run("PRAGMA user_version = 4")'
 ```
 
-If `croft.json` sets `stateDir`, or `croft init` moved the state folder out of a synced folder, name the `runs.sqlite` in that folder instead. 0.7 added columns that 0.6 does not read, so nothing is lost, and upgrading again needs nothing.
+If `croft.json` sets `stateDir`, or `croft init` moved the state folder out of a synced folder, use that folder in place of `.croft` in both commands. 0.7 added columns that 0.6 does not read, so nothing is lost, and upgrading again needs nothing.
 
 In a lake on Postgres, upgrade every machine that writes it at the same time, and go back on all of them together: 0.6 takes no turns, so beside 0.7 both can write at once.
 

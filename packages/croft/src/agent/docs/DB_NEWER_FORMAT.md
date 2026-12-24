@@ -18,9 +18,17 @@ before a newer DuckDB first writes a warehouse (.croft/backups/), so going forwa
 go back anyway, ask the user: croft doctor names the backup, and croft 0.3 also refuses runs.sqlite once croft 0.4
 has opened the project.
 
-croft 0.6 also refuses runs.sqlite once croft 0.7 has opened the project. That change only added columns, so going
-back to 0.6 needs one command, run in the project folder with nothing running croft there (ask the user first):
+croft 0.6 also refuses runs.sqlite once croft 0.7 has opened the project. That change only added columns, so it can go
+back. Ask the user first. In the project folder, in this order:
 
-  bun -e 'new (require("bun:sqlite").Database)(".croft/runs.sqlite").run("PRAGMA user_version = 4")'
+1. Stop what runs croft there: croft schedule pause (if scheduling is on), stop croft serve, and let a run that is
+   going end (croft status).
+2. Copy the history first, its -wal and -shm files with it:
+     mkdir .croft/before-0.6 && cp .croft/runs.sqlite* .croft/before-0.6/
+3. Pin the old version: bun add @zabaca/croft@0.6.0
+4. Set the schema number back:
+     bun -e 'new (require("bun:sqlite").Database)(".croft/runs.sqlite").run("PRAGMA user_version = 4")'
+5. Start again what was stopped (croft schedule on).
 
-Name the runs.sqlite of the state folder croft.json sets, if it sets one.
+If croft.json sets stateDir, or croft init moved the state folder out of a synced folder, use that folder in place of
+.croft in steps 2 and 4.

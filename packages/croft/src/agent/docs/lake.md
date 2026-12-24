@@ -192,6 +192,10 @@ never run the project's pipeline at once and never ask an API for the same page 
 - **Limits.** Schedules stay each machine's own, and so does the recovery of a killed run's own files. Maintenance waits while a backup
   copies, on any machine that has the writer's login. A lake with a SQLite catalog (one machine's folder) has no lease:
   one machine writes it.
+- **A known limit: a connection that goes silent while it is open** has no time limit of croft's own. The keepalives
+  croft asks for and the system's own retransmission limit are what end it, which has not been tried against a real
+  network. A command that holds the lake is ended as above. One that does not (`status`, `logs`, `query`, a run that has
+  not taken the lake yet) can sit until then: stop it with Ctrl-C, and run it again.
 - **Upgrade every machine together.** A croft older than the lease ignores it: it writes while another machine holds the
   lake, and rows can be doubled or lost with both runs exiting 0. A run and `croft doctor` warn when they find such a
   write (LAKE_OTHER_WRITER).

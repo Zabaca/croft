@@ -293,6 +293,25 @@ export default ingest({
       }
     }, 240_000);
 
+    // Ended by croft with the lake taken and no run recorded yet: there is no run to read the reason from.
+    maybe("a detached run that lost the lake before it recorded its run says that, to its parent and to croft wait", async () => {
+      const lake = await rig.lake();
+      api.feed("hail", { total: 4 });
+      const a = machine(lake, "a", "hail");
+      const marker = join(a.root, "paused");
+      // Woken, it is ended 200 ms after it hears the lake is gone, long before it would go on to record anything.
+      const cmd = start({ ...a, env: { ...a.env, CROFT_TEST_PAUSE: "taken", CROFT_TEST_PAUSED: marker, CROFT_TEST_WOKEN_MS: "30000", CROFT_TEST_LEASE: `${TIMES},200` } }, "run", "--follow", "120s");
+      await until(() => existsSync(marker), 60_000);
+      await rig.pg.sql("DELETE FROM public.croft_lease WHERE name = 'writer'", lake.db);
+      for (const p of tree(cmd.pid)) signal(p, "SIGCONT");
+      const r = await cmd.done;
+      expect(codes(r), r.stdout + r.stderr).toEqual(["LAKE_LEASE_LOST"]);
+      expect(r.code).toBe(4);
+      const later = await start(a, "wait", r.json!.problems[0]!.runId!, "--timeout", "30s").done;
+      expect(codes(later), later.stdout + later.stderr).toEqual(["LAKE_LEASE_LOST"]);
+      expect(later.code).toBe(4);
+    }, 180_000);
+
     maybe("one too stuck to answer at all is killed by its keeper", async () => {
       const { proxy, a } = await behind("gauges");
       const marker = join(a.root, "paused");
