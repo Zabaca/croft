@@ -707,6 +707,28 @@ export default ingest({ secrets: [KEY], async *rows() { yield [{ id: 1 }]; } });
     });
   });
 
+  test("a project of plain lists reads it as before when another asset does not load too, comments about secrets and all", async () => {
+    await withReal("CROFT_KIT_REGION", async () => {
+      process.env.CROFT_KIT_REGION = "eu";
+      const root = makeProject({
+        "assets/a.ts": `// The secrets, and where they are: see .env. secrets = none here.\n${REGION}`,
+        "assets/broken.ts": `import { ingest } from "@zabaca/croft";\nconst at = "CROFT_KIT_REGION";\nthrow new Error("broken " + at);\nexport default ingest({ async *rows() {} });\n`,
+        // Loads only with a key of the right form, so it is planned again in the build that has one.
+        "assets/keyed.ts": `import { ingest } from "@zabaca/croft";\nif (!process.env.CROFT_KIT_FORM?.startsWith("sk_")) throw new Error("no key");\nexport default ingest({ secrets: [\n  "CROFT_KIT_FORM", // the shop's\n], async *rows() { yield [{ id: 1 }]; } });\n`,
+      });
+      expect(await value(root)).toBe("eu");
+      const both = await build(["a", "keyed"], { root, secrets: { CROFT_KIT_FORM: "sk_test" } });
+      expect((both.rows("a")[0] as Record<string, string>).v).toBe("eu");
+    });
+  });
+
+  test("a constant under a quoted key is found too", async () => {
+    await withReal("CROFT_KIT_QUOTED", async () => {
+      const { v, saw } = await run({ "assets/a.ts": asset(`const KEY = "CROFT_KIT_QUOTED";`).replace("secrets: [KEY]", `"secrets": [KEY]`) }, { CROFT_KIT_QUOTED: "test" });
+      expect([v, saw.includes("real")]).toEqual(["test", false]);
+    });
+  });
+
   test("where one is not, such a variable is unset while its file loads: the error names it, and passing it works", async () => {
     await withReal("CROFT_KIT_REGION", async () => {
       process.env.CROFT_KIT_REGION = "eu";

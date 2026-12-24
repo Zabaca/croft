@@ -134,10 +134,21 @@ const SPELLED = /(["'`])([A-Za-z_][\w.-]*)\1/g;
 export const spelledIn = (files: readonly string[]): string[] =>
   [...new Set(files.flatMap((f) => [...readFileSync(f, "utf8").matchAll(SPELLED)].map((m) => m[2]!)))];
 
+/** The code of a file without its comments and types, and with `"secrets":` written as `secrets:`; the file as it is
+ *  where it does not parse. */
+function bare(file: string): string {
+  const source = readFileSync(file, "utf8");
+  try {
+    return new Bun.Transpiler({ loader: file.endsWith("x") ? "tsx" : "ts" }).transformSync(source);
+  } catch {
+    return source;
+  }
+}
+
 /** A `secrets` list of plain strings, whose names are read off the text. */
 const PLAIN_SECRETS = /\bsecrets\s*:\s*\[\s*(?:(["'`])[A-Za-z_][\w.-]*\1\s*,?\s*)*\](?=\s*[,}])/g;
 /** Any other place a spec's `secrets` could be set from: `secrets: KEYS`, `[KEY]`, `{ secrets }`, `.secrets =`. */
-const OTHER_SECRETS = /\bsecrets\b\s*[:,}=]/;
+const OTHER_SECRETS = /\bsecrets\b(?:["'`]\])?\s*[:,}=]/;
 
 /** Those of `names` that the environment has a value under. */
 export const inEnvironment = (names: readonly string[]): string[] => names.filter((name) => process.env[name] !== undefined);
@@ -177,7 +188,7 @@ async function load(project: Project): Promise<{ code: ProjectCode; beyond: stri
   // where one may be, whatever the sources spell, and the environment has under that name, is hidden while they load.
   // Where every list is of plain strings, nothing else of the environment is touched.
   const files = [...new Set([...sources.map(real), ...modules])];
-  const indirect = files.some((f) => OTHER_SECRETS.test(readFileSync(f, "utf8").replace(PLAIN_SECRETS, "")));
+  const indirect = files.some((f) => OTHER_SECRETS.test(bare(f).replace(PLAIN_SECRETS, "")));
   const settings = settingsSecrets(project.root);
   const early = [...dotenvNames(project), ...settings, ...named, ...(indirect ? inEnvironment(spelledIn(files)) : [])];
   // A package's await is waited out before anything require()s a file that imports it.
