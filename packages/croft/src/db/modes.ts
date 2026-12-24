@@ -335,7 +335,7 @@ export function libpqLimits(env: Record<string, string | undefined> = process.en
 }
 
 /** Create the lake's two named secrets and attach it; the password and keys are in the statements below and nowhere else. */
-async function attachLake(conn: DuckDBConnection, lake: LakeSpec, secrets: string[]): Promise<void> {
+export async function attachLake(conn: DuckDBConnection, lake: LakeSpec, secrets: string[]): Promise<void> {
   const { catalog, data, access } = lake;
   const fail = (e: unknown) => lakeFailure(e, secrets, access, catalog.sslMode, { host: catalog.host, port: catalog.port, database: catalog.database });
   // sslmode and sslrootcert are libpq connection parameters, which the postgres extension reads from the secret [V: 2.0.0, a Postgres with
@@ -475,7 +475,8 @@ export function catalogMismatch(raw: string, secrets: readonly string[], catalog
 /** DuckDB's refusal to attach a lake, with every credential taken out of the text. `sslMode` is the catalog's, for the hint of a TLS refusal;
  *  `catalog` names the database, for the mismatch of a lake that is not this one's. */
 function lakeFailure(e: unknown, secrets: readonly string[], access?: "write" | "read", sslMode?: string, catalog?: { host: string; port: number; database: string }): CroftError {
-  const raw = e instanceof Error ? e.message : String(e);
+  // The limits croft adds to the conninfo are quoted back in DuckDB's message, ahead of the reason it is read for.
+  const raw = (e instanceof Error ? e.message : String(e)).replaceAll(libpqLimits(), "");
   const mismatch = catalogMismatch(raw, secrets, catalog);
   if (mismatch) return mismatch;
   const tls = TLS_REFUSED.test(raw);

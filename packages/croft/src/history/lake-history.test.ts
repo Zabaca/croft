@@ -6,7 +6,6 @@ import { cpSync, existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, wri
 import { hostname, tmpdir } from "node:os";
 import { join } from "node:path";
 import { cli, cleanup, makeProject, type CliResult, writeFiles } from "../cli/commands/inspect-testkit.ts";
-import { libpqLimits } from "../db/modes.ts";
 import { lakeRigReady, type LakeRig, type RigLake, startLakeRig, useLake } from "../db/lake-testkit.ts";
 import { closeAllWarehouses, openWarehouse } from "../db/warehouse.ts";
 import { currentIdentity } from "../core/proc.ts";
@@ -406,9 +405,9 @@ export default ingest({ key: "id", async *rows({ http }) { yield await (await ht
       });
       expect([child.exitCode, child.signalCode ?? null], child.stdout.toString()).toEqual([2, null]);
       expect(child.stdout.toString()).toContain("LAKE_ATTACH_FAILED");
-      // croft's own limits are what libpq was given, with $PGCONNECT_TIMEOUT in place of its 15 s.
-      expect(child.stdout.toString()).toContain("connect_timeout=2 keepalives_idle=30");
-      expect(libpqLimits({})).toStartWith("connect_timeout=15 ");
+      // The reason comes first: libpq's own, with no list of croft's limits ahead of it.
+      expect(child.stdout.toString()).toContain("timeout expired");
+      expect(child.stdout.toString()).not.toContain("keepalives_idle");
     } finally {
       silent.stop(true);
     }
