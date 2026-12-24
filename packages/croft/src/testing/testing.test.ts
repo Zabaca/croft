@@ -667,6 +667,26 @@ export default ingest({ secrets: ["CROFT_KIT_WAYS"], async *rows() {
     }
   });
 
+  test("a test that puts back the process.env it kept from before the first build lists and deletes through it after the next", async () => {
+    const root = makeProject({ "assets/a.ts": `import { ingest } from "@zabaca/croft";\nexport default ingest({ secrets: ["CROFT_KIT_BACK"], async *rows() { yield [{ id: 1, v: [process.env.CROFT_KIT_BACK, Bun.env.CROFT_KIT_BACK, import.meta.env.CROFT_KIT_BACK].join() }]; } });\n` });
+    const environment = process.env;
+    process.env.CROFT_KIT_BACK = "real";
+    const again = () => build("a", { root, secrets: { CROFT_KIT_BACK: "test" } }).then((b) => (b.rows("a")[0] as Record<string, string>).v);
+    try {
+      expect(await again()).toBe("test,test,test");
+      // What `const original = process.env` held before any build is the object Bun.env is.
+      process.env = Bun.env as NodeJS.ProcessEnv;
+      expect(await again()).toBe("test,test,test");
+      const child = execFileSync(process.execPath, ["--no-env-file", "-e", "process.stdout.write(process.env.CROFT_KIT_BACK ?? 'none')"], { env: process.env }).toString();
+      expect([{ ...process.env }.CROFT_KIT_BACK, Object.keys(process.env).includes("CROFT_KIT_BACK"), child]).toEqual(["real", true, "real"]);
+      delete process.env.CROFT_KIT_BACK;
+      expect([process.env.CROFT_KIT_BACK, Bun.env.CROFT_KIT_BACK]).toEqual([undefined, undefined]);
+    } finally {
+      process.env = environment;
+      delete process.env.CROFT_KIT_BACK;
+    }
+  });
+
   test("a build that throws leaves the real value in place", async () => {
     const root = makeProject({ "assets/a.ts": `import { ingest } from "@zabaca/croft";\nexport default ingest({ secrets: ["CROFT_KIT_THROWS"], async *rows() { throw new Error("read " + process.env.CROFT_KIT_THROWS); } });\n` });
     process.env.CROFT_KIT_THROWS = "real";

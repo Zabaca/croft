@@ -117,10 +117,10 @@ build() reject, with croft's error code first in the message (`UNKNOWN_COLUMN: .
 | Bun | croft 0.6.0 | croft 0.7.0 and later |
 |---|---|---|
 | 1.3.14 | works | works |
-| 1.4.0 and later | fails: a build of a project with a secret or a .env value ends with "'process.env' does not accept an accessor" | works (tested on 1.4.1 to 1.5.0) |
+| 1.4.0 and later | fails: a build of a project with a secret or a .env value ends with "'process.env' does not accept an accessor" | works (croft is tested on 1.4.5) |
 
-On 1.3.14, `bun test` over a croft project has been seen to end inside Bun (SIGTRAP) in some runs, roughly 4 of 10
-for one project; it was not seen on 1.4.5.
+The tests of one real project crashed now and then inside Bun (SIGTRAP) on 1.3.14, and did not on 1.4.5. The cause is
+unknown, and it has not been reproduced elsewhere.
 
 ## No request leaves
 
@@ -137,7 +137,8 @@ read as unset in `process.env` and `Bun.env` unless the test passes them in `sec
 HOME are left as they are.) Your test's own code, outside build(), reads and requests as it always does.
 On Bun 1.4, `Bun.env`, `import.meta.env` and a `process.env` you kept in a variable read those names, but listing
 them (a spread, `Object.keys`) leaves the names out and `delete` through them does not remove one, in your tests too
-once a build has run: list and delete through `process.env`.
+once a build has run: list and delete through `process.env`. A kept one that you put back as `process.env` lists them
+again from the next build().
 
 These routes stay open:
 
@@ -151,7 +152,12 @@ These routes stay open:
   kit's stand-ins are in place, even a build that does not use it. It reads your real keys and its requests are
   really sent, then and from anything it leaves running;
 - a key your shell exports that no asset declares and no .env file names, code that reads .env from disk, a
-  package that read a key when it was first imported, and a file imported by a path made at run time.
+  package that read a key when it was first imported, and a file imported by a path made at run time;
+- a key your shell exports, that no .env file names and an asset declares only through a constant (`secrets: [KEY]`),
+  when the top of a file reads it: the project is first loaded before the constant's value is known. Write the name
+  out in `secrets`;
+- your test's own code deleting a name and setting it again, or replacing `process.env`, while a build runs: that
+  build reads the new value.
 
 ## Limits
 

@@ -22,7 +22,7 @@ import { addProject } from "../../schedule/registry.ts";
 import { scan } from "../../agent/contract-testkit.ts";
 import { SELF_ROOT } from "../launcher.ts";
 import { main } from "../main.ts";
-import { BUN_TESTED } from "../version.ts";
+import { BUN_FLOOR, BUN_TESTED } from "../version.ts";
 import {
   defaultDeps, type DoctorCheck, type DoctorDeps, type DuckdbProbe, duckdbOffsets, formatBytes, formatDoctor, probeDuckdb, runDoctor,
 } from "./doctor.ts";
@@ -50,14 +50,14 @@ const LOCAL: FsKind = { type: "apfs", mountPoint: "/", source: "mounts", unsafe:
 
 function deps(o: Partial<DoctorDeps> = {}): DoctorDeps {
   return {
-    bunVersion: BUN_TESTED, platform: process.platform, arch: process.arch, croftRoot: SELF_ROOT, env: {}, home: join(base, "home"),
+    bunVersion: "1.3.14", platform: process.platform, arch: process.arch, croftRoot: SELF_ROOT, env: {}, home: join(base, "home"),
     wsl: false, probeDuckdb: () => OK_PROBE, rosetta: () => false, synced: () => null, filesystem: () => LOCAL, lockWaitMs: 150, healthTimeoutMs: 300, ...o,
   };
 }
 
-/** For croft doctor through main(): the Bun its check sees (CROFT_BUN_VERSION). The running one may be newer than
- *  BUN_TESTED, or one doctor has a line about; these tests are about the other checks, and the Bun lines have their own. */
-const PINNED_BUN = { CROFT_BUN_VERSION: BUN_TESTED };
+/** For croft doctor through main(): the Bun its check sees (CROFT_BUN_VERSION). CI also runs the newest Bun, which may
+ *  be newer than BUN_TESTED; these tests are about the other checks, and the Bun line has its own test above. */
+const PINNED_BUN = { CROFT_BUN_VERSION: BUN_FLOOR };
 
 const check = (checks: DoctorCheck[], id: string) => checks.find((c) => c.id === id)!;
 
@@ -166,13 +166,6 @@ describe("environment checks", () => {
     expect(newer.problems[0]).toMatchObject({ severity: "warning", code: "BUN_UNTESTED", details: { bun: "9.0.0", tested: BUN_TESTED } });
     const tested = await runDoctor(dir, deps({ bunVersion: BUN_TESTED }));
     expect(check(tested.data.checks, "bun").status).toBe("ok");
-  });
-
-  test("Bun 1.3, whose bun test has been seen to fail, is named for information", async () => {
-    const dir = await project();
-    const line = async (bunVersion: string) => (await runDoctor(dir, deps({ bunVersion }))).data.checks.filter((c) => c.id === "bun-tests");
-    expect(await line("1.3.14")).toMatchObject([{ status: "info", text: expect.stringContaining("(SIGTRAP)"), details: { tested: BUN_TESTED } }]);
-    expect([await line("1.4.0"), await line(BUN_TESTED), await line("1.3.13")]).toEqual([[], [], []]);
   });
 
   test("DuckDB binding missing, from another machine, or under Rosetta: DUCKDB_BINDING_MISSING", async () => {

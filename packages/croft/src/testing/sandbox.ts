@@ -165,8 +165,8 @@ function hide(name: string): void {
 function hideOn(env: Record<string, string | undefined>, name: string): void {
   const own = Object.getOwnPropertyDescriptor(env, name);
   if (own?.get && ours.has(own.get)) return;
-  const belowAlready = env === native && !own && isUnder(name);
-  if (belowAlready) return;
+  // Under `native` already. A test may have put back the process.env it kept from before, which does not list it.
+  if (env === native && !own && isUnder(name)) return listUnder();
   const real = env[name];
   if (!(env === native && under)) {
     try {
@@ -284,6 +284,8 @@ export async function withRequests<T>(store: Requests, work: () => Promise<T>): 
   // Again for each build: a test may have put its own fetch in place of the guarded one since.
   guardNetwork();
   for (const name of store.hidden) hideAndProve(name);
+  // The same for a build that hides nothing itself.
+  if (under) listUnder();
   running++;
   try {
     return await requests.run(store, work);
