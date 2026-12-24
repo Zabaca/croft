@@ -111,10 +111,11 @@ function mirrorNow(stateDir: string): Before {
   }
 }
 
-/** Whether the mirror was filled from the lake, or found current, less than `ms` ago. */
-export function readWithin(stateDir: string, ms: number): boolean {
+/** Whether the mirror was filled from the lake, or found current, within `ms` of `now`. */
+export function readWithin(stateDir: string, ms: number, now: Date): boolean {
   const at = mirrorNow(stateDir).filled?.at;
-  return at !== undefined && Date.now() - Date.parse(at) < ms;
+  // Either side of now: a stamp of a clock that was ahead must not count as recent for good.
+  return at !== undefined && Math.abs(now.getTime() - Date.parse(at)) < ms;
 }
 
 /** Nothing was written since the last fill: the mirror is as current now. */

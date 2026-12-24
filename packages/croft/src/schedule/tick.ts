@@ -106,6 +106,8 @@ export interface TickOutcome {
 
 /** How old a lake project's copy may get before a tick with nothing to start reads the lake anyway. */
 export const LAKE_TICK_EVERY_MS = 60 * 60_000;
+/** runs.sqlite: when a tick last asked the lake, whether or not it could be read. */
+const LAKE_ASKED_SETTING = "lake.tick.asked";
 
 /** One project tick (see the top of this file). Throws only for problems before it could start (runs.sqlite). */
 export async function projectTick(i: TickInput): Promise<TickOutcome> {
@@ -136,9 +138,15 @@ export async function projectTick(i: TickInput): Promise<TickOutcome> {
       let work = await look();
       // A lake project: what another machine loaded makes a transform stale here too, and what it built need not be
       // built again. The lake is asked when there is something to start, and otherwise once an hour where there is a
-      // transform that could have become stale: not at every tick, so a catalog that sleeps while idle can.
-      if (project.config.lake
-        && (work.groups.length > 0 || (work.views.some((v) => v.kind !== "ingest") && !readWithin(stateDir, LAKE_TICK_EVERY_MS)))) {
+      // transform that could have become stale: not at every tick, so a catalog that sleeps while idle can. An
+      // hourly read that failed counts too, so that a lake that is down is not asked at every tick either.
+      const hourly = () => {
+        const asked = runs.getSetting<string>(LAKE_ASKED_SETTING);
+        return work.views.some((v) => v.kind !== "ingest") && !readWithin(stateDir, LAKE_TICK_EVERY_MS, now)
+          && !(asked !== null && Math.abs(now.getTime() - Date.parse(asked)) < LAKE_TICK_EVERY_MS);
+      };
+      if (project.config.lake && (work.groups.length > 0 || hourly())) {
+        runs.setSetting(LAKE_ASKED_SETTING, now.toISOString());
         const memory = await fillUnattended(project, runs, i.env);
         if (memory.problem) problems.push(memory.problem);
         if (memory.filled) work = await look();

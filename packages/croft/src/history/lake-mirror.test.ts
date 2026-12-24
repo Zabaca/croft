@@ -483,9 +483,9 @@ describe("a lake project on a machine that starts empty", () => {
     inRuns((runs) => runs.setSetting("scheduling", { state: "on", via: "serve" }));
     const env = { ...process.env, ...a.env };
     const project = loadProject({ root: a.root, env });
-    const tick = async () => {
+    const tick = async (later = 0) => {
       const started: string[] = [];
-      await projectTick({ project, env, now: new Date(), spawn: async (s) => { started.push(...s.assets); }, maintain: async () => {} });
+      await projectTick({ project, env, now: new Date(Date.now() + later), spawn: async (s) => { started.push(...s.assets); }, maintain: async () => {} });
       return started.sort();
     };
     const items = () => inRuns((runs) => runs.catalogGet<{ rows: number }>("items")!.value.rows);
@@ -506,9 +506,63 @@ describe("a lake project on a machine that starts empty", () => {
     // An hour on, a tick with nothing to start reads the lake, and starts what a load elsewhere made stale.
     await load(8);
     expect([await tick(), items()]).toEqual([[], 6]);
-    inRuns((runs) => runs.setSetting("lake.filled", { ...runs.getSetting<object>("lake.filled"), at: new Date(Date.now() - 2 * 3600_000).toISOString() }));
-    expect([await tick(), items()]).toEqual([["item_labels", "item_totals"], 8]);
+    expect([await tick(2 * 3600_000), items()]).toEqual([["item_labels", "item_totals"], 8]);
   }, 240_000);
+
+  maybe("an hourly read that failed counts too: a tick does not ask a lake that is down every minute", async () => {
+    const lake = await rig.lake();
+    const a = machine(lake, "machine-a");
+    await run(a);
+    // The catalog is now something that hangs up at once, and counts who came.
+    let asked = 0;
+    const down = Bun.listen({ hostname: "127.0.0.1", port: 0, socket: { open(socket) { asked++; socket.end(); }, data() {} } });
+    try {
+      useLake(a.root, { block: through(lake, down.port).block, env: lake.env });
+      const runs = RunsDb.open(a.stateDir);
+      runs.setSetting("scheduling", { state: "on", via: "serve" });
+      runs.close();
+      const env = { ...process.env, ...a.env };
+      const project = loadProject({ root: a.root, env });
+      const start = Date.now();
+      const tickAt = async (minutes: number) => {
+        const before = asked;
+        const o = await projectTick({ project, env, now: new Date(start + minutes * 60_000), spawn: async () => {}, maintain: async () => {} });
+        return [asked > before, o.problems.some((p) => p.details?.unread === true)];
+      };
+      expect(await tickAt(120)).toEqual([true, true]);
+      expect(await tickAt(121)).toEqual([false, false]);
+      expect(await tickAt(181)).toEqual([true, true]);
+    } finally {
+      down.stop(true);
+    }
+  }, 180_000);
+
+  maybe("croft serve's GET /status reads the lake: a machine that has run nothing shows what is built", async () => {
+    const lake = await rig.lake();
+    const a = machine(lake, "machine-a");
+    await run(a);
+    const b = machine(lake, "machine-b", a);
+    const child = Bun.spawn([process.execPath, "--no-env-file", join(import.meta.dir, "../../bin/croft.mjs"), "serve", "--port", "0"],
+      { cwd: b.root, env: { PATH: process.env.PATH!, HOME: process.env.HOME!, ...b.env }, stdout: "pipe", stderr: "inherit" });
+    try {
+      // The banner is printed once it listens and serve.json is written.
+      let banner = "";
+      const reader = child.stdout.getReader();
+      while (!banner.includes("token:")) {
+        const { value, done } = await reader.read();
+        expect(done, banner).toBe(false);
+        banner += new TextDecoder().decode(value);
+      }
+      const { url, token } = JSON.parse(readFileSync(join(b.stateDir, "serve.json"), "utf8")) as { url: string; token: string };
+      const answer = await (await fetch(`${url}/status`, { headers: { authorization: `Bearer ${token}` } })).json() as
+        { problems: { code: string }[]; data: { assets: { asset: string; status: string; rows: number | null }[] } };
+      expect(answer.problems.map((p) => p.code)).toEqual([]);
+      expect(answer.data.assets.map((x) => [x.asset, x.status, x.rows]).sort()).toEqual([["item_labels", "ok", 4], ["item_totals", "ok", 2], ["items", "ok", 4]]);
+    } finally {
+      child.kill("SIGINT");
+      await child.exited;
+    }
+  }, 180_000);
 
   // Real processes: what is asserted is that each one ends, so a hang is caught by the test's own time limit.
   maybe("ends when the catalog's address drops its packets: status, a dry run and an unattended run do not stay up", async () => {
