@@ -259,8 +259,9 @@ those figures. The catalog's size on disk is Postgres's to give back (VACUUM FUL
 
 ## Backups of a lake
 
-`croft backup` of a lake copies the catalog with pg_dump (as the read-only login) and mirrors the bucket folder (with
-the read-only key), taken as one moment, with run history and the trash (croft docs backup). It needs the Postgres client
+`croft backup` of a lake runs on a machine that writes it (a machine with the reader's secrets alone is
+SECRET_MISSING). It copies the catalog with pg_dump (as the read-only login) and mirrors the bucket folder (with the
+read-only key), taken as one moment, with run history and the trash (croft docs backup). It needs the Postgres client
 tools on the machine (LAKE_BACKUP_TOOL_MISSING says how to get them). Writes wait for the catalog's dump, which takes
 seconds, and carry on while the folder is copied; a backup that is copying keeps this machine's maintenance from running.
 

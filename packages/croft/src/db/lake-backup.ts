@@ -31,7 +31,7 @@ import {
   aborted, BACKUP_MANIFEST, type BackupManifest, backupsDir, cloneFile, destination, ensureDir, freeName, hasVersions, listFiles, nameSafe,
   notWritten, PARTIAL_PREFIX, type ProjectBackup, type ProjectBackupOptions, removePartials, TRASH_FOLDER, vacuumInto,
 } from "./backup.ts";
-import { lakeOption, markBackupRunning } from "./lake.ts";
+import { type LakeConnection, lakeOption, markBackupRunning } from "./lake.ts";
 import { holdBackupRow } from "./lake-lease.ts";
 import { lakeExists } from "./lake-pass.ts";
 import { type ModeSpec, scrub, TLS_REFUSED } from "./modes.ts";
@@ -65,6 +65,25 @@ export interface LakeBackupOptions extends Pick<ProjectBackupOptions, "dir" | "n
   afterDump?: (e: { staging: string }) => void | Promise<void>;
 }
 
+/**
+ * A backup holds the lake's writes while it takes the dump, and keeps other machines' maintenance off while it copies
+ * (D215), and both need the writer's secrets. A machine without them is told so before anything is written.
+ */
+function requireWriter(connection: LakeConnection): void {
+  try {
+    connection.mode("write");
+    connection.lease?.();
+  } catch (e) {
+    if (!(e instanceof CroftError) || e.code !== "SECRET_MISSING") throw e;
+    throw new CroftError("SECRET_MISSING", {
+      ...e.problem,
+      message: `${e.problem.message}: a backup of a lake is taken by a machine that writes it, since it holds the lake's writes while it copies the catalog`,
+      hint: "run croft backup on a machine that writes this lake, or give this one the writer's secrets; croft docs backup",
+      effect: "nothing was written",
+    });
+  }
+}
+
 export async function backupLake(project: Project, env: ProjectEnv, o: LakeBackupOptions = {}): Promise<ProjectBackup & { lake: LakeBackupInfo }> {
   const lake = project.config.lake!;
   const { stateDir, database } = project.paths;
@@ -88,7 +107,8 @@ export async function backupLake(project: Project, env: ProjectEnv, o: LakeBacku
   const name = `${nameSafe(basename(project.root))}-${at().toISOString().replace(/\.\d+Z$/, "Z").replace(/[-:]/g, "")}`;
   const staging = join(parent, `${PARTIAL_PREFIX}${process.pid}-${name}`);
   const connection = lakeOption(project, env).lake!;
-  // The read-only login and key: a backup reads.
+  requireWriter(connection);
+  // The read-only login and key: the dump and the copy only read.
   const readMode = connection.mode("read");
   const secrets = readMode.kind === "lake" ? [readMode.lake.catalog.password, readMode.lake.data.keyId, readMode.lake.data.secretKey, ...(readMode.lake.data.sessionToken ? [readMode.lake.data.sessionToken] : [])] : [];
   let unmark: (() => void) | null = null;
@@ -103,7 +123,7 @@ export async function backupLake(project: Project, env: ProjectEnv, o: LakeBacku
     });
     let leased: { createdAt: Date; heldMs: number; snapshot: number; formatVersion: string | null; catalogTool: string; runs: boolean; trash: boolean };
     try {
-      // The row needs the writer's login: a backup on a machine that has the reader's alone goes on without it.
+      // Where the row cannot be made, what is wrong with the catalog is said by the lock below.
       if (connection.lease) row = await (async () => holdBackupRow(connection.lease!()))().catch(() => null);
       // The lease is the dump, run history and the trash: one moment. The bucket is copied after it.
       leased = await warehouse.write("lake backup", async (sql) => {

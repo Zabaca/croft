@@ -192,6 +192,20 @@ describe("croft backup of a lake", () => {
     rmSync(l2.p.root, { recursive: true, force: true });
   }, 420_000);
 
+  maybePg("a machine with the reader's secrets alone is told that a backup is the writer's job, and nothing is written", async () => {
+    const l = await lakeProject("postgres", { extensionDir: ready.dir, rig });
+    expect((await run(l, ["run"])).exit).toBe(0);
+    const envFile = join(l.p.root, ".env");
+    writeFileSync(envFile, readFileSync(envFile, "utf8").split("\n").filter((line) => !line.startsWith("LAKE_WRITER_")).join("\n"));
+    const env = Object.fromEntries(Object.entries(l.env).filter(([k]) => !k.startsWith("LAKE_WRITER_")));
+    const r = await run({ ...l, env }, ["backup"]);
+    expect(r.exit).toBe(2);
+    expect(r.json.problems[0]).toMatchObject({ code: "SECRET_MISSING", effect: "nothing was written" });
+    expect(r.json.problems[0].message).toContain("a backup of a lake is taken by a machine that writes it");
+    const backups = join(l.p.stateDir, "backups");
+    expect(existsSync(backups) ? readdirSync(backups) : []).toEqual([]);
+  }, 240_000);
+
   maybePg("a project with no pg_dump is told before anything is written; a lake nobody has written has nothing to back up; a backup copying keeps passes away", async () => {
     const l = await lakeProject("postgres", { extensionDir: ready.dir, rig });
     const none = await run(l, ["backup"], { CROFT_PG_DUMP: "/nowhere/pg_dump" });

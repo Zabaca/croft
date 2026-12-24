@@ -48,7 +48,9 @@ croft does not make backups on a schedule or remove old ones; delete old folders
 
 ## A lake
 
-A lake is a catalog (a Postgres database) and a bucket folder, so its backup has:
+A lake is a catalog (a Postgres database) and a bucket folder. Its backup is taken on a machine that writes it: the
+dump and the copy are read with the read-only login and key, and the writer's secrets hold the lake's writes while the
+dump is taken (a machine with the reader's alone is SECRET_MISSING). The backup has:
 
   catalog.dump        the catalog, from pg_dump in its custom format, as the read-only login
   lake-data/          a mirror of the lake's bucket folder, read with the read-only key
