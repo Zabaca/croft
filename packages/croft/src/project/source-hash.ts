@@ -18,10 +18,11 @@
 // Commands that must load without the DuckDB binding import this file (status, lake-mirror), so what brings DuckDB in
 // (the bundler's file, the bookkeeping) is imported where it is used.
 import { existsSync, readFileSync, realpathSync, statSync } from "node:fs";
-import { basename, dirname, extname, isAbsolute, join, relative, resolve, sep } from "node:path";
+import { basename, dirname, extname, join, relative, sep } from "node:path";
 import type { Sql } from "../core/types.ts";
 import { RUNS_DB_FILE, RunsDb } from "../history/runs-db.ts";
 import { loadProject } from "./root.ts";
+import { nearest, settingsOf } from "./tsconfig.ts";
 import type { BundleResult, TsProject } from "./ts-asset.ts";
 
 /** The key prefix of the source records in a lake's `_croft.meta`. */
@@ -105,58 +106,69 @@ export async function sourceHash(entry: string, project: TsProject, since: numbe
     const built = bundle ?? await ts.bundleTs(entry);
     // Without the build's list of what it read, what each import loaded is not known.
     if (!built.ok || built.inputs.length === 0) return null;
-    // A package imported both as a macro and not is left in the output, so only a build with macros off tells. That
-    // is one more build, made only for an asset that imports a package besides croft.
-    const packaged = built.edges.some((e) => e.external && e.kind === "import-statement" && !ts.isBuiltin(e.specifier) && e.specifier !== "@zabaca/croft");
-    if (packaged && !(await ts.bundlesWithoutMacros(entry))) return null;
     const root = realpathSync(project.root);
     const first = realpathSync(entry);
     // The asset's own name is not its code: a renamed file is matched by its hashes (ASSET_RENAMED).
     const name = (file: string) => file === first ? "entry" : label(root, file);
     const files = new Set<string>([first]);
-    const imported = new Set(built.imports);
-    const importedFrom: Record<string, string> = { ...built.importedFrom };
-    for (const input of [first, ...built.inputs]) {
-      const file = realpathSync(input);
-      files.add(file);
-      if (!SCANNED.has(extname(file))) continue;
-      const graph = ts.scanImportGraph(file, root);
-      if (graph.unscanned.length) return null;
-      for (const f of graph.files) files.add(realpathSync(f));
-      for (const ref of graph.packages) {
-        // A "#subpath" import the scan could not follow to a file.
-        if (ref.specifier.startsWith("#") && !built.stands[ref.specifier]) return null;
-        imported.add(ref.specifier);
-        importedFrom[ts.packageName(ref.specifier)] ??= dirname(ref.from);
-      }
-    }
-
-    const kept = new Set(built.imports);
     const loads = new Set<string>();
-    for (const e of built.edges) {
-      if (Object.entries(e.attributes ?? {}).some(([k, v]) => k !== "type" || !READ_AS.has(v))) return null;
-      const from = realpathSync(e.importer);
-      let to: string;
-      if (!e.external) {
-        // Where Bun did not say what was loaded, its resolver is asked, and the answer must be a file the build read.
-        const file = realpathSync(e.path ?? Bun.resolveSync(e.specifier, dirname(from)));
-        if (!files.has(file)) return null;
-        to = name(file);
+    const packages = new Map<string, string | null>();
+    // The asset's build, and one of each file an import of the project's own loads (ts-asset.ts).
+    for (const [top, of] of [[first, built] as const, ...built.parts.map((part) => [part.entry, part] as const)]) {
+      // Without the build's list of what it read, what each import loaded is not known.
+      if (of.inputs.length === 0) return null;
+      // A package imported both as a macro and not is left in the output, so only a build with macros off tells. That
+      // is one more build, made only where a package besides croft is imported.
+      const packaged = of.edges.some((e) => e.external && e.kind === "import-statement" && !ts.isBuiltin(e.specifier) && e.specifier !== "@zabaca/croft");
+      if (packaged && !(await ts.bundlesWithoutMacros(top))) return null;
+      const imported = new Set(of.imports);
+      const importedFrom: Record<string, string> = { ...of.importedFrom };
+      for (const input of [top, ...of.inputs]) {
+        const file = realpathSync(input);
+        files.add(file);
+        if (!SCANNED.has(extname(file))) continue;
+        const graph = ts.scanImportGraph(file, root);
+        if (graph.unscanned.length) return null;
+        for (const f of graph.files) files.add(realpathSync(f));
+        for (const ref of graph.packages) {
+          // A "#subpath" import neither the scan nor the build could follow.
+          if (ref.specifier.startsWith("#") && !of.stands[ref.specifier]) return null;
+          imported.add(ref.specifier);
+          importedFrom[ts.packageName(ref.specifier)] ??= dirname(ref.from);
+        }
       }
-      else if (ts.isBuiltin(e.specifier)) to = "builtin";
-      else {
-        // Left for the run to load. An import the output no longer has is a macro or one nothing uses, and the two
-        // look alike here; so is any relative one, which a build never leaves to the run.
-        if (e.kind === "import-statement" && !kept.has(e.specifier)) return null;
-        if (e.specifier.startsWith("#")) to = name(realpathSync(Bun.resolveSync(e.specifier, dirname(from))));
-        else if (/^[./]|:/.test(e.specifier) || !ts.isInstalled(ts.packageName(e.specifier), dirname(from))) return null;
-        else to = "package";
+      const own = new Map(of.own.map((o) => [`${o.importer}\0${o.kind}\0${o.specifier}`, o]));
+      for (const o of of.own) if (o.file) files.add(o.file);
+
+      const kept = new Set(of.imports);
+      for (const e of of.edges) {
+        if (Object.entries(e.attributes ?? {}).some(([k, v]) => k !== "type" || !READ_AS.has(v))) return null;
+        const from = realpathSync(e.importer);
+        let to: string;
+        if (!e.external) {
+          // Where Bun did not say what was loaded, its resolver is asked, and the answer must be a file the build read.
+          const file = realpathSync(e.path ?? Bun.resolveSync(e.specifier, dirname(from)));
+          if (!files.has(file)) return null;
+          to = name(file);
+        }
+        else if (ts.isBuiltin(e.specifier)) to = "builtin";
+        else {
+          // Left for the run to load. An import the output no longer has is a macro or one nothing uses, and the two
+          // look alike here.
+          if (e.kind === "import-statement" && !kept.has(e.specifier)) return null;
+          const mine = own.get(`${from}\0${e.kind}\0${e.specifier}`);
+          if (mine) to = mine.file ? name(mine.file) : mine.stands;
+          // So is any "#…" or relative one the project's own was not found for, which a build never leaves to the run.
+          else if (/^[#./]|:/.test(e.specifier) || !ts.isInstalled(ts.packageName(e.specifier), dirname(from))) return null;
+          else to = "package";
+        }
+        // Not the attributes: they are in the file's bytes, and Bun versions differ in which they name.
+        loads.add(JSON.stringify([name(from), e.specifier, e.kind, to]));
       }
-      // Not the attributes: they are in the file's bytes, and Bun versions differ in which they name.
-      loads.add(JSON.stringify([name(from), e.specifier, e.kind, to]));
+      for (const [pkg, version] of Object.entries(ts.packageVersions([...imported], top, importedFrom))) packages.set(`${name(realpathSync(top))}\0${pkg}`, version);
     }
 
-    const configs = configFiles(files);
+    const configs = configFiles(files, (specifier, from) => ts.isInstalled(ts.packageName(specifier), from));
     if (!configs) return null;
     const bunfig = join(root, "bunfig.toml");
     if (existsSync(bunfig)) configs.set(bunfig, readFileSync(bunfig, "utf8"));
@@ -175,8 +187,7 @@ export async function sourceHash(entry: string, project: TsProject, since: numbe
     };
     if ([...files].some((f) => changed(f, since)) || [...configs.keys()].some((f) => changed(f, Math.min(since, STARTED)))) return null;
 
-    const packages = Object.entries({ ...ts.packageVersions([...imported], first, importedFrom), ...built.stands }).sort();
-    return sha(JSON.stringify({ v: 1, timezone: project.timezone, env: INLINED, packages, files: parts, loads: [...loads].sort() }));
+    return sha(JSON.stringify({ v: 1, timezone: project.timezone, env: INLINED, packages: [...packages].sort(), files: parts, loads: [...loads].sort() }));
   } catch {
     return null;
   }
@@ -204,39 +215,13 @@ const MANIFEST_FIELDS = ["name", "type", "imports", "exports", "main", "module",
 
 /** For each folder the code is in, its nearest tsconfig.json or jsconfig.json (with what that extends) and its
  *  nearest package.json: path to the part of it that counts. null when one cannot be read. */
-function configFiles(files: ReadonlySet<string>): Map<string, string> | null {
+function configFiles(files: ReadonlySet<string>, installed: (specifier: string, from: string) => boolean): Map<string, string> | null {
   const out = new Map<string, string>();
-  const nearest = (dir: string, names: readonly string[]): string | null => {
-    for (let cur = dir; ; cur = dirname(cur)) {
-      for (const n of names) if (existsSync(join(cur, n))) return join(cur, n);
-      if (dirname(cur) === cur) return null;
-    }
-  };
-  const tsconfig = (path: string): boolean => {
-    if (out.has(path)) return true;
-    const text = readFileSync(path, "utf8");
-    out.set(path, text);
-    // JSON with comments and trailing commas, strings left as they are.
-    const json = text.replace(/("(?:\\.|[^"\\])*")|\/\/[^\n]*|\/\*[\s\S]*?\*\//g, (_m, s: string | undefined) => s ?? "")
-      .replace(/("(?:\\.|[^"\\])*")|,(?=\s*[}\]])/g, (_m, s: string | undefined) => s ?? "");
-    const base = (JSON.parse(json || "{}") as { extends?: unknown }).extends;
-    for (const e of base === undefined ? [] : Array.isArray(base) ? base : [base]) {
-      if (typeof e !== "string") return false;
-      let next: string;
-      if (e.startsWith(".") || isAbsolute(e)) {
-        next = resolve(dirname(path), e);
-        if (!existsSync(next) || statSync(next).isDirectory()) next = `${next}.json`;
-      } else {
-        next = Bun.resolveSync(extname(e) ? e : `${e}/tsconfig.json`, dirname(path));
-      }
-      if (!tsconfig(next)) return false;
-    }
-    return true;
-  };
   for (const dir of new Set([...files].map(dirname))) {
     if (dir.split(sep).includes("node_modules")) continue;
-    const config = nearest(dir, ["tsconfig.json", "jsconfig.json"]);
-    if (config && !tsconfig(config)) return null;
+    const settings = settingsOf(dir, installed);
+    if (!settings) return null;
+    for (const [path, text] of settings.files) out.set(path, text);
     const manifest = nearest(dir, ["package.json"]);
     if (manifest && !out.has(manifest)) {
       const all = JSON.parse(readFileSync(manifest, "utf8")) as Record<string, unknown>;

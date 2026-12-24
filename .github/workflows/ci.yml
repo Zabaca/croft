@@ -184,7 +184,7 @@ jobs:
         working-directory: packages/croft
         env:
           CROFT_CI: "1"
-        run: bun test --timeout 60000 src/testing src/history/lake-mark.test.ts src/db/lake-lease-keeper.test.ts src/project/source-hash.test.ts src/project/own-imports.test.ts
+        run: bun test --timeout 60000 src/testing src/history/lake-mark.test.ts src/db/lake-lease-keeper.test.ts src/project/source-hash.test.ts src/project/own-imports.test.ts src/project/code-hash-0.6.test.ts
 
   # The suite with croft's bookkeeping kept as a lake keeps it, an append-only log on a plain DuckDB file (DESIGN.md D132): no Postgres for
   # the lake, no lake. A job of its own, beside the others, so neither run lengthens the other. One platform is enough, since the log is
