@@ -28,7 +28,7 @@ import { defaultOutputRedactor, keepFdsCaptured } from "../core/output.ts";
 import { bootId, procStart, type ProcessIdentity, recordAlive, UNKNOWN_START } from "../core/proc.ts";
 import type { Problem, StepResult } from "../core/types.ts";
 import {
-  follow, logDir, NOT_STARTED_RECORD, PROCESS_RECORD, processLogPath, readRunRecord, tail, writeRunRecord,
+  type ChildRecord, follow, logDir, NOT_STARTED_RECORD, processLogPath, readChildRecord, readRunRecord, tail, writeChildRecord, writeRunRecord,
 } from "../history/logs.ts";
 import { isRunId, newRunId, RunsDb, type RunRecord, type StepRecord } from "../history/runs-db.ts";
 import { ProjectEnv } from "../project/env.ts";
@@ -77,20 +77,6 @@ export interface Spawned {
   /** The child's stdout and stderr, for a crash that happens before the run record exists. */
   output: string;
   exited: Promise<{ code: number | null; signal: NodeJS.Signals | null }>;
-}
-
-/** The spawn handshake (_process.json). */
-export interface ChildRecord extends ProcessIdentity { startedAt: string }
-
-export function writeChildRecord(stateDir: string, runId: string, id: ProcessIdentity): void {
-  const rec: ChildRecord = { pid: id.pid, procStart: id.procStart, bootId: id.bootId, startedAt: new Date().toISOString() };
-  writeRunRecord(stateDir, runId, PROCESS_RECORD, rec);
-}
-
-export function readChildRecord(stateDir: string, runId: string): ChildRecord | null {
-  const r = readRunRecord<Partial<ChildRecord>>(stateDir, runId, PROCESS_RECORD);
-  if (!r || typeof r.pid !== "number" || typeof r.procStart !== "string") return null;
-  return { pid: r.pid, procStart: r.procStart, bootId: typeof r.bootId === "string" ? r.bootId : "", startedAt: String(r.startedAt ?? "") };
 }
 
 /** A detached child that refused to start records why, for its parent and for `croft wait`. */
@@ -397,7 +383,7 @@ if (import.meta.main) {
     return (text) => env.redact(text);
   });
   const { main } = await import("../cli/main.ts");
-  const code = await main(process.argv.slice(2));
+  const code = await main(process.argv.slice(2), { endStuck: true });
   // The run is recorded and its after-run work done: exit now, with every warehouse closed first. Asset code may leave
   // a timer or a socket open (a client's keep-alive pool), which would keep this process alive with nothing to do and
   // its parent waiting out the grace for its exit. Nothing is cut off: stdout and stderr are _process.log, a file,

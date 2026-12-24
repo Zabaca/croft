@@ -225,7 +225,7 @@ The Postgres database that holds a **Lake**'s table definitions, snapshots and (
 The machine that is writing a **Lake** now: the holder of its **Lake lease**, or, for a lake with a SQLite catalog, the one machine that ever writes it. croft's own lock orders writers on that machine.
 
 **Lake lease**:
-One machine's claim to write a Postgres **Lake**, a row beside the **Catalog** that its holder renews and that runs out when it stops. Its number goes up with every holder, the lake carries the newest (the **Fence**), and a commit of an older holder is refused. Not the **Lease** of an asset.
+One machine's claim to write a Postgres **Lake**, a row beside the **Catalog** that its holder renews and that runs out when it stops. Its number goes up with every holder, the lake carries the newest (the **Fence**), and a commit of an older holder is refused. A command that lost it does not take it again. Not the **Lease** of an asset.
 _Avoid_: Lock, leader
 
 **Fence**:

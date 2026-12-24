@@ -29,6 +29,7 @@ import type { Sql } from "../core/types.ts";
 import { ASSET_TABLES, assetColumn, stateObjects } from "../db/bookkeeping.ts";
 import { LAKE_ALIAS } from "../db/modes.ts";
 import { CROFT_VERSION, hasState } from "../db/state.ts";
+import { testPause } from "../db/test-pause.ts";
 import type { DuckWarehouse } from "../db/warehouse.ts";
 import type { RunsDb } from "../history/runs-db.ts";
 import { currentDatabase, quoteIdent, quoteLiteral, readTableSchema } from "../load/evolve.ts";
@@ -112,6 +113,7 @@ export async function trashTable(warehouse: DuckWarehouse, asset: string, reason
   const alias = `croft_trash_${process.pid}_${++attachSeq}`;
   const kind: TrashKind = o.where !== undefined ? "rows" : "table";
   const where = o.where ?? null;
+  await testPause("trash");
   const entry = await warehouse.write(`trash ${asset}`, async (sql) => {
     const db = await currentDatabase(sql);
     const columns = await readTableSchema(sql, asset, db);
@@ -163,6 +165,7 @@ export async function trashTable(warehouse: DuckWarehouse, asset: string, reason
   const meta = join(dir, `${stamp}.json`);
   writeFileSync(`${meta}.tmp`, JSON.stringify(out, null, 1));
   renameSync(`${meta}.tmp`, meta);
+  await testPause("trashed");
   try {
     pruneTrash(stateDir, { asset, now: at, keep: [path, ...(o.keep ?? [])] });
   } catch {

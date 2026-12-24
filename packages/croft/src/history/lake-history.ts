@@ -16,10 +16,11 @@ import type { DuckWarehouse } from "../db/warehouse.ts";
 import type { Sql } from "../core/types.ts";
 import type { ProjectEnv } from "../project/env.ts";
 import type { Project } from "../project/root.ts";
+import { recordAlive } from "../core/proc.ts";
 import { AFTER_LOG_FILE } from "../run/after.ts";
 import { redactValue } from "../run/redact.ts";
 import { Confirmations, type StoredConfirmation } from "../safety/confirm.ts";
-import { logDir, logPath, tail } from "./logs.ts";
+import { logDir, logPath, readChildRecord, tail } from "./logs.ts";
 import { FAILED_STATUSES, isRunId, type RunRecord, RunsDb, type StepRecord } from "./runs-db.ts";
 
 /** The lake's tables of history, which the first send makes. */
@@ -271,6 +272,11 @@ export async function readHistory(sql: Sql, have: ReadonlyMap<string, string | n
   return out;
 }
 
+function aliveHere(stateDir: string, runId: string): boolean {
+  const child = readChildRecord(stateDir, runId);
+  return child !== null && recordAlive(child);
+}
+
 /** Put what was read into runs.sqlite and the run logs' folder. */
 export function applyHistory(db: RunsDb, stateDir: string, h: LakeHistory): void {
   const now = db.now();
@@ -279,6 +285,9 @@ export function applyHistory(db: RunsDb, stateDir: string, h: LakeHistory): void
     for (const { rev, record } of h.runs) {
       // Changed here since it was asked for: this machine's is the newer.
       if (have.get(record.run.id) === null) continue;
+      // Another machine took the lake from a run that had not recorded itself yet, and noted it as crashed. This one
+      // knows better while that run's process is alive here; its own record replaces the note when it is sent.
+      if (record.run.status === "crashed" && record.run.pid === null && aliveHere(stateDir, record.run.id)) continue;
       db.putLakeRun(record.run, record.steps, rev);
       db.putRunRequests(record.run.id, record.requests, new Date(now.getTime() - DAY_MS).toISOString());
     }

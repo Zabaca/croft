@@ -81,7 +81,7 @@ import { basename, dirname, join } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
 import { version as duckdbVersion } from "@duckdb/node-api";
 import { checksHook, runWarnings } from "../checks/run.ts";
-import { CroftError, exitCodeFor } from "../core/errors.ts";
+import { CroftError, exitCodeFor, problem } from "../core/errors.ts";
 import type { Confirmation, CursorType, Fix, Hold, LockHolder, Problem, Reason, StepResult } from "../core/types.ts";
 import type { ExampleResult } from "../project/init.ts";
 import { Confirmations } from "../safety/confirm.ts";
@@ -884,6 +884,19 @@ async function runSteps(o: RunnerOptions): Promise<RunOutcome> {
       if (o.project.config.serverMode.enabled && o.project.config.readCopy && steps.some((s) => s.status === "ok")) {
         const policy = assessCopyPolicy(o.project, o.hooks?.copyProbe);
         if (policy.refused) problems.push({ ...copyCostlyProblem(policy, "limit"), severity: "warning", runId });
+      }
+      // A croft that takes no turns wrote while this one did: rows may be there twice (D215).
+      const unleased = warehouse?.unleasedWrite;
+      if (unleased) {
+        problems.push({
+          ...problem("LAKE_OTHER_WRITER", {
+            message: `another machine, ${unleased.host || unleased.machine}, wrote this lake without taking turns, at ${unleased.at}${unleased.run ? ` (run ${unleased.run})` : ""}: its croft is older, so both can write at once and rows can be doubled or lost`,
+            hint: "upgrade croft on every machine that writes this lake, then check the tables that machine writes; croft docs LAKE_OTHER_WRITER",
+            fix: { kind: "manual", description: "upgrade croft on the other machine, or stop it writing this lake", requiresHuman: true },
+            details: { machine: unleased.machine, host: unleased.host, at: unleased.at, run: unleased.run },
+          }),
+          severity: "warning", runId,
+        });
       }
       const clean = dedupe(problems);
       const confirmation = confirms.pending;

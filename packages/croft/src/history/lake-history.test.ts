@@ -8,7 +8,10 @@ import { join } from "node:path";
 import { cli, cleanup, makeProject, type CliResult, writeFiles } from "../cli/commands/inspect-testkit.ts";
 import { lakeRigReady, type LakeRig, type RigLake, startLakeRig, useLake } from "../db/lake-testkit.ts";
 import { closeAllWarehouses, openWarehouse } from "../db/warehouse.ts";
-import { ensureHistory, KEEP_HISTORY, type LakeRun, pruneHistory, putRuns } from "./lake-history.ts";
+import { currentIdentity } from "../core/proc.ts";
+import { writeChildRecord } from "./logs.ts";
+import { RunsDb } from "./runs-db.ts";
+import { applyHistory, ensureHistory, KEEP_HISTORY, type LakeRun, pruneHistory, putRuns } from "./lake-history.ts";
 
 const ready = lakeRigReady();
 if (!ready.ready) console.warn(`[lake-history.test] SKIPPING the lake history tests: ${ready.skipReason}`);
@@ -266,6 +269,27 @@ describe("the records themselves", () => {
       },
     };
   };
+
+  test("a note that a run crashed is not taken while that run's process is alive on this machine", () => {
+    const stateDir = mkdtempSync(join(tmpdir(), "croft-history-note-"));
+    const db = RunsDb.open(stateDir);
+    try {
+      const note = (id: string) => {
+        const r = record(id, null, 0);
+        r.record.run.status = "crashed";
+        return r;
+      };
+      writeChildRecord(stateDir, "r_0630_0000_live", currentIdentity());
+      writeChildRecord(stateDir, "r_0630_0000_dead", { ...currentIdentity(), pid: 2 ** 30 });
+      applyHistory(db, stateDir, { runs: ["r_0630_0000_live", "r_0630_0000_dead", "r_0630_0000_else"].map(note), confirmations: [], clock: null });
+      expect(db.getRun("r_0630_0000_live")).toBeNull();
+      expect(db.getRun("r_0630_0000_dead")?.status).toBe("crashed");
+      expect(db.getRun("r_0630_0000_else")?.status).toBe("crashed");
+    } finally {
+      db.close();
+      rmSync(stateDir, { recursive: true, force: true });
+    }
+  });
 
   test("sending a record again leaves one, and pruning keeps 90 days and the newest 20 of each job", async () => {
     const dir = mkdtempSync(join(tmpdir(), "croft-history-"));

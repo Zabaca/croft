@@ -57,6 +57,7 @@ import type { Confirmation, Impact, Problem, Sql, StepResult } from "../core/typ
 import { bookkeepingOf } from "../db/bookkeeping.ts";
 import { hasState } from "../db/state.ts";
 import type { DuckWarehouse } from "../db/warehouse.ts";
+import { assertUnchanged } from "../safety/delete.ts";
 import type { LogWriter } from "../history/logs.ts";
 import type { RunsDb } from "../history/runs-db.ts";
 import { RESERVED } from "../load/contract.ts";
@@ -276,6 +277,8 @@ interface Progress {
   paid: PaidReader[];
   trashed: TrashEntry | null;
   reset: boolean;
+  /** The table's generation as it was counted: what the reset asks again in its own transaction (D215). */
+  generation: string | null;
 }
 
 /** What --rebuild has done so far in one run, by asset: a retry of a step goes on from there, never trashing or
@@ -335,7 +338,7 @@ export class Rebuilds {
         log.write(`--rebuild confirmed: ${rows > 0 ? `moving the current ${count(rows)} rows of ${asset} to the trash first` : `${asset} has no rows to keep`}`);
       }
       const goneRows = facts.gone.reduce((n, g) => n + (g.rows ?? 0), 0);
-      p = { rows, expected: rows - goneRows, guard, paid: rows > 0 ? paid : [], trashed: null, reset: false };
+      p = { rows, expected: rows - goneRows, guard, paid: rows > 0 ? paid : [], trashed: null, reset: false, generation: facts.generation };
       this.#steps.set(asset, p);
       if (rows > 0) {
         try {
@@ -345,13 +348,17 @@ export class Rebuilds {
           // A busy database is worth a retry (the grant holds for this run), and Ctrl-C is the run's; anything else
           // stops here, before anything was changed.
           const known = croftError(e);
-          if (known && (known.code === "DB_BUSY" || known.code === "DB_HELD_BY_OTHER_PROGRAM" || i.signal.aborted)) throw known;
+          if (known && (known.code === "DB_BUSY" || known.code === "DB_HELD_BY_OTHER_PROGRAM" || known.code === "LAKE_LEASE_LOST" || i.signal.aborted)) throw known;
           throw trashFailed(asset, e);
         }
         if (p.trashed) log.write(`moved ${count(p.trashed.rows)} rows of ${asset} to the trash: ${p.trashed.path}`);
         fault("between_trash_and_reset", i.fault);
       }
     }
+    const counted = p;
+    /** Asked in the transaction that drops the table: the trash holds all of it, and it was not written since it was counted. */
+    const unchanged = (tx: Sql) => assertUnchanged(tx, asset, { rows: counted.trashed?.rows ?? 0, generation: counted.generation },
+      `croft run ${asset} --rebuild`, counted.trashed?.path ?? null);
     if (!p.reset && ingest) {
       // An ingest keeps its old table until the refetch commits: its first write drops it (swap at commit).
       const progress = p;
@@ -363,7 +370,10 @@ export class Rebuilds {
         },
         // A monotone part must hold half of the old rows before it may replace them.
         holdRows: allowShrink ? 0 : Math.ceil(expected / 2),
-        reset: (tx) => resetInTx(tx, asset),
+        reset: async (tx) => {
+          await unchanged(tx);
+          await resetInTx(tx, asset);
+        },
         replaced: async (tx, o) => {
           let warning: Problem | null = null;
           if (wouldShrink(expected, o.rows)) {
@@ -387,7 +397,7 @@ export class Rebuilds {
       return { kind: "ready", trashed: p.trashed, guard: p.guard, fresh, ...(p.paid.length ? { paid: p.paid } : {}) };
     }
     if (!p.reset) {
-      await resetAsset(i.warehouse, asset, { runId: i.runId, signal: i.signal });
+      await resetAsset(i.warehouse, asset, { runId: i.runId, signal: i.signal, unchanged });
       p.reset = true;
       i.runs.catalogDelete(asset);
       rmSync(pendingChunkDir(i.stateDir, asset), { recursive: true, force: true });
@@ -465,8 +475,12 @@ function stillThere(root: string, specs: readonly string[], path: string): boole
  * columns; files; its own positions in inputs). _croft.writes stays: the write history, and the stamps that keep
  * the next one increasing. What other assets recorded about reading it (their positions) stays theirs.
  */
-export async function resetAsset(warehouse: DuckWarehouse, asset: string, o: { runId: string; signal?: AbortSignal }): Promise<void> {
-  await warehouse.write(`reset ${asset} for --rebuild`, (tx) => resetInTx(tx, asset), { runId: o.runId, asset, ...(o.signal ? { signal: o.signal } : {}) });
+export async function resetAsset(warehouse: DuckWarehouse, asset: string,
+  o: { runId: string; signal?: AbortSignal; unchanged?: (tx: Sql) => Promise<void> }): Promise<void> {
+  await warehouse.write(`reset ${asset} for --rebuild`, async (tx) => {
+    await o.unchanged?.(tx);
+    await resetInTx(tx, asset);
+  }, { runId: o.runId, asset, ...(o.signal ? { signal: o.signal } : {}) });
 }
 
 /** resetAsset's statements, inside a transaction the caller commits: an ingest's first write of a --rebuild. */

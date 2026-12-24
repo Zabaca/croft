@@ -9,11 +9,17 @@ renewal. This code means the hold ended under the command:
 - the small process croft starts to keep the hold was killed.
 
 The message says which, and names the holder when there is one (details.lease: what holds it, on which host, since
-when by the database's clock). The run stops fetching, and no write of it commits from then on: the lake carries the
-number of the newest holder, and every commit is checked against it. What it had committed before stays. exit 4.
+when by the database's clock). The command stops fetching, no write of it commits from then on and it does not take the
+lake again: the lake carries the number of the newest holder, and every commit is checked against it. What it had
+committed before stays. exit 4.
+
+A command waiting on a database step that never returns (packets dropped on the way) is ended by croft itself 60 s
+after it lost the lake, with this code; its run then shows as crashed in croft status. Where even that cannot happen,
+the process is killed after 120 s.
 
 What to do:
 - croft status shows what each asset holds. Running the command again is safe: it starts from what was committed.
+  A delete, restore or other confirmed change shows its impact again: ask the user again, the tables may have changed.
 - If another machine holds the lake, wait for it to end, or stop it there.
 - A laptop that sleeps in the middle of long runs should not be the machine that writes: keep it awake, or run the
   project on a machine that stays up.

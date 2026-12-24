@@ -287,8 +287,9 @@ async function restoreOne(ctx: Ctx, asset: string, at: string | undefined): Prom
       asset, command, action: "restore", shown,
       argv: ["restore", ...ctx.argv.filter((a) => a !== "--json")],
       impact: async () => toImpact(project, impact = await restoreImpact(s.warehouse, version), ctx.now()),
-      act: (id) => restoreVersion(s.warehouse, version, {
-        runId: id, now: ctx.now(), ...(ctx.processEnv.CROFT_FAULT ? { fault: ctx.processEnv.CROFT_FAULT } : {}),
+      act: (id, signal) => restoreVersion(s.warehouse, version, {
+        runId: id, now: ctx.now(), ...(signal ? { signal } : {}), ...(impact ? { confirmed: impact } : {}),
+        ...(ctx.processEnv.CROFT_FAULT ? { fault: ctx.processEnv.CROFT_FAULT } : {}),
       }),
       record: (x) => ({
         reason: "restored",

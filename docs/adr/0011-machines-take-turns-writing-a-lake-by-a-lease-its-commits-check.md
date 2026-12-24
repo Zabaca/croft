@@ -12,6 +12,7 @@ Considered: a session-level advisory lock (a transaction pooler gives each state
 
 - The reader's login gets SELECT on the lease table, so `pg_dump` with it keeps working.
 - The lease is held by a small process of its own: croft's main thread blocks in DuckDB for long stretches, and a connection that is never made keeps Bun alive.
+- A command that lost the lease does not take it again: a fresh number would pass the check at the commit, while what it read and what a person agreed to are from before another machine wrote. A command that cannot end after that (a database step that never returns) is ended by croft.
 - A request a lost holder had in flight is paid twice. Nothing can take it back.
 - A croft older than this takes no lease. `croft doctor` names a machine that wrote without one.
 - A lake with a SQLite catalog has no lease and keeps one writing machine.

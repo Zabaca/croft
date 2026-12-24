@@ -31,6 +31,7 @@ import { ensureState, MAINTENANCE_RETRY, maintenanceDue, type MaintenanceState, 
 import { storeTlsProblem } from "./store-tls.ts";
 import { openWarehouse } from "./warehouse.ts";
 import type { Lease } from "./lake-lease.ts";
+import { testPause } from "./test-pause.ts";
 
 // ---- Running a pass ------------------------------------------------------------------------------------------------
 
@@ -365,6 +366,7 @@ export async function deleteOrphansOf(project: Project, env: ProjectEnv, shown: 
       // Looked for again under the lock, as a pass does.
       if (backupRunning(stateDir) || (held && await held.backups())) throw busy();
       await held?.check();
+      await testPause("orphans");
       return deleteOrphans(sql, shown, cutoff, o.retry);
     }, {
       runId: "maintenance", transaction: false, touchesLake: false, ...(o.waitMs !== undefined ? { waitMs: o.waitMs } : {}),

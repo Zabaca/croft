@@ -29,7 +29,7 @@ import { ensureState, hasState } from "../db/state.ts";
 import type { DuckWarehouse } from "../db/warehouse.ts";
 import { quoteIdent, readTableSchema } from "../load/evolve.ts";
 import { LAST_GOOD_KEY, parseMark, restoreLastGood } from "../run/last-good.ts";
-import { downstreamOf, replacedStamp, tableGeneration } from "./delete.ts";
+import { assertUnchanged, downstreamOf, replacedStamp, tableGeneration } from "./delete.ts";
 import { isoMicros, tableStats } from "./guards.ts";
 import { checkOutOfBand } from "./out-of-band.ts";
 import { listTrash, trashFailed, trashTable, type TrashEntry, type TrashKind, withTrashFile } from "./trash.ts";
@@ -76,7 +76,11 @@ export interface RestoreResult {
 }
 
 /** `fault` is CROFT_FAULT: between_trash_and_drop kills the process after the current table went to the trash. */
-export interface RestoreOptions { runId?: string; now?: Date; signal?: AbortSignal; fault?: string }
+export interface RestoreOptions {
+  runId?: string; now?: Date; signal?: AbortSignal; fault?: string;
+  /** The impact the person said yes to (D215): a table written since makes it CONFIRMATION_STALE. */
+  confirmed?: RestoreImpact;
+}
 
 function versionGone(v: TrashEntry): CroftError {
   return new CroftError("USAGE_ERROR", {
@@ -258,10 +262,23 @@ function fault(at: string, want: string | undefined): void {
   if (want && want === at) process.kill(process.pid, "SIGKILL");
 }
 
+function notAsAgreed(asset: string, why: string, trashed: TrashEntry | null): CroftError {
+  return new CroftError("CONFIRMATION_STALE", {
+    asset,
+    message: `${why}; nothing was deleted or replaced`,
+    hint: `the table changed meanwhile; run croft restore ${asset} again to see the impact now, and ask the user again`,
+    effect: `nothing was deleted or replaced${trashed ? `; an extra copy of the table is in the trash (${trashed.path})` : ""}`,
+    fix: { kind: "manual", description: "run the restore again and show the user the new impact" },
+    details: { asset, ...(trashed ? { trashPath: trashed.path } : {}) },
+  });
+}
+
 /** Restore `version` of its asset. The caller has confirmed. */
 export async function restoreVersion(warehouse: DuckWarehouse, version: TrashEntry, o: RestoreOptions = {}): Promise<RestoreResult> {
   const asset = version.asset;
   const impact = await restoreImpact(warehouse, version);
+  const confirmed = o.confirmed ?? impact;
+  const again = `croft restore ${asset}`;
   let trashed: TrashEntry | null = null;
   if (impact.currentRows !== null) {
     try {
@@ -270,11 +287,15 @@ export async function restoreVersion(warehouse: DuckWarehouse, version: TrashEnt
         keep: [version.path],
       });
     } catch (e) {
-      if (e instanceof CroftError && ["DB_BUSY", "DB_HELD_BY_OTHER_PROGRAM", "INTERRUPTED"].includes(e.code)) throw e;
+      if (e instanceof CroftError && ["DB_BUSY", "DB_HELD_BY_OTHER_PROGRAM", "INTERRUPTED", "LAKE_LEASE_LOST"].includes(e.code)) throw e;
       throw trashFailed(asset, e);
     }
   }
   fault("between_trash_and_drop", o.fault);
+  // As many as were agreed to went to the trash, or there was still no table.
+  if ((trashed?.rows ?? null) !== confirmed.currentRows) {
+    throw notAsAgreed(asset, `${asset} had ${trashed?.rows ?? "no"} rows when they went to the trash, not the ${confirmed.currentRows ?? "no table"} that was counted`, trashed);
+  }
   const at = o.now ?? clockNow();
   const done = await warehouse.write(`restore ${asset}`, (sql) => withVersion(sql, version, async (alias) => {
     await sql.exec("BEGIN TRANSACTION");
@@ -287,6 +308,8 @@ export async function restoreVersion(warehouse: DuckWarehouse, version: TrashEnt
       let skipped = 0;
       const problems: Problem[] = [];
       if (impact.kind === "table") {
+        // What is replaced is what was agreed to, and all of it is in the trash.
+        await assertUnchanged(sql, asset, { rows: trashed?.rows ?? 0, generation: confirmed.generation }, again, trashed?.path ?? null);
         await sql.exec(`CREATE OR REPLACE TABLE main.${quoteIdent(asset)} AS SELECT * FROM ${src}`);
         for (const table of ASSET_TABLES) {
           const col = assetColumn(table);
@@ -312,6 +335,7 @@ export async function restoreVersion(warehouse: DuckWarehouse, version: TrashEnt
         } catch (e) {
           throw doesNotFit(version, e, "nothing was put back");
         }
+        if (rows !== confirmed.rows) throw notAsAgreed(asset, `restoring ${asset} would put back ${rows} rows now, not the ${confirmed.rows} that were counted`, trashed);
       }
       const stats = await tableStats(sql, asset);
       await bk.update(

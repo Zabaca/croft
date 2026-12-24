@@ -5,10 +5,11 @@ import { afterAll, afterEach, beforeAll, describe, expect, test } from "bun:test
 import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { cliEnv, type CliResult, cleanupProjects, makeProject, startCli, until } from "../run/testkit.ts";
+import { cleanupProjects, until } from "../run/testkit.ts";
 import { delayProxy } from "./delay-proxy-testkit.ts";
-import { feedAsset, paidApi } from "./lease-testkit.ts";
-import { lakeRigReady, type LakeRig, READER_LOGIN, rigConnection, type RigLake, startLakeRig, useLake, WRITER_LOGIN } from "./lake-testkit.ts";
+import { codes, croft, killRunning, leaseRow as leaseRowOf, type Machine, machine as makeMachine, rows, run, signal, start, tree } from "./lease-machines-testkit.ts";
+import { paidApi } from "./lease-testkit.ts";
+import { lakeRigReady, type LakeRig, READER_LOGIN, rigConnection, type RigLake, startLakeRig, WRITER_LOGIN } from "./lake-testkit.ts";
 import { LEASE_TIMES } from "./lake-lease.ts";
 import { closeAllWarehouses, type DuckWarehouse, openWarehouse } from "./warehouse.ts";
 
@@ -19,7 +20,6 @@ const maybe = ready.ready ? test : test.skip;
 /** A lease of 4 s renewed every 500 ms, asked for every 100 ms while another has it. */
 const TIMES = "4000,500,100";
 const made: string[] = [];
-const running = new Set<number>();
 const api = paidApi();
 
 let rig: LakeRig;
@@ -29,7 +29,7 @@ beforeAll(async () => {
 /** A test that failed leaves nothing held for the next. */
 afterEach(() => {
   api.release();
-  for (const pid of running) for (const p of tree(pid)) signal(p, "SIGKILL");
+  killRunning();
 });
 afterAll(async () => {
   await closeAllWarehouses();
@@ -39,61 +39,9 @@ afterAll(async () => {
   for (const d of made) rmSync(d, { recursive: true, force: true });
 });
 
-interface Machine { root: string; stateDir: string; env: Record<string, string> }
-
-function machine(lake: RigLake, id: string, assets: string[], env: Record<string, string> = {}): Machine {
-  const root = makeProject(Object.fromEntries(assets.map((a) => [`assets/${a}.ts`, feedAsset(api, a)])));
-  useLake(root, { block: lake.block, env: lake.env });
-  return {
-    root, stateDir: join(root, ".croft"),
-    env: cliEnv({ CROFT_EXTENSION_DIR: ready.dir, CROFT_MACHINE_ID: id, CROFT_TEST_HARNESS: "1", CROFT_TEST_LEASE: TIMES, CROFT_RETRY_DELAYS: "0,0", ...lake.env, ...env }),
-  };
-}
-
-function start(m: Machine, ...argv: string[]) {
-  const child = startCli(m.root, [...argv, "--json"], m.env);
-  const pid = child.proc.pid!;
-  running.add(pid);
-  let out = "";
-  child.proc.stdout!.on("data", (d) => (out += d));
-  child.proc.stderr!.on("data", (d) => (out += d));
-  return { pid, out: () => out, done: child.done.then((r) => (running.delete(pid), r)) };
-}
-
-const croft = (m: Machine, ...argv: string[]): Promise<CliResult> => start(m, ...argv).done;
-const run = (m: Machine, ...argv: string[]) => start(m, "run", ...argv, "--foreground");
-
-function signal(pid: number, name: NodeJS.Signals): void {
-  try {
-    process.kill(pid, name);
-  } catch {
-    // It ended.
-  }
-}
-
-/** A croft command's processes: the one started, the one it hands over to, and the lease's keeper. */
-function tree(pid: number): number[] {
-  const out = Bun.spawnSync(["pgrep", "-P", String(pid)]).stdout.toString().trim();
-  return [pid, ...(out ? out.split("\n").flatMap((p) => tree(Number(p))) : [])];
-}
-
-interface Row { holder: string; fence: number; what: string; runId: string; live: boolean }
-async function leaseRow(lake: RigLake): Promise<Row | null> {
-  const out = await rig.pg.sql("SELECT holder, fence, what, coalesce(run_id, ''), expires_at > clock_timestamp() FROM public.croft_lease WHERE name = 'writer'", lake.db);
-  if (!out) return null;
-  const [holder, fence, what, runId, live] = out.split("|") as [string, string, string, string, string];
-  return { holder, fence: Number(fence), what, runId, live: live === "t" };
-}
-
-const codes = (r: CliResult): string[] => [...(r.json?.problems ?? []), ...(r.json?.data?.steps ?? []).flatMap((s: { error?: unknown }) => (s.error ? [s.error] : []))].map((p: { code: string }) => p.code);
-
-/** The rows of a table and its distinct ids, read by a machine that did not write them. */
-async function rows(m: Machine, table: string): Promise<[number, number]> {
-  const r = await croft(m, "query", `SELECT count(*) AS n, count(DISTINCT id) AS d FROM ${table}`);
-  expect(r.code, r.stdout).toBe(0);
-  const [first] = r.json!.data.rows as ({ n: number; d: number } | unknown[])[];
-  return Array.isArray(first) ? [Number(first[0]), Number(first[1])] : [Number(first!.n), Number(first!.d)];
-}
+const machine = (lake: RigLake, id: string, assets: string[], env: Record<string, string> = {}): Machine =>
+  makeMachine({ api, extensionDir: ready.dir, times: TIMES }, lake, id, assets, env);
+const leaseRow = (lake: RigLake) => leaseRowOf(rig, lake);
 
 describe("two machines and one lake", () => {
   maybe("both at once: one runs, the other waits and says for whom, and no page is asked for twice", async () => {
@@ -245,6 +193,39 @@ globalThis.Date = class extends Real { constructor(...a: any[]) { if (a.length) 
     expect(await rows(a, "visits")).toEqual([4, 4]);
   }, 180_000);
 
+  maybe("another machine of the same host name, on a state folder both mount, is not taken for this one", async () => {
+    const lake = await rig.lake();
+    api.feed("tides", { total: 4 });
+    const a = machine(lake, "a", ["tides"], { CROFT_TEST_LEASE: "60000,500,100" });
+    const release = api.hold();
+    const first = run(a);
+    await until(() => api.asked("tides").length === 1, 60_000);
+    for (const p of tree(first.pid)) signal(p, "SIGKILL");
+    await first.done;
+    release();
+    const other = await start({ ...a, env: { ...a.env, CROFT_MACHINE_ID: "elsewhere" } }, "run", "--foreground", "--no-wait").done;
+    expect(other.code, other.stdout).toBe(4);
+    expect(codes(other)).toContain("DB_BUSY");
+    expect((await run(a, "--no-wait").done).code).toBe(0);
+  }, 180_000);
+
+  maybe("a writer that may not create in public is told the statement that makes the table", async () => {
+    const lake = await rig.lake();
+    api.feed("gauge", { total: 2 });
+    const a = machine(lake, "a", ["gauge"]);
+    expect((await run(a).done).code).toBe(0);
+    await rig.pg.sql("DROP TABLE public.croft_lease", lake.db);
+    await rig.pg.sql(`REVOKE CREATE ON SCHEMA public FROM PUBLIC, pg_database_owner, "${WRITER_LOGIN.user}"`, lake.db);
+    const refused = await run(a).done;
+    expect(refused.code, refused.stdout).not.toBe(0);
+    const hint = refused.json!.problems[0].hint as string;
+    const statement = /run, once: (.*) \(croft docs lake\)$/.exec(hint)?.[1];
+    expect(statement, refused.stdout).toStartWith("CREATE TABLE IF NOT EXISTS public.croft_lease (");
+    await rig.pg.sql(statement!, lake.db);
+    const again = await run(a).done;
+    expect(again.code, again.stdout).toBe(0);
+  }, 180_000);
+
   maybe("two runs of one machine share the lease, and the last one gives it up", async () => {
     const lake = await rig.lake();
     api.feed("alpha", { total: 2 });
@@ -261,6 +242,38 @@ globalThis.Date = class extends Real { constructor(...a: any[]) { if (a.length) 
     for (const r of done) expect(r.code, r.stdout).toBe(0);
     expect((await leaseRow(lake))!.live).toBe(false);
     expect(existsSync(join(a.stateDir, "lake-lease.json"))).toBe(false);
+  }, 180_000);
+
+  maybe("a run warns when a croft that takes no turns wrote since this machine's last write", async () => {
+    const lake = await rig.lake();
+    api.feed("orders", { total: 3 });
+    const a = machine(lake, "a", ["orders"]);
+    expect(codes(await run(a).done)).toEqual([]);
+    // As a croft before the lease writes: another machine's record, and no turn taken.
+    const root = mkdtempSync(join(tmpdir(), "croft-old-"));
+    made.push(root);
+    const stateDir = join(root, ".croft");
+    mkdirSync(stateDir, { recursive: true });
+    const old = openWarehouse({ path: join(root, "warehouse.duckdb"), mode: "read_write", timezone: "UTC", root, stateDir, isTTY: false, register: false, lake: rigConnection(rig, lake, { stateDir, extensionDir: ready.dir }) });
+    const before = process.env.CROFT_MACHINE_ID;
+    process.env.CROFT_MACHINE_ID = "old";
+    try {
+      await old.write("an older croft", (tx) => tx.exec("CREATE TABLE other (a INTEGER)"), { runId: "r_old" });
+    } finally {
+      if (before === undefined) delete process.env.CROFT_MACHINE_ID;
+      else process.env.CROFT_MACHINE_ID = before;
+      await old.close();
+    }
+    api.feed("orders", { total: 4 });
+    const second = await run(a).done;
+    expect(second.code, second.stdout).toBe(0);
+    const [warning] = second.json!.problems.filter((p: { code: string }) => p.code === "LAKE_OTHER_WRITER");
+    expect(warning, second.stdout).toMatchObject({ severity: "warning" });
+    expect(warning.message).toContain("without taking turns");
+    expect(warning.message).toContain("(run r_old)");
+    // Said once: that write is behind this machine's now.
+    api.feed("orders", { total: 5 });
+    expect(codes(await run(a).done)).toEqual([]);
   }, 180_000);
 
   maybe("the read-only login can read the table, so that pg_dump can: croft backup of the lake works", async () => {
@@ -288,7 +301,7 @@ describe("the fence at the commit", () => {
     const connection = {
       ...rigConnection(rig, lake, { stateDir, extensionDir: ready.dir }),
       lease: () => ({
-        stateDir, label: "the lake", readers: [READER_LOGIN.user], times: { ...LEASE_TIMES, pollMs: 100 },
+        stateDir, label: "the lake", writer: WRITER_LOGIN.user, readers: [READER_LOGIN.user], times: { ...LEASE_TIMES, pollMs: 100 },
         client: { urls: [`postgres://${WRITER_LOGIN.user}:${password}@127.0.0.1:${rig.pg.port}/${lake.db}?sslmode=disable`] },
       }),
     };

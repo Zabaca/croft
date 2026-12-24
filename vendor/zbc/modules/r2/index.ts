@@ -84,6 +84,24 @@ async function bucketExists(
   return listing.buckets.some((b) => b.name === config.bucketName)
 }
 
+/** Undefined when Cloudflare would not say: only "no such bucket" is a no. */
+async function bucketByName(
+  token: string,
+  config: { accountId: string; bucketName: string },
+  opts: CfOptions,
+): Promise<boolean | undefined> {
+  const path = `${bucketsPath(config.accountId)}/${encodeURIComponent(config.bucketName)}`
+  try {
+    await cf(token, 'GET', path, undefined, opts)
+    return true
+  } catch (err) {
+    if (!(err instanceof CfError)) throw err
+    if (err.has(10006)) return false
+    if (err.status === 401 || err.status === 403) return undefined
+    throw err
+  }
+}
+
 /** One lifecycle rule in words, whether it is declared or read from the bucket. */
 function describeLifecycle(rule: Record<string, any>): string {
   const age = rule.deleteObjectsTransition?.condition
@@ -252,7 +270,17 @@ export const r2Module = defineModule({
     const what = `bucket ${config.bucketName}`
     const steps: PlanStep[] = cloudflareApi.standInStep(read)
 
-    if (!(await bucketExists(read.token, config, OPTS))) {
+    // A list may leave out what the token may not see, so a bucket not listed is asked for by name.
+    const exists =
+      (await bucketExists(read.token, config, OPTS)) ||
+      (await bucketByName(read.token, config, OPTS))
+    if (exists === undefined) {
+      steps.push({
+        action: 'unknown',
+        what,
+        why: 'not listed, and this token may not ask for it by name, so it may well exist. Asking needs "Workers R2 Storage Read"',
+      })
+    } else if (!exists) {
       steps.push({ action: 'create', what })
       steps.push(...lifecycleSteps(config.lifecycle ?? [], []))
     } else {

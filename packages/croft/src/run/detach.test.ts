@@ -5,11 +5,10 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { CroftError, problem } from "../core/errors.ts";
 import { bootId, currentIdentity, procStart } from "../core/proc.ts";
-import { logDir, processLogPath } from "../history/logs.ts";
+import { logDir, processLogPath, readChildRecord, writeChildRecord } from "../history/logs.ts";
 import { RunsDb } from "../history/runs-db.ts";
 import {
-  finishedSteps, followRun, lastProgress, parseWait, readChildRecord, runningSummary, spawnDetachedRun, summaryFromRecords,
-  writeChildRecord,
+  finishedSteps, followRun, lastProgress, parseWait, runningSummary, spawnDetachedRun, summaryFromRecords,
 } from "./detach.ts";
 import { croftError, isRetryable, StepProgress } from "./ingest.ts";
 import { eventsPath, EventLog, jsonSafe } from "./runner.ts";
