@@ -29,6 +29,9 @@ const SLEEPS: Record<string, number> = {
   "src/cli/commands/wait.test.ts": 1,
   "src/core/output.test.ts": 6,
   "src/db/backup.test.ts": 2,
+  // The keeper's presses of Ctrl-C are that far apart and then nothing may happen; a backup's mark stays lost past its keeper's time.
+  "src/db/lake-lease-keeper.test.ts": 3,
+  "src/db/lake-lease-steps.test.ts": 1,
   "src/db/lake-steps.test.ts": 1,
   "src/db/lake.test.ts": 2,
   "src/db/mode-testkit.ts": 4,

@@ -113,7 +113,7 @@ export async function trashTable(warehouse: DuckWarehouse, asset: string, reason
   const alias = `croft_trash_${process.pid}_${++attachSeq}`;
   const kind: TrashKind = o.where !== undefined ? "rows" : "table";
   const where = o.where ?? null;
-  await testPause("trash");
+  await testPause("trash", warehouse);
   const entry = await warehouse.write(`trash ${asset}`, async (sql) => {
     const db = await currentDatabase(sql);
     const columns = await readTableSchema(sql, asset, db);
@@ -165,7 +165,7 @@ export async function trashTable(warehouse: DuckWarehouse, asset: string, reason
   const meta = join(dir, `${stamp}.json`);
   writeFileSync(`${meta}.tmp`, JSON.stringify(out, null, 1));
   renameSync(`${meta}.tmp`, meta);
-  await testPause("trashed");
+  await testPause("trashed", warehouse);
   try {
     pruneTrash(stateDir, { asset, now: at, keep: [path, ...(o.keep ?? [])] });
   } catch {

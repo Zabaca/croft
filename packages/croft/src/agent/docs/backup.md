@@ -64,8 +64,10 @@ lake.catalog.sslRootCert (as PGSSLMODE and PGSSLROOTCERT, over any in the enviro
 is LAKE_BACKUP_FAILED, never dumped in plain text. The dump, run history and trash are taken at one moment, with the lake's writes held for the seconds that
 takes; the folder is then copied with runs going on. A file of a lake never changes once written, so a backup links, as a
 hard link, the same file of the last backup of this lake when its size is the same, and downloads only what is new
-(data.lake.data.reused counts them): a daily backup costs what the day wrote. A backup that is copying keeps this
-machine's lake maintenance from running. Files that appeared after the dump are in the mirror and not in the catalog; once
+(data.lake.data.reused counts them): a daily backup costs what the day wrote. At the end every file the dumped catalog
+names is looked for in the copy, at its size: one that is missing or cut short (another machine's maintenance can
+delete files while they are copied) fails the backup with LAKE_BACKUP_FAILED, and nothing is kept. A backup that is
+copying keeps this machine's lake maintenance from running. Files that appeared after the dump are in the mirror and not in the catalog; once
 restored they are files the lake does not own, which `croft maintain --orphans` lists.
 
 A local lake (croft's own tests) has catalog.sqlite in place of catalog.dump.

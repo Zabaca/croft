@@ -11,6 +11,9 @@
 // stdin carries one JSON line per command, the first being how to connect (it holds the password, so no argument or
 // variable does); stdout one line per answer or event. When stdin ends, the croft that started this is gone: the
 // process exits and leaves the row to expire, since that croft may have had a write on its way.
+import { problem } from "../core/errors.ts";
+import { LAKE_LOST_RECORD, writeRunRecord } from "../history/logs.ts";
+import { FORCE_AFTER_MS } from "../run/stop.ts";
 import type { CatalogClient } from "./catalog-client.ts";
 
 export const LEASE_TABLE = "public.croft_lease";
@@ -26,6 +29,8 @@ export interface KeeperStart extends CatalogClient {
   readers: string[];
   /** Once the lease is lost, kill the croft that started this if it still runs after this long (db/lease-lost.ts). */
   killParentAfterMs?: number;
+  /** With it: where the run's folder is, to say why it was ended. */
+  stateDir?: string;
 }
 
 export interface LeaseHolder {
@@ -110,6 +115,8 @@ class Keeper {
   private timer: ReturnType<typeof setTimeout> | null = null;
   private last = { wall: 0, mono: 0 };
   private doomed = false;
+  /** The run the parent is, once it has said. */
+  private runId: string | null = null;
 
   constructor(private readonly start: KeeperStart, private readonly say: (line: KeeperEvent) => void) {}
 
@@ -215,8 +222,28 @@ class Keeper {
     const parent = process.ppid;
     setTimeout(() => {
       // Still its child: a parent that ended closed stdin, which ended this process first.
-      if (process.ppid === parent) process.kill(parent, "SIGKILL");
+      if (process.ppid !== parent) return;
+      this.sayWhy();
+      process.kill(parent, "SIGKILL");
     }, after);
+  }
+
+  /** For whoever reads the run next: a process ended from outside says nothing of its own. */
+  private sayWhy(): void {
+    const { stateDir } = this.start;
+    if (!stateDir || !this.runId) return;
+    try {
+      writeRunRecord(stateDir, this.runId, LAKE_LOST_RECORD, {
+        ...problem("LAKE_LEASE_LOST", {
+          message: `run ${this.runId} lost its hold on the lake and could not end by itself, so croft ended it`,
+          hint: "nothing partial was written: check croft status, then run the command again when no other machine is writing",
+          retryable: true,
+        }),
+        runId: this.runId,
+      });
+    } catch {
+      // It is ended all the same.
+    }
   }
 
   private async beat(): Promise<void> {
@@ -250,6 +277,7 @@ class Keeper {
     if (command.cmd === "take") {
       await this.prepare();
       const { name, holder, what, host, runId } = command;
+      this.runId = runId;
       if (name.startsWith(BACKUP_PREFIX)) await this.query(`DELETE FROM ${LEASE_TABLE} WHERE name LIKE '${BACKUP_PREFIX}%' AND expires_at <= clock_timestamp()`);
       const sent = { wall: Date.now(), mono: performance.now() };
       const [got] = await this.query(TAKE, [name, holder, runId, what, host, this.start.ttlMs, command.replaces ?? null]);
@@ -292,6 +320,7 @@ class Keeper {
       return { ok: true };
     }
     if (command.cmd === "tag") {
+      this.runId = command.runId;
       await this.query(`UPDATE ${LEASE_TABLE} SET run_id = $4 ${MINE}`, [...key, command.runId]);
       return { ok: true };
     }
@@ -312,11 +341,13 @@ async function main(): Promise<void> {
   // A Ctrl-C or a stop sent to the whole process group is the parent's to answer: it gives the lease up through this
   // process, or ends, which closes stdin.
   for (const signal of ["SIGINT", "SIGTERM", "SIGHUP"] as const) process.on(signal, () => {});
-  // Except the third Ctrl-C: a croft that answers its signals has ended by the second, so one still here is stuck.
-  let interrupts = 0;
+  // Except a Ctrl-C pressed well after the first: a croft that answers its signals has ended by then, so one still here
+  // is stuck. Presses closer together are one stop repeated, as run/stop.ts reads them: it may still be sending an alert.
+  let first: number | null = null;
   const parent = process.ppid;
   process.on("SIGINT", () => {
-    if (++interrupts === 3) setTimeout(() => { if (process.ppid === parent) process.kill(parent, "SIGKILL"); }, 1000);
+    if (first === null) first = performance.now();
+    else if (performance.now() - first >= FORCE_AFTER_MS) setTimeout(() => { if (process.ppid === parent) process.kill(parent, "SIGKILL"); }, 1000);
   });
   const write = (line: unknown) => process.stdout.write(`${JSON.stringify(line)}\n`);
   let keeper: Keeper | null = null;

@@ -292,10 +292,6 @@ export async function restoreVersion(warehouse: DuckWarehouse, version: TrashEnt
     }
   }
   fault("between_trash_and_drop", o.fault);
-  // As many as were agreed to went to the trash, or there was still no table.
-  if ((trashed?.rows ?? null) !== confirmed.currentRows) {
-    throw notAsAgreed(asset, `${asset} had ${trashed?.rows ?? "no"} rows when they went to the trash, not the ${confirmed.currentRows ?? "no table"} that was counted`, trashed);
-  }
   const at = o.now ?? clockNow();
   const done = await warehouse.write(`restore ${asset}`, (sql) => withVersion(sql, version, async (alias) => {
     await sql.exec("BEGIN TRANSACTION");
@@ -309,7 +305,7 @@ export async function restoreVersion(warehouse: DuckWarehouse, version: TrashEnt
       const problems: Problem[] = [];
       if (impact.kind === "table") {
         // What is replaced is what was agreed to, and all of it is in the trash.
-        await assertUnchanged(sql, asset, { rows: trashed?.rows ?? 0, generation: confirmed.generation }, again, trashed?.path ?? null);
+        await assertUnchanged(sql, asset, { rows: confirmed.currentRows ?? 0, generation: confirmed.generation, trash: trashed }, again);
         await sql.exec(`CREATE OR REPLACE TABLE main.${quoteIdent(asset)} AS SELECT * FROM ${src}`);
         for (const table of ASSET_TABLES) {
           const col = assetColumn(table);

@@ -628,7 +628,7 @@ export async function runIngest(i: IngestInput): Promise<IngestOutcome> {
   // arrive in cursor order (`part`, PartialRun below); its last write then carries the rest of the rows.
   let previous = fresh ? null : getCatalog(runs, asset);
   /** A shrink's table as it went to the trash, asked again in the transaction that replaces it (D215). */
-  let replaced: { rows: number; generation: string | null; path: string } | null = null;
+  let replaced: { rows: number; generation: string | null; trash: TrashEntry } | null = null;
   /** --rebuild: the old table is still there, and the next write drops it with its state before its own rows. */
   let swap = fresh !== null;
   const write: WriteStep = (allowShrink, part) => warehouse.write(`ingest ${asset}`, async (raw) => {
@@ -637,7 +637,7 @@ export async function runIngest(i: IngestInput): Promise<IngestOutcome> {
     try {
       const tx = abortable(raw, signal, asset);
       if (swap) await fresh!.reset(tx);
-      if (replaced) await assertUnchanged(tx, asset, replaced, shrinkCommand(asset), replaced.path);
+      if (replaced) await assertUnchanged(tx, asset, replaced, shrinkCommand(asset));
       const known = toKnown(await readStoredColumns(tx, asset));
       let batch: TypedBatch;
       let replaceFiles: string[] | undefined;
@@ -818,17 +818,8 @@ export async function runIngest(i: IngestInput): Promise<IngestOutcome> {
       throw trashFailed(asset, te);
     }
     fault("between_trash_and_drop", i.fault);
-    // The rows the person was told of (or, under allowShrink: true, the ones the guard counted) are the ones in the trash.
-    if (trashed?.rows !== rowsBefore) {
-      throw new CroftError("CONFIRMATION_STALE", {
-        asset,
-        message: `${asset} had ${trashed?.rows ?? "no"} rows when they went to the trash, not the ${rowsBefore} that were counted; nothing was replaced`,
-        hint: `the table changed meanwhile; run ${shrinkCommand(asset)} again to see the impact now`,
-        effect: `nothing was replaced${trashed ? `; an extra copy of the table is in the trash (${trashed.path})` : ""}`,
-        details: { asset, counted: rowsBefore, ...(trashed ? { rows: trashed.rows, trashPath: trashed.path } : {}) },
-      });
-    }
-    replaced = { rows: rowsBefore, generation, path: trashed.path };
+    // Asked again in the write: the rows the person was told of, or under `allowShrink: true` the ones the guard counted.
+    replaced = { rows: rowsBefore, generation, trash: trashed! };
     out = await write(true);
   }
   fault("after_commit_before_sqlite", i.fault);

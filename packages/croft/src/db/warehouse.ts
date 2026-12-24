@@ -35,6 +35,7 @@ import { type AccessMode, canonicalPath, connect, type LockConflict, lockConflic
 import { bookkeepingOf, seqResetSql } from "./bookkeeping.ts";
 import * as intents from "./intent.ts";
 import { FENCE_KEY, holdLease, type Lease } from "./lake-lease.ts";
+import { lostLeases } from "./lease-lost.ts";
 import { testPause } from "./test-pause.ts";
 import {
   isCommitFailure, isConflict, isConnectionError, LAKE_RETRY, type LakeConnection, lakeBackoffMs, landedTag, LakeWriteLock, newCommitTag, TX_VARIABLE, WRITER_PREFIX, writerKey, writerRecord, type Crossing,
@@ -944,9 +945,17 @@ export class DuckWarehouse implements Warehouse {
     for (const r of this.idle.splice(0)) r();
   }
 
+  /**
+   * A lake whose lease this command lost may have a statement waiting for a packet that never comes, holding DuckDB's
+   * lock: closing would block this thread for good. A lake's instance holds nothing on disk, and the process is ending.
+   */
+  private get abandoned(): boolean {
+    return this.lake !== null && lostLeases.has(this.stateDir);
+  }
+
   private closeNow(): void {
     this.closeTimer = null;
-    if (this.leases > 0 || this.opening) return;
+    if (this.leases > 0 || this.opening || this.abandoned) return;
     if (this.instance) {
       for (const c of this.conns) c.disconnectSync(); // the lock stays held while any connection is open
       this.conns.clear();
@@ -960,6 +969,7 @@ export class DuckWarehouse implements Warehouse {
   /** Close synchronously at process exit. */
   closeSyncForExit(): void {
     if (this.closeTimer) clearTimeout(this.closeTimer);
+    if (this.abandoned) return;
     for (const c of this.conns) {
       try {
         c.disconnectSync();

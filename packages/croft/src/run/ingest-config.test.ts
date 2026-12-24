@@ -6,6 +6,7 @@ import { afterAll, afterEach, beforeEach, describe, expect, test } from "bun:tes
 import { mkdirSync } from "node:fs";
 import { CroftError } from "../core/errors.ts";
 import type { Incremental, Problem, Reason, WriteMode } from "../core/types.ts";
+import { pauseHooks } from "../db/test-pause.ts";
 import { closeAllWarehouses, type DuckWarehouse, openWarehouse } from "../db/warehouse.ts";
 import { openLog } from "../history/logs.ts";
 import { getCatalog } from "../history/catalog.ts";
@@ -30,6 +31,7 @@ beforeEach(() => {
 afterEach(() => {
   delete g.__cfg_calls;
   delete g.__cfg_rows;
+  pauseHooks.clear();
 });
 afterAll(async () => {
   for (const o of opened) o.runs.close();
@@ -593,6 +595,28 @@ describe("a key conversion together with a pin on the key", () => {
     // The catalog mirror follows the table.
     expect(getCatalog(h.runs, "items")).toMatchObject({ rows: 2, write: "merge", key: ["id"] });
   });
+
+  // D215: what was counted and agreed to is what is converted; a row another program writes meanwhile stops it.
+  for (const [action, rows] of [["convert_key", ["01", "1", "2"]], ["pin_change", ["01", "2", "3"]]] as const) {
+    for (const point of ["trash", "trashed"]) {
+      test(`a row added at "${point}" after ${action} was agreed to: nothing is converted or removed`, async () => {
+        const h = harness({ "assets/items.ts": source(`  write: "append",`) });
+        g.__cfg_rows = rows.map((id) => ({ id, v: id }));
+        await ingestStep(h, await plan(h, "items"));
+        const { fn, asked } = decider("granted");
+        let ran = false;
+        pauseHooks.set(point, async (w) => {
+          await w.write("meanwhile", (tx) => tx.exec("INSERT INTO items SELECT * REPLACE ('9' AS id) FROM items LIMIT 1"), { runId: "" });
+          ran = true;
+        });
+        const e = await failure(ingestStep(h, await plan(h, "items", { key: ["id"], write: "merge", pins: { id: { type: "BIGINT" } } }), { confirmChange: fn }));
+        expect(asked[0]!.action).toBe(action);
+        expect(ran).toBe(true);
+        expect(e.code).toBe("CONFIRMATION_STALE");
+        expect(await all(h, `SELECT count(*)::INT AS n, typeof(any_value(id)) AS t FROM items`)).toEqual([{ n: 4, t: "VARCHAR" }]);
+      });
+    }
+  }
 
   test("with no collision and no NULL, a lossy key pin asks pin_change and removes nothing", async () => {
     const h = harness({ "assets/items.ts": source(`  write: "append",`) });

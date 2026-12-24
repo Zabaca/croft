@@ -1,11 +1,13 @@
 // What a command does once it has lost the lake (DESIGN.md D215): for each command that writes, at each step of it, its
 // processes are stopped as a closed laptop lid stops them, another machine loads, and they are woken. Nothing the other
 // machine wrote may be taken away or doubled, and the woken command must not take the lake a second time.
+import { Database } from "bun:sqlite";
 import { afterAll, afterEach, beforeAll, describe, expect, test } from "bun:test";
 import { existsSync, mkdirSync, readFileSync, utimesSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { type CliResult, cleanupProjects, makeProject, until } from "../run/testkit.ts";
 import { delayProxy } from "./delay-proxy-testkit.ts";
+import { findPgDump } from "./lake-backup.ts";
 import { codes, croft, frozenAt, killRunning, type Machine, machine as makeMachine, rows, run, signal, start, tree } from "./lease-machines-testkit.ts";
 import { paidApi } from "./lease-testkit.ts";
 import { lakeRigReady, type LakeRig, type RigLake, startLakeRig, useLake } from "./lake-testkit.ts";
@@ -247,6 +249,50 @@ export default ingest({
       proxy.stop();
     }, 180_000);
 
+    // The statement that never returns holds DuckDB's lock: ending must not wait on closing what it holds.
+    maybe("a step cut off in the middle of a run: it still exits 4, and does not hang on its way out", async () => {
+      const { proxy, a } = await behind("levels");
+      expect((await run(a).done).code).toBe(0);
+      api.feed("levels", { total: 6 });
+      proxy.reset();
+      expect((await run(a).done).code).toBe(0);
+      // Halfway through the round trips such a run makes.
+      const half = Math.round(proxy.trips() / 2);
+      api.feed("levels", { total: 8 });
+      proxy.reset();
+      proxy.dropAfter(half);
+      const r = await run(a).done;
+      expect(r.code, r.stdout + r.stderr).toBe(4);
+      expect(codes(r)).toContain("LAKE_LEASE_LOST");
+      proxy.stop();
+    }, 180_000);
+
+    // However it ended, what is read afterwards says the lake was lost, not only that it crashed.
+    maybe("a detached run that lost the lake says so, whether it ended itself or its keeper killed it", async () => {
+      for (const [feed, woken] of [["rain", true], ["snow", false]] as const) {
+        const { proxy, a } = await behind(feed);
+        const marker = join(a.root, "paused");
+        const started = await start({ ...a, env: { ...a.env, CROFT_TEST_PAUSE: `commit:ingest ${feed}`, CROFT_TEST_PAUSED: marker } }, "run", "--follow", "1s").done;
+        // Off a terminal a run goes on by itself; this one is followed for a second.
+        expect(started.code, started.stdout + started.stderr).toBe(6);
+        const id = String(started.json!.data.runId);
+        await until(() => existsSync(marker), 60_000);
+        const db = new Database(join(a.root, ".croft", "runs.sqlite"), { readonly: true });
+        const runner = db.query<{ pid: number }, [string]>("SELECT pid FROM runs WHERE id = ?").get(id)!.pid;
+        db.close();
+        proxy.drop();
+        // Woken, it ends by itself; left stopped, only its keeper can end it.
+        if (woken) for (const p of tree(runner)) signal(p, "SIGCONT");
+        // Gone, or a zombie nothing has reaped: either way it runs no more.
+        await until(() => ["", "Z"].includes(Bun.spawnSync(["ps", "-o", "state=", "-p", String(runner)]).stdout.toString().trim().slice(0, 1)), 60_000);
+        proxy.stop();
+        const r = await start(a, "wait", id, "--timeout", "60s").done;
+        expect(codes(r), r.stdout + r.stderr).toContain("LAKE_LEASE_LOST");
+        expect(codes(r)).not.toContain("RUN_CRASHED");
+        expect(r.code).toBe(4);
+      }
+    }, 240_000);
+
     maybe("one too stuck to answer at all is killed by its keeper", async () => {
       const { proxy, a } = await behind("gauges");
       const marker = join(a.root, "paused");
@@ -267,6 +313,27 @@ export default ingest({
       expect(r.code, r.stdout + r.stderr).not.toBe(0);
       expect(codes(r)).toContain("LAKE_LEASE_LOST");
       expect(await rows(b, "cycles")).toEqual([9, 9]);
+    }, 180_000);
+  });
+
+  describe("croft backup", () => {
+    const havePg = findPgDump(process.env) !== null;
+    // Its mark in the lease table is lost while it copies (a cut of the network, a row removed): it is never killed.
+    (ready.ready && havePg ? test : test.skip)("a backup that lost its mark ends by itself, and is not killed", async () => {
+      const lake = await rig.lake();
+      api.feed("logs", { total: 4 });
+      const a = machine(lake, "a", "logs");
+      expect((await run(a).done).code).toBe(0);
+      const marker = join(a.root, "paused");
+      // 1 s to end by itself for a command that lost the writer's lease, and twice that until its keeper ends it.
+      const cmd = start({ ...a, env: { ...a.env, CROFT_TEST_PAUSE: "copy", CROFT_TEST_PAUSED: marker, CROFT_TEST_WOKEN_MS: "0", CROFT_TEST_LEASE: `${TIMES},1000` } }, "backup");
+      await until(() => existsSync(marker), 60_000);
+      await rig.pg.sql("DELETE FROM public.croft_lease WHERE name LIKE 'backup:%'", lake.db);
+      // timing-gap: past the 2 s after which a keeper that had found the row gone would have killed the backup
+      await Bun.sleep(3_500);
+      for (const p of tree(cmd.pid)) signal(p, "SIGCONT");
+      const r = await cmd.done;
+      expect(r.code, r.stdout + r.stderr).toBe(0);
     }, 180_000);
   });
 

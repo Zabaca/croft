@@ -42,6 +42,10 @@ export const PROCESS_RECORD = "_process.json";
 /** The problem of a detached child that refused to start (it never created its run record). */
 export const NOT_STARTED_RECORD = "_not_started.json";
 
+/** Why a run that stopped with no result of its own did: it had lost the lake (D215). Written by the run as it lost it,
+ *  or by its keeper before ending it. */
+export const LAKE_LOST_RECORD = "_lake_lost.json";
+
 export function processLogPath(stateDir: string, runId: string): string {
   return join(logDir(stateDir, runId), PROCESS_LOG);
 }
