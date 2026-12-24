@@ -8,15 +8,19 @@
 // version. Every write to a lake, `_croft`'s included, is a snapshot.
 import { readFileSync } from "node:fs";
 import { isIP } from "node:net";
+import { join } from "node:path";
 import { CroftError } from "../core/errors.ts";
 import { catalogTls } from "../db/catalog-tls.ts";
 import { CROFT_VERSION } from "../db/state.ts";
 import type { ProjectEnv } from "../project/env.ts";
 import { type CatalogSslMode, lakeSecretNames } from "../project/lake-config.ts";
 import type { Project } from "../project/root.ts";
+import type { Answer, Ask } from "./lake-ask.ts";
 
 /** How long a command that only reads waits for the lake's Postgres, in all. PGCONNECT_TIMEOUT, when lower, counts. */
 export const PROBE_TIMEOUT_MS = 5000;
+/** What the asking process (lake-ask.ts) gets beyond that to start and to answer, before it is killed. */
+const START_MS = 3000;
 
 export type Probe =
   | { kind: "mark"; mark: string }
@@ -42,44 +46,49 @@ export async function probeLake(project: Project, env: ProjectEnv, access: "read
   const password = env.secret(login.passwordSecret, lakeSecretNames(lake));
   const tls = catalogTls(lake.catalog, project.root, { stateDir: project.paths.stateDir, env: { SSL_CERT_FILE: env.lookup("SSL_CERT_FILE")?.value } });
   const timeoutMs = probeTimeoutMs(env.lookup("PGCONNECT_TIMEOUT")?.value);
-  const deadline = Date.now() + timeoutMs;
   const address = `${isIP(host) === 6 ? `[${host}]` : host}:${port}/${encodeURIComponent(database)}`;
   const url = (mode: CatalogSslMode) => `postgres://${encodeURIComponent(login.user)}:${encodeURIComponent(password)}@${address}?sslmode=${mode}`;
   // Bun's client waits for ever with `prefer` on a server with no TLS, so what libpq does itself is done here.
   const modes: CatalogSslMode[] = tls.sslMode === "prefer" ? ["require", "disable"] : [tls.sslMode];
-  const checked = tls.sslRootCert
-    ? { tls: { ca: readFileSync(tls.sslRootCert, "utf8"), rejectUnauthorized: true, ...(isIP(host) ? {} : { serverName: host }) } }
-    : {};
-  for (const mode of modes) {
-    const sql = new Bun.SQL({ url: url(mode), ...checked, max: 1, connectionTimeout: Math.max(1, Math.ceil((deadline - Date.now()) / 1000)) });
-    let timer: ReturnType<typeof setTimeout> | undefined;
-    try {
-      const late = new Promise<never>((_, reject) => {
-        timer = setTimeout(() => reject(Object.assign(new Error("no answer"), { code: "ERR_POSTGRES_CONNECTION_TIMEOUT" })), Math.max(1, deadline - Date.now()));
-      });
-      const rows = (await Promise.race([sql.unsafe(QUERY), late])) as { db: string; tbl: string; id: string; at: string }[];
-      const row = rows[0];
-      return row ? { kind: "mark", mark: JSON.stringify([CROFT_VERSION, host, port, database, row.db, row.tbl, row.id, row.at]) } : { kind: "unknown" };
-    } catch (e) {
-      const code = (e as { code?: unknown } | null)?.code;
-      if (code === "ERR_POSTGRES_TLS_NOT_AVAILABLE" && mode !== modes[modes.length - 1]) continue;
-      if (typeof code !== "string" || !UNANSWERED.has(code)) return { kind: "unknown" };
-      return {
-        kind: "unreached",
-        error: new CroftError("LAKE_ATTACH_FAILED", {
-          message: `croft could not reach the lake's catalog at ${host}:${port}/${database} within ${Math.ceil(timeoutMs / 1000)} s`,
-          hint: "check that this machine can reach the lake's Postgres (network, VPN, firewall) and that it offers TLS as lake.catalog.sslMode asks, then run the command again",
-          retryable: true,
-          details: { database: project.databaseLabel, unreached: true },
-        }),
-      };
-    } finally {
-      clearTimeout(timer);
-      // Not waited for: a connection that was never made can take its own time to give up.
-      void sql.close({ timeout: 0 }).catch(() => {});
-    }
+  const answer = await ask({
+    urls: modes.map(url), query: QUERY, timeoutMs,
+    ...(tls.sslRootCert ? { tls: { ca: readFileSync(tls.sslRootCert, "utf8"), rejectUnauthorized: true, ...(isIP(host) ? {} : { serverName: host }) } } : {}),
+  });
+  if ("rows" in answer) {
+    const row = (answer.rows as { db: string; tbl: string; id: string; at: string }[])[0];
+    return row ? { kind: "mark", mark: JSON.stringify([CROFT_VERSION, host, port, database, row.db, row.tbl, row.id, row.at]) } : { kind: "unknown" };
   }
-  return { kind: "unknown" };
+  if (answer.code === null || !UNANSWERED.has(answer.code)) return { kind: "unknown" };
+  return {
+    kind: "unreached",
+    error: new CroftError("LAKE_ATTACH_FAILED", {
+      message: `croft could not reach the lake's catalog at ${host}:${port}/${database} within ${Math.ceil(timeoutMs / 1000)} s`,
+      hint: "check that this machine can reach the lake's Postgres (network, VPN, firewall) and that it offers TLS as lake.catalog.sslMode asks, then run the command again",
+      retryable: true,
+      details: { database: project.databaseLabel, unreached: true },
+    }),
+  };
+}
+
+/** Ask in a process of its own (lake-ask.ts says why). One that says nothing in time is killed: nothing answered. */
+async function ask(question: Ask): Promise<Answer> {
+  // In croft's own folder, so that no bunfig.toml of the project is read.
+  const child = Bun.spawn([process.execPath, "--no-env-file", join(import.meta.dir, "lake-ask.ts")], {
+    cwd: import.meta.dir, stdin: Buffer.from(JSON.stringify(question)), stdout: "pipe", stderr: "ignore",
+  });
+  let killed = false;
+  const timer = setTimeout(() => {
+    killed = true;
+    child.kill("SIGKILL");
+  }, question.timeoutMs + START_MS);
+  try {
+    const said = await new Response(child.stdout).text();
+    await child.exited;
+    if (said) return JSON.parse(said) as Answer;
+    return { code: killed ? "ERR_POSTGRES_CONNECTION_TIMEOUT" : null };
+  } finally {
+    clearTimeout(timer);
+  }
 }
 
 function probeTimeoutMs(set: string | undefined): number {

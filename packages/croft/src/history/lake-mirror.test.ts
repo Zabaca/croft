@@ -7,6 +7,7 @@ import { cpSync, existsSync, readFileSync, rmSync } from "node:fs";
 import { join } from "node:path";
 import { cli, cleanup, makeProject, type CliResult, writeFiles } from "../cli/commands/inspect-testkit.ts";
 import { delayProxy } from "../db/delay-proxy-testkit.ts";
+import { droppingPort } from "../db/dropping-port-testkit.ts";
 import { lakeRigReady, type LakeRig, READER_LOGIN, type RigLake, startLakeRig, useLake, WRITER_LOGIN } from "../db/lake-testkit.ts";
 import { closeAllWarehouses } from "../db/warehouse.ts";
 import { PARTIAL_COMMIT } from "../load/partial.ts";
@@ -465,24 +466,71 @@ describe("a lake project on a machine that starts empty", () => {
     expect((await assets(b)).get("items")!.rows).toBe(12);
   }, 180_000);
 
-  maybe("the scheduler's tick and nothing else fills the copy it judges staleness from", async () => {
+  maybe("the scheduler's tick asks the lake when it has something to start, or once an hour: not every minute", async () => {
     const lake = await rig.lake();
     const a = machine(lake, "machine-a");
     await run(a);
+    // The scheduler runs on the machine a person has run these assets on; the other one loads.
     const b = machine(lake, "machine-b", a);
-    await assets(b);
-    writeFiles(a.root, { "files/count.txt": "12" });
-    await run(a, "items", "--only");
-    const runs = RunsDb.open(b.stateDir);
-    runs.setSetting("scheduling", { state: "on", via: "serve" });
-    runs.close();
-    const env = { ...process.env, ...b.env };
-    const project = loadProject({ root: b.root, env });
-    await projectTick({ project, env, now: new Date(), spawn: async () => {} });
-    const after = RunsDb.open(b.stateDir);
-    expect(after.catalogGet<{ rows: number }>("items")!.value.rows).toBe(12);
-    after.close();
-  }, 180_000);
+    const inRuns = <T,>(f: (runs: RunsDb) => T): T => {
+      const runs = RunsDb.open(a.stateDir);
+      try {
+        return f(runs);
+      } finally {
+        runs.close();
+      }
+    };
+    inRuns((runs) => runs.setSetting("scheduling", { state: "on", via: "serve" }));
+    const env = { ...process.env, ...a.env };
+    const project = loadProject({ root: a.root, env });
+    const tick = async () => {
+      const started: string[] = [];
+      await projectTick({ project, env, now: new Date(), spawn: async (s) => { started.push(...s.assets); }, maintain: async () => {} });
+      return started.sort();
+    };
+    const items = () => inRuns((runs) => runs.catalogGet<{ rows: number }>("items")!.value.rows);
+    const load = async (count: number) => {
+      writeFiles(b.root, { "files/count.txt": String(count) });
+      await run(b, "items", "--only");
+    };
+
+    // Nothing to start here and the lake read a moment ago: it is not asked, so the load elsewhere is not seen yet.
+    await load(6);
+    expect([await tick(), items()]).toEqual([[], 4]);
+
+    // This machine knows the transforms to be stale, and the other has built them since: it asks before it starts.
+    expect((await assets(a)).get("item_totals")!.stale).toBe(true);
+    await run(b);
+    expect(await tick()).toEqual([]);
+
+    // An hour on, a tick with nothing to start reads the lake, and starts what a load elsewhere made stale.
+    await load(8);
+    expect([await tick(), items()]).toEqual([[], 6]);
+    inRuns((runs) => runs.setSetting("lake.filled", { ...runs.getSetting<object>("lake.filled"), at: new Date(Date.now() - 2 * 3600_000).toISOString() }));
+    expect([await tick(), items()]).toEqual([["item_labels", "item_totals"], 8]);
+  }, 240_000);
+
+  // Real processes: what is asserted is that each one ends, so a hang is caught by the test's own time limit.
+  maybe("ends when the catalog's address drops its packets: status, a dry run and an unattended run do not stay up", async () => {
+    const hole = await droppingPort();
+    try {
+      const m = machine(through(await rig.lake(), hole.port), "machine-a");
+      const env = { PATH: process.env.PATH!, HOME: process.env.HOME!, ...m.env, PGCONNECT_TIMEOUT: "2" };
+      const ended = async (...argv: string[]) => {
+        const child = Bun.spawn([process.execPath, "--no-env-file", join(import.meta.dir, "../../bin/croft.mjs"), ...argv, "--json"],
+          { cwd: m.root, env, stdout: "pipe", stderr: "ignore" });
+        const [out, exit] = await Promise.all([new Response(child.stdout).text(), child.exited]);
+        return { exit, codes: (JSON.parse(out).problems as { code: string }[]).map((p) => p.code) };
+      };
+      expect(await ended("status")).toMatchObject({ exit: 0, codes: ["LAKE_ATTACH_FAILED"] });
+      expect(await ended("run", "--dry-run")).toMatchObject({ exit: 2, codes: ["LAKE_UNREAD"] });
+      const unattended = await ended("run", "--unattended", "--no-wait");
+      expect(unattended.exit).not.toBe(0);
+      expect(unattended.codes).toContain("LAKE_ATTACH_FAILED");
+    } finally {
+      hole.stop();
+    }
+  }, 120_000);
 
   // Last: the bucket stays off.
   maybe("needs Postgres alone to start, plan and show: the bucket is off, and no _croft table has a file there", async () => {

@@ -30,7 +30,7 @@ import { currentIdentity, type ProcessIdentity, recordAlive } from "../core/proc
 import type { Problem, Warehouse } from "../core/types.ts";
 import { intentDir } from "../db/intent.ts";
 import type { DuckWarehouse } from "../db/warehouse.ts";
-import { fillMirror, type MirrorFill } from "../history/lake-mirror.ts";
+import { fillMirror, readWithin, type MirrorFill } from "../history/lake-mirror.ts";
 import { newRunId, RunsDb } from "../history/runs-db.ts";
 import { ProjectEnv } from "../project/env.ts";
 import { lakeSecretNames } from "../project/lake-config.ts";
@@ -104,6 +104,9 @@ export interface TickOutcome {
   problems: Problem[];
 }
 
+/** How old a lake project's copy may get before a tick with nothing to start reads the lake anyway. */
+export const LAKE_TICK_EVERY_MS = 60 * 60_000;
+
 /** One project tick (see the top of this file). Throws only for problems before it could start (runs.sqlite). */
 export async function projectTick(i: TickInput): Promise<TickOutcome> {
   const t0 = performance.now();
@@ -127,12 +130,19 @@ export async function projectTick(i: TickInput): Promise<TickOutcome> {
       runs.heartbeat(heartbeatAt);
       const notify = i.notify ?? notifyScheduledFailure;
       const problems: Problem[] = [...await reconcileTick(project, runs, notify)];
-      // A lake project: what another machine loaded makes a transform stale here too.
-      const memory = await fillUnattended(project, runs, i.env);
-      if (memory.problem) problems.push(memory.problem);
-      const work = await dueWork({
+      const look = () => dueWork({
         project, runs, now, store: true, alive, ...(i.resolve ? { resolve: i.resolve } : {}), ...(i.fires ? { fires: i.fires } : {}),
       });
+      let work = await look();
+      // A lake project: what another machine loaded makes a transform stale here too, and what it built need not be
+      // built again. The lake is asked when there is something to start, and otherwise once an hour where there is a
+      // transform that could have become stale: not at every tick, so a catalog that sleeps while idle can.
+      if (project.config.lake
+        && (work.groups.length > 0 || (work.views.some((v) => v.kind !== "ingest") && !readWithin(stateDir, LAKE_TICK_EVERY_MS)))) {
+        const memory = await fillUnattended(project, runs, i.env);
+        if (memory.problem) problems.push(memory.problem);
+        if (memory.filled) work = await look();
+      }
       problems.push(...work.problems);
       // The runs earlier ticks started that ended: the fires they did not attempt stay due, and a run whose child
       // never recorded it is notified here (nothing else knows of it).

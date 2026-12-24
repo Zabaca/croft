@@ -111,6 +111,12 @@ function mirrorNow(stateDir: string): Before {
   }
 }
 
+/** Whether the mirror was filled from the lake, or found current, less than `ms` ago. */
+export function readWithin(stateDir: string, ms: number): boolean {
+  const at = mirrorNow(stateDir).filled?.at;
+  return at !== undefined && Date.now() - Date.parse(at) < ms;
+}
+
 /** Nothing was written since the last fill: the mirror is as current now. */
 function noteFilled(stateDir: string, mark: string): void {
   const db = RunsDb.open(stateDir);

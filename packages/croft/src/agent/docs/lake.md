@@ -116,6 +116,10 @@ run`, `run --dry-run`, `status`, `context`, `describe`, `validate`, `new`, the s
 there, so a machine with an empty `.croft/` folder builds nothing that is built, and continues every cursor. Only the
 catalog is asked, not the bucket, and only its newest snapshot when nothing was written since the machine last read it.
 
+The scheduler does not ask at every tick, so that a catalog that sleeps while idle can: it asks before it starts
+something, and otherwise once an hour in a project with a transform. What another machine loaded reaches it at its next
+start or within the hour. `croft serve` asks when `/status` is requested, at most once a minute.
+
 Run history stays on the machine that ran: `croft logs`, a run's duration, the scheduler's approvals and state, and the
 trash. So `croft status` shows a write this machine's run history does not have (another machine made it, or `.croft/`
 is new) as `2 h ago, elsewhere`, with no run id.
