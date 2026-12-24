@@ -722,10 +722,12 @@ export default ingest({ secrets: [KEY], async *rows() { yield [{ id: 1 }]; } });
     });
   });
 
-  test("a constant under a quoted key is found too", async () => {
+  test("a constant under a quoted or computed key is found too", async () => {
     await withReal("CROFT_KIT_QUOTED", async () => {
-      const { v, saw } = await run({ "assets/a.ts": asset(`const KEY = "CROFT_KIT_QUOTED";`).replace("secrets: [KEY]", `"secrets": [KEY]`) }, { CROFT_KIT_QUOTED: "test" });
-      expect([v, saw.includes("real")]).toEqual(["test", false]);
+      for (const key of [`"secrets"`, `'secrets'`, `["secrets"]`]) {
+        const { v, saw } = await run({ "assets/a.ts": asset(`const KEY = "CROFT_KIT_QUOTED";`).replace("secrets: [KEY]", `${key}: [KEY]`) }, { CROFT_KIT_QUOTED: "test" });
+        expect([key, v, saw.includes("real")]).toEqual([key, "test", false]);
+      }
     });
   });
 

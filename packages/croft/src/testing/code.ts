@@ -134,8 +134,7 @@ const SPELLED = /(["'`])([A-Za-z_][\w.-]*)\1/g;
 export const spelledIn = (files: readonly string[]): string[] =>
   [...new Set(files.flatMap((f) => [...readFileSync(f, "utf8").matchAll(SPELLED)].map((m) => m[2]!)))];
 
-/** The code of a file without its comments and types, and with `"secrets":` written as `secrets:`; the file as it is
- *  where it does not parse. */
+/** The code of a file without its comments and types; the file as it is where it does not parse. */
 function bare(file: string): string {
   const source = readFileSync(file, "utf8");
   try {
@@ -146,9 +145,9 @@ function bare(file: string): string {
 }
 
 /** A `secrets` list of plain strings, whose names are read off the text. */
-const PLAIN_SECRETS = /\bsecrets\s*:\s*\[\s*(?:(["'`])[A-Za-z_][\w.-]*\1\s*,?\s*)*\](?=\s*[,}])/g;
+const PLAIN_SECRETS = /\bsecrets["']?\s*:\s*\[\s*(?:(["'`])[A-Za-z_][\w.-]*\1\s*,?\s*)*\](?=\s*[,}])/g;
 /** Any other place a spec's `secrets` could be set from: `secrets: KEYS`, `[KEY]`, `{ secrets }`, `.secrets =`. */
-const OTHER_SECRETS = /\bsecrets\b(?:["'`]\])?\s*[:,}=]/;
+const OTHER_SECRETS = /\bsecrets\b["'`]?\]?\s*[:,}=]/;
 
 /** Those of `names` that the environment has a value under. */
 export const inEnvironment = (names: readonly string[]): string[] => names.filter((name) => process.env[name] !== undefined);
