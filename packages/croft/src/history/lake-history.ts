@@ -8,7 +8,7 @@
 import { randomUUID } from "node:crypto";
 import { existsSync, mkdirSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
-import { bookkeepingOf, stateObjects } from "../db/bookkeeping.ts";
+import { bookkeepingOf, inliningLimit, inLake, stateObjects } from "../db/bookkeeping.ts";
 import { METADATA_ALIAS } from "../db/lake-alias.ts";
 import { believable, isAhead, mergeClock, readState, sharedClock, type SharedClock, writeState } from "../db/lake-maintenance-state.ts";
 import { ensureState, hasState } from "../db/state.ts";
@@ -224,36 +224,62 @@ export async function ensureHistory(tx: Sql): Promise<void> {
 /** What a run says of itself once it has ended: nothing made up later replaces it. */
 const ENDED: readonly string[] = ["succeeded", "failed", "interrupted"];
 
+/** `$1, $2, …` for `n` values, from the one after `from`. */
+const marks = (n: number, from = 0): string => Array.from({ length: n }, (_, i) => `$${from + i + 1}`).join(", ");
+
+/**
+ * Insert rows in as few statements as leave them in the catalog: a statement of more rows than the lake inlines writes
+ * them as a file of the bucket. With one row there is nothing to ask.
+ */
+async function insert(tx: Sql, table: string, columns: readonly string[], rows: readonly unknown[][]): Promise<void> {
+  // One statement where there is nothing to inline: one row, a file warehouse, or a lake that inlines none.
+  const per = (rows.length > 1 && await inLake(tx) && await inliningLimit(tx)) || rows.length;
+  for (let at = 0; at < rows.length; at += per) {
+    const chunk = rows.slice(at, at + per);
+    const values = chunk.map((row, r) => `(${row.map((_, c) => {
+      const mark = `$${r * columns.length + c + 1}`;
+      return columns[c] === "TIMESTAMPTZ" ? `CAST(${mark} AS TIMESTAMPTZ)` : mark;
+    }).join(", ")})`);
+    await tx.exec(`INSERT INTO _croft.${table} VALUES ${values.join(", ")}`, chunk.flat());
+  }
+}
+
+const HISTORY_COLUMNS = ["VARCHAR", "VARCHAR", "VARCHAR", "TIMESTAMPTZ", "VARCHAR"];
+const CONFIRMATION_COLUMNS = Array.from({ length: 7 }, () => "VARCHAR");
+
+const historyRow = ({ rev, record: { run } }: { rev: string; record: LakeRun }, record: string): unknown[] =>
+  [run.id, rev, run.job ?? null, run.finishedAt ?? run.startedAt, record];
+
 /**
  * Put run records into the lake (ensureHistory first), each in place of the one of its id; with `onlyNew`, only where
- * there is none. A crash, found by a machine that runs again after its record had landed, replaces no record of an end. Safe to repeat, and no run has to be ending: records made any other way go in here too.
+ * there is none. A crash, found by a machine that runs again after its record had landed, replaces no record of an end.
+ * Safe to repeat, and no run has to be ending: records made any other way go in here too.
  */
 export async function putRuns(tx: Sql, records: readonly { rev: string; record: LakeRun }[], o: { onlyNew?: boolean } = {}): Promise<void> {
   if (!records.length) return;
+  const ids = records.map((r) => r.record.run.id);
   const there = new Map((await tx.all<{ run_id: string; record: string }>(
-    `SELECT run_id, record FROM _croft.history WHERE run_id IN (${records.map((_, i) => `$${i + 1}`).join(", ")})`,
-    records.map((r) => r.record.run.id))).map((r) => [r.run_id, (JSON.parse(r.record) as LakeRun).run.status]));
-  for (const { rev, record } of records) {
-    const { run } = record;
-    if (there.has(run.id)) {
-      if (o.onlyNew || (run.status === "crashed" && ENDED.includes(there.get(run.id)!))) continue;
-      await tx.exec(`DELETE FROM _croft.history WHERE run_id = $1`, [run.id]);
-    }
-    await tx.exec(`INSERT INTO _croft.history VALUES ($1, $2, $3, CAST($4 AS TIMESTAMPTZ), $5)`,
-      [run.id, rev, run.job ?? null, run.finishedAt ?? run.startedAt, JSON.stringify(record)]);
-  }
+    `SELECT run_id, record FROM _croft.history WHERE run_id IN (${marks(ids.length)})`, ids))
+    .map((r) => [r.run_id, (JSON.parse(r.record) as LakeRun).run.status]));
+  const put = records.filter(({ record: { run } }) => !there.has(run.id) || !(o.onlyNew || (run.status === "crashed" && ENDED.includes(there.get(run.id)!))));
+  const replaced = put.map((r) => r.record.run.id).filter((id) => there.has(id));
+  if (replaced.length) await tx.exec(`DELETE FROM _croft.history WHERE run_id IN (${marks(replaced.length)})`, replaced);
+  await insert(tx, "history", HISTORY_COLUMNS, put.map((r) => historyRow(r, JSON.stringify(r.record))));
 }
 
 /** A token spent in the lake stays spent, whatever this machine knew of it. */
 export async function putConfirmations(tx: Sql, tokens: readonly StoredConfirmation[], now: Date, postgres = false): Promise<void> {
-  for (const t of tokens) {
-    const [there] = await tx.all<{ used_at: string | null; impact_hash: string }>(`SELECT used_at, impact_hash FROM _croft.confirmations WHERE token = $1`, [t.token]);
-    if (there) await tx.exec(`DELETE FROM _croft.confirmations WHERE token = $1`, [t.token]);
-    const spent = there?.used_at ? there : t;
-    await tx.exec(`INSERT INTO _croft.confirmations VALUES ($1, $2, $3, $4, $5, $6, $7)`,
-      [t.token, t.command, t.impact, spent.impact_hash, t.created_at, t.expires_at, spent.used_at]);
-  }
-  if (tokens.length) await tx.exec(`DELETE FROM _croft.confirmations WHERE expires_at < $1`, [new Date((await lakeNow(tx, now, postgres)).getTime() - DAY_MS).toISOString()]);
+  if (!tokens.length) return;
+  const names = tokens.map((t) => t.token);
+  const there = new Map((await tx.all<{ token: string; used_at: string | null; impact_hash: string }>(
+    `SELECT token, used_at, impact_hash FROM _croft.confirmations WHERE token IN (${marks(names.length)})`, names)).map((r) => [r.token, r]));
+  if (there.size) await tx.exec(`DELETE FROM _croft.confirmations WHERE token IN (${marks(there.size)})`, [...there.keys()]);
+  await insert(tx, "confirmations", CONFIRMATION_COLUMNS, tokens.map((t) => {
+    const was = there.get(t.token);
+    const spent = was?.used_at ? was : t;
+    return [t.token, t.command, t.impact, spent.impact_hash, t.created_at, t.expires_at, spent.used_at];
+  }));
+  await tx.exec(`DELETE FROM _croft.confirmations WHERE expires_at < $1`, [new Date((await lakeNow(tx, now, postgres)).getTime() - DAY_MS).toISOString()]);
 }
 
 const sameClock = (a: SharedClock, b: SharedClock): boolean =>
@@ -388,7 +414,10 @@ export async function renameHistory(tx: Sql, from: string, to: string): Promise<
     }
     return { rev: randomUUID(), record };
   });
-  for (let at = 0; at < changed.length; at += 200) await putRuns(tx, changed.slice(at, at + 200));
+  if (!changed.length) return;
+  // All at once: a history of thousands of runs, one statement each, held the lake for a quarter of an hour.
+  await tx.exec(`DELETE FROM _croft.history WHERE contains(record, $1)`, [JSON.stringify(from)]);
+  await insert(tx, "history", HISTORY_COLUMNS, changed.map((r) => historyRow(r, JSON.stringify(r.record))));
 }
 
 /** Drop the records past what is kept (the maintenance pass's first step). */
