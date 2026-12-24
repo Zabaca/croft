@@ -162,6 +162,29 @@ jobs:
           CROFT_EXTENSION_DIR: ${{ runner.temp }}/croft-extensions
         run: bun scripts/smoke.ts
 
+  # What Bun has changed between versions is also tested on the newest Bun croft is tested on, BUN_TESTED (DESIGN.md D217): the test kit, which
+  # runs under a project's own `bun test` and reaches into the environment object and node:http, and the names Bun's Postgres client gives a
+  # failed connection. The smoke of `latest` runs neither. A job of its own, so the suite takes no longer.
+  test-bun:
+    name: ubuntu-24.04 · bun 1.4.5 · what Bun versions change
+    needs: changes
+    if: needs.changes.outputs.croft == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: "1.4.5"
+      - name: git identity
+        run: git config --global user.email ci@zabaca.com && git config --global user.name "croft ci"
+      - run: bun install --frozen-lockfile
+      - name: test
+        working-directory: packages/croft
+        env:
+          CROFT_CI: "1"
+        run: bun test --timeout 60000 src/testing src/history/lake-mark.test.ts
+
   # The suite with croft's bookkeeping kept as a lake keeps it, an append-only log on a plain DuckDB file (DESIGN.md D132): no Postgres for
   # the lake, no lake. A job of its own, beside the others, so neither run lengthens the other. One platform is enough, since the log is
   # the same everywhere. On a pull request only the test files that touch the bookkeeping run (scripts/bookkeeping-tests.ts: chosen by what

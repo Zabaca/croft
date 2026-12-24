@@ -111,6 +111,7 @@ export const CODES = {
   REQUIRES_HUMAN: { category: "safety", severity: "error", exit: 5 },
   BUN_TOO_OLD: { category: "environment", severity: "error", exit: 2 },
   NEEDS_BUN: { category: "environment", severity: "error", exit: 2 },
+  BUN_UNSUPPORTED: { category: "environment", severity: "error", exit: 2 },
   DUCKDB_BINDING_MISSING: { category: "environment", severity: "error", exit: 2 },
   DUCKDB_BINDING_LOAD: { category: "environment", severity: "error", exit: 2 },
   DB_NEWER_FORMAT: { category: "environment", severity: "error", exit: 2 },

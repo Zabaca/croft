@@ -112,6 +112,16 @@ A failed blocking check is in `checks()`, its rows are still readable, and what 
 `rows()` of it throws. A failed `min_rows` keeps nothing back. Everything else that would fail a run makes
 build() reject, with croft's error code first in the message (`UNKNOWN_COLUMN: ...`).
 
+## Which Bun
+
+| Bun | croft 0.6.0 | croft 0.7.0 and later |
+|---|---|---|
+| 1.3.14 | works | works |
+| 1.4.0 and later | fails: a build of a project with a secret or a .env value ends with "'process.env' does not accept an accessor" | works (tested on 1.4.1 to 1.5.0) |
+
+On 1.3.14, `bun test` over a croft project has been seen to end inside Bun (SIGTRAP) in some runs, roughly 4 of 10
+for one project; it was not seen on 1.4.5.
+
 ## No request leaves
 
 ctx.http and fetch go to `http`. A request it does not answer fails the build, even where the code catches the
@@ -125,6 +135,9 @@ Asset code also gets no real key from the environment, although `bun test` loads
 project's assets declare, and every name in the .env files of the project and of the folder bun was started in,
 read as unset in `process.env` and `Bun.env` unless the test passes them in `secrets`. (TZ, NODE_ENV, PATH and
 HOME are left as they are.) Your test's own code, outside build(), reads and requests as it always does.
+On Bun 1.4, `Bun.env`, `import.meta.env` and a `process.env` you kept in a variable read those names, but listing
+them (a spread, `Object.keys`) leaves the names out and `delete` through them does not remove one, in your tests too
+once a build has run: list and delete through `process.env`.
 
 These routes stay open:
 

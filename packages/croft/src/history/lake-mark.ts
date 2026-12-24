@@ -29,8 +29,9 @@ export type Probe =
   /** It answered, and there is no mark to read (no lake yet, a login or a certificate refused): the attach says what. */
   | { kind: "unknown" };
 
-/** No answer: the connection was not made, or nothing came back on it. */
-const UNANSWERED = new Set(["ERR_POSTGRES_CONNECTION_TIMEOUT", "ERR_POSTGRES_CONNECTION_CLOSED"]);
+/** No answer: the connection was not made, or nothing came back on it. Bun 1.4 says REFUSED where 1.3.14 said CLOSED
+ *  for a port that refuses and a host with no address. */
+const UNANSWERED = new Set(["ERR_POSTGRES_CONNECTION_TIMEOUT", "ERR_POSTGRES_CONNECTION_CLOSED", "ERR_POSTGRES_CONNECTION_REFUSED"]);
 
 const QUERY = `SELECT (SELECT oid::text FROM pg_database WHERE datname = current_database()) AS db,
   'public.ducklake_snapshot'::regclass::oid::text AS tbl, snapshot_id::text AS id, extract(epoch FROM snapshot_time)::text AS at

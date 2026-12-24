@@ -210,6 +210,7 @@ export async function runDoctor(cwd: string, d: DoctorDeps): Promise<{ data: Doc
 
   // Environment
   checkBun(r, d);
+  if (root) checkBunForTests(r, d);
   checkCroft(r, d, root);
   const probe = d.probeDuckdb(d.croftRoot);
   checkDuckdb(r, d, probe, root);
@@ -295,6 +296,14 @@ function checkBun(r: Report, d: DoctorDeps): void {
   } else {
     r.add("environment", "bun", "ok", `bun ${d.bunVersion} (${where}), needs >= ${BUN_FLOOR}`);
   }
+}
+
+/** Bun 1.3 is one croft works on whose `bun test` has been seen to end with SIGTRAP in some runs of a project's
+ *  tests: said as information, since nothing croft does of its own fails there. */
+function checkBunForTests(r: Report, d: DoctorDeps): void {
+  if (!versionAtLeast(d.bunVersion, BUN_FLOOR) || versionAtLeast(d.bunVersion, "1.4.0")) return;
+  r.add("environment", "bun-tests", "info", `bun test on Bun ${d.bunVersion} has been seen to end inside Bun (SIGTRAP) in some runs of a project's tests; if yours does, use Bun ${BUN_TESTED}`,
+    undefined, { bun: d.bunVersion, tested: BUN_TESTED });
 }
 
 function checkCroft(r: Report, d: DoctorDeps, root: string | null): void {
