@@ -210,8 +210,11 @@ export class Confirmations {
        VALUES (?, ?, ?, ?, ?, ?, ?, 1) ON CONFLICT (token) DO UPDATE SET used_at = excluded.used_at, impact_hash = excluded.impact_hash, lake = 1
        WHERE confirmations.used_at IS NULL AND excluded.used_at IS NOT NULL`);
     const forgotten = new Date(this.db.now().getTime() - KEEP_MS).toISOString();
+    // No token lasts longer than one made now, whatever the clock of the machine that made it said.
+    const latest = new Date(this.db.now().getTime() + CONFIRMATION_TTL_MS).toISOString();
     for (const r of rows) {
-      if (r.expires_at >= forgotten) insert.run(r.token, r.command, r.impact, r.impact_hash, r.created_at, r.expires_at, r.used_at);
+      const expires = r.expires_at < latest ? r.expires_at : latest;
+      if (expires >= forgotten) insert.run(r.token, r.command, r.impact, r.impact_hash, r.created_at, expires, r.used_at);
     }
   }
 

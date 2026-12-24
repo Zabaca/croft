@@ -9,7 +9,8 @@ import { randomUUID } from "node:crypto";
 import { existsSync, mkdirSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { bookkeepingOf, stateObjects } from "../db/bookkeeping.ts";
-import { mergeClock, readState, sharedClock, type SharedClock, writeState } from "../db/lake-maintenance-state.ts";
+import { METADATA_ALIAS } from "../db/lake-alias.ts";
+import { believable, isAhead, mergeClock, readState, sharedClock, type SharedClock, writeState } from "../db/lake-maintenance-state.ts";
 import { ensureState, hasState } from "../db/state.ts";
 import type { DeadHolder } from "../db/lake-lease.ts";
 import type { DuckWarehouse } from "../db/warehouse.ts";
@@ -95,7 +96,7 @@ export async function sendHistory(o: SendOptions): Promise<() => void> {
         await ensureHistory(tx);
         await putRuns(tx, records);
         await putRuns(tx, dead.map((d) => ({ rev: randomUUID(), record: unrecorded(d, o.runs.now()) })), { onlyNew: true });
-        await putConfirmations(tx, tokens, o.runs.now());
+        await putConfirmations(tx, tokens, o.runs.now(), o.project.config.lake!.kind === "postgres");
         await putClock(tx, o.runs, o.env, o.now ?? o.runs.now());
       }, { runId: o.ending?.runId ?? "", unrecorded: true });
       if (dead.length) await lease!.buried();
@@ -244,7 +245,7 @@ export async function putRuns(tx: Sql, records: readonly { rev: string; record: 
 }
 
 /** A token spent in the lake stays spent, whatever this machine knew of it. */
-export async function putConfirmations(tx: Sql, tokens: readonly StoredConfirmation[], now: Date): Promise<void> {
+export async function putConfirmations(tx: Sql, tokens: readonly StoredConfirmation[], now: Date, postgres = false): Promise<void> {
   for (const t of tokens) {
     const [there] = await tx.all<{ used_at: string | null; impact_hash: string }>(`SELECT used_at, impact_hash FROM _croft.confirmations WHERE token = $1`, [t.token]);
     if (there) await tx.exec(`DELETE FROM _croft.confirmations WHERE token = $1`, [t.token]);
@@ -252,7 +253,7 @@ export async function putConfirmations(tx: Sql, tokens: readonly StoredConfirmat
     await tx.exec(`INSERT INTO _croft.confirmations VALUES ($1, $2, $3, $4, $5, $6, $7)`,
       [t.token, t.command, t.impact, spent.impact_hash, t.created_at, t.expires_at, spent.used_at]);
   }
-  if (tokens.length) await tx.exec(`DELETE FROM _croft.confirmations WHERE expires_at < $1`, [new Date(now.getTime() - DAY_MS).toISOString()]);
+  if (tokens.length) await tx.exec(`DELETE FROM _croft.confirmations WHERE expires_at < $1`, [new Date((await lakeNow(tx, now, postgres)).getTime() - DAY_MS).toISOString()]);
 }
 
 const sameClock = (a: SharedClock, b: SharedClock): boolean =>
@@ -264,13 +265,14 @@ async function readClock(sql: Sql): Promise<SharedClock | null> {
 }
 
 async function putClock(tx: Sql, runs: RunsDb, env: ProjectEnv, now: Date): Promise<void> {
-  const there = await readClock(tx);
+  const read = await readClock(tx);
+  const there = read && believable(read, now);
   const local = readState(runs);
   // A failed pass quotes what the store or the catalog answered.
   const merged = mergeClock(there, local ? mapStrings(sharedClock(local), (t) => scrubUrls(env.redact(t)))
     : { baselineAt: now.toISOString(), lastAttemptAt: null, lastOkAt: null, last: null, lastError: null });
   // The row is rewritten only when the clock moved, which a run that made no pass does not do.
-  if (there && sameClock(there, merged)) return;
+  if (there && sameClock(read!, merged)) return;
   await (await bookkeepingOf(tx)).upsert("meta", { key: "$1", value: "$2" }, [CLOCK_KEY, JSON.stringify(merged)]);
 }
 
@@ -305,6 +307,31 @@ function aliveHere(stateDir: string, runId: string): boolean {
   return child !== null && recordAlive(child);
 }
 
+/**
+ * A record with no time later than now: one from a machine whose clock is far ahead happened, and is taken to have
+ * happened now. Kept as written, it would be a good run for as long as the clock is ahead, and its requests would
+ * count against a budget until then.
+ */
+function atLatestNow(record: LakeRun, now: Date): LakeRun {
+  const clamp = <T extends string | null>(at: T): T => (isAhead(at, now) ? now.toISOString() as T : at);
+  const minute = now.toISOString().slice(0, 16);
+  return {
+    ...record,
+    run: { ...record.run, startedAt: clamp(record.run.startedAt), finishedAt: clamp(record.run.finishedAt) },
+    steps: record.steps.map((s) => ({ ...s, startedAt: clamp(s.startedAt), finishedAt: clamp(s.finishedAt) })),
+    requests: record.requests.map(([host, at, n]) => [host, isAhead(`${at}:00Z`, now) ? minute : at, n]),
+  };
+}
+
+/** `now`, or the catalog's clock where it is a Postgres and this machine's is far ahead of it: what is removed for its
+ *  age is every machine's. */
+async function lakeNow(sql: Sql, now: Date, postgres: boolean): Promise<Date> {
+  if (!postgres) return now;
+  const [row] = await sql.all<{ ms: number | bigint }>(`SELECT * FROM postgres_query('${METADATA_ALIAS}', 'SELECT (extract(epoch FROM clock_timestamp()) * 1000)::bigint AS ms')`);
+  const theirs = new Date(Number(row!.ms));
+  return isAhead(now.toISOString(), theirs) ? theirs : now;
+}
+
 /** Put what was read into runs.sqlite and the run logs' folder. */
 export function applyHistory(db: RunsDb, stateDir: string, h: LakeHistory): void {
   const now = db.now();
@@ -316,13 +343,14 @@ export function applyHistory(db: RunsDb, stateDir: string, h: LakeHistory): void
       // Another machine took the lake from a run that had not recorded itself yet, and noted that. This one knows better
       // while that run's process is alive here; its own record replaces the note when it is sent.
       if (record.run.status === "unrecorded" && aliveHere(stateDir, record.run.id)) continue;
-      db.putLakeRun(record.run, record.steps, rev);
-      db.putRunRequests(record.run.id, record.requests, new Date(now.getTime() - DAY_MS).toISOString());
+      const { run, steps, requests } = atLatestNow(record, now);
+      db.putLakeRun(run, steps, rev);
+      db.putRunRequests(run.id, requests, new Date(now.getTime() - DAY_MS).toISOString());
     }
     new Confirmations(db).receive(h.confirmations);
     if (h.clock) {
       const local = readState(db);
-      const merged = mergeClock(h.clock, local ? sharedClock(local) : null);
+      const merged = mergeClock(believable(h.clock, now), local ? believable(sharedClock(local), now) : null);
       writeState(db, { running: null, spawnedAt: null, ...local, ...merged });
     }
   });
@@ -364,7 +392,8 @@ export async function renameHistory(tx: Sql, from: string, to: string): Promise<
 }
 
 /** Drop the records past what is kept (the maintenance pass's first step). */
-export async function pruneHistory(sql: Sql, now: Date): Promise<number> {
+export async function pruneHistory(sql: Sql, machineNow: Date, postgres = false): Promise<number> {
+  const now = await lakeNow(sql, machineNow, postgres);
   const tables = await stateObjects(sql);
   if (tables.has("confirmations")) await sql.exec(`DELETE FROM _croft.confirmations WHERE expires_at < $1`, [new Date(now.getTime() - DAY_MS).toISOString()]);
   if (!tables.has("history")) return 0;

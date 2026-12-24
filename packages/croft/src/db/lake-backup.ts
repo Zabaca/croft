@@ -33,7 +33,7 @@ import {
 } from "./backup.ts";
 import { type LakeConnection, lakeOption, markBackupRunning } from "./lake.ts";
 import { holdBackupRow } from "./lake-lease.ts";
-import { METADATA_ALIAS } from "./lake-maintenance.ts";
+import { METADATA_ALIAS } from "./lake-alias.ts";
 import { lakeExists } from "./lake-pass.ts";
 import { type ModeSpec, scrub, TLS_REFUSED } from "./modes.ts";
 import { downloadObject, listObjects, type S3Access, S3Failure } from "./s3-mirror.ts";

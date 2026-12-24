@@ -28,14 +28,12 @@ import { TRASH_RETENTION } from "../safety/trash.ts";
 import { pruneHistory } from "../history/lake-history.ts";
 import { ASSET_TABLES, INLINE_MAX_ROWS, inliningLimit, kindOfObjects, STATE_SPECS, stateObjects } from "./bookkeeping.ts";
 import { isConnectionError } from "./lake.ts";
+import { METADATA_ALIAS } from "./lake-alias.ts";
 import { LAKE_ALIAS } from "./modes.ts";
 import { isStoreTls } from "./store-tls.ts";
 
 /** The schema the assets' tables are in; croft's bookkeeping is in `_croft`. */
 export const ASSET_SCHEMA = "main";
-
-/** The name DuckLake gives the catalog's own tables once the lake is attached (`__ducklake_metadata_<alias>`). */
-export const METADATA_ALIAS = `__ducklake_metadata_${LAKE_ALIAS}`;
 
 const DAY_MS = 86_400_000;
 /** The margin on the edge of the 30 days: croft's clock and the catalog's (a Postgres on another machine stamps the snapshots) may differ, and
@@ -466,6 +464,8 @@ export interface PassReport {
 
 export interface PassOptions {
   now: Date;
+  /** The catalog is a Postgres, whose clock is every machine's. */
+  postgres?: boolean;
   pins?: readonly number[];
   retry?: RetryPolicy;
   /** Called as each step starts (progress for a person waiting). */
@@ -510,7 +510,7 @@ export async function runPass(sql: Sql, o: PassOptions): Promise<PassReport> {
   };
   await step("prune", async () => {
     // The run history past what is kept (D216) first: its rows are in the catalog, with the rest of croft's bookkeeping.
-    await pruneHistory(sql, o.now);
+    await pruneHistory(sql, o.now, o.postgres);
     return pruneBookkeeping(sql, { filesInStore: (before.bookkeepingFiles ?? 0) > 0, ...(o.reinlineMaxRows !== undefined ? { maxRows: o.reinlineMaxRows } : {}) });
   });
   await step("flush", async () => {

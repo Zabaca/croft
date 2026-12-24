@@ -325,6 +325,27 @@ export default ingest({ key: "id", async *rows({ http }) { yield await (await ht
     expect(listed.json.data.runs.map((r: any) => r.runId ?? r.id), listed.stdout).not.toContain(said.data.runId);
   }, 180_000);
 
+  maybe("a machine whose clock is a year ahead removes nothing of the others' and holds no maintenance back", async () => {
+    const lake = await rig.lake();
+    const a = machine(lake, "machine-a");
+    await run(a);
+    const asked = await croft(a, ["delete", "noisy"]);
+    const b = machine(lake, "machine-b", { from: a });
+    const ahead = { CROFT_NOW: new Date(Date.now() + 400 * 86_400_000).toISOString() };
+    // A pass, and a token of its own to send, which drops the tokens that have expired.
+    expect((await own(b, ["maintain"], ahead)).exit).toBe(0);
+    expect((await own(b, ["delete", "noisy"], ahead)).exit).toBe(5);
+    const c = machine(lake, "machine-c", { from: a });
+    const view = (await croft(c, ["status"])).json.data.lake.maintenance;
+    expect([view.lastOkAt, Date.parse(view.nextDueAt) < Date.now() + 2 * 86_400_000], JSON.stringify(view)).toEqual([null, true]);
+    const done = await croft(c, ["confirm", asked.json.confirmation.token]);
+    expect([done.exit, done.json.data?.outcome], done.stdout).toEqual([0, "used"]);
+    // A pass by hand on a machine whose clock is right is the lake's last pass from then on.
+    expect((await own(c, ["maintain"])).exit).toBe(0);
+    const seen = (await croft(machine(lake, "machine-d", { from: a }), ["status"])).json.data.lake.maintenance;
+    expect([seen.lastOkAt !== null && Date.parse(seen.lastOkAt) <= Date.now()], JSON.stringify(seen)).toEqual([true]);
+  }, 180_000);
+
   maybe("the note of a holder that stopped replaces no record its run had made", async () => {
     const lake = await rig.lake();
     const a = machine(lake, "machine-a");

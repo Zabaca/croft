@@ -10,7 +10,8 @@ import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, utimesSync, w
 import { join, relative } from "node:path";
 import { CroftError } from "../core/errors.ts";
 import { lakeRigReady, type LakeRig, openTestLake, startLakeRig, type TestLake, type TestLakeKind } from "./lake-testkit.ts";
-import { ageBasedExpiryOptions, deleteOrphans, listOrphans, METADATA_ALIAS, orphanCutoff, type PassReport, runPass, type RetryPolicy } from "./lake-maintenance.ts";
+import { ageBasedExpiryOptions, deleteOrphans, listOrphans, orphanCutoff, type PassReport, runPass, type RetryPolicy } from "./lake-maintenance.ts";
+import { METADATA_ALIAS } from "./lake-alias.ts";
 import { MAINTENANCE_LOCK_LABEL } from "./lake.ts";
 import { closeAllWarehouses, openWarehouse, refuseOnLake } from "./warehouse.ts";
 

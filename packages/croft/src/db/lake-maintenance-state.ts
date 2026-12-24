@@ -50,6 +50,22 @@ export type SharedClock = Pick<MaintenanceState, "baselineAt" | "lastAttemptAt" 
 
 export const sharedClock = ({ baselineAt, lastAttemptAt, lastOkAt, last, lastError }: MaintenanceState): SharedClock => ({ baselineAt, lastAttemptAt, lastOkAt, last, lastError });
 
+/** How far ahead of this machine's clock a time another wrote may be and still be believed. */
+export const CLOCK_SKEW_MS = 5 * 60_000;
+
+/** Whether `at` is later than now by more than two machines' clocks differ: a time that no clock can be trusted for. */
+export const isAhead = (at: string | null | undefined, now: Date): boolean => at != null && Date.parse(at) > now.getTime() + CLOCK_SKEW_MS;
+
+/** A clock without what a machine whose own is far ahead wrote into it: it would hold passes back for as long as it is. */
+export function believable(c: SharedClock, now: Date): SharedClock {
+  const attempted = !isAhead(c.lastAttemptAt, now);
+  return {
+    baselineAt: isAhead(c.baselineAt, now) ? now.toISOString() : c.baselineAt,
+    lastAttemptAt: attempted ? c.lastAttemptAt : null, last: attempted ? c.last : null, lastError: attempted ? c.lastError : null,
+    lastOkAt: isAhead(c.lastOkAt, now) ? null : c.lastOkAt,
+  };
+}
+
 /** Two machines' clocks as one: the lake was first looked at when the first of them did, and the last pass is the later. */
 export function mergeClock(a: SharedClock | null, b: SharedClock | null): SharedClock {
   if (!a || !b) return (a ?? b)!;

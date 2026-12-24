@@ -138,7 +138,7 @@ export async function maintainProject(project: Project, env: ProjectEnv, o: Main
       const report = await warehouse.write(MAINTENANCE_LOCK_LABEL, async (sql) => {
         if (backupRunning(stateDir) || (held && await held.backups())) return null;
         if (lake?.kind === "postgres") await markFolder(sql, runs, o.now, bucketPath(lake.bucket));
-        return runPass(sql, { now: o.now, pins, ...(o.retry ? { retry: o.retry } : {}), onStep: before });
+        return runPass(sql, { now: o.now, postgres: lake?.kind === "postgres", pins, ...(o.retry ? { retry: o.retry } : {}), onStep: before });
       }, { runId: "maintenance", transaction: false, touchesLake: false, ...(o.waitMs !== undefined ? { waitMs: o.waitMs } : {}) });
       if (report === null) {
         attempted = false;
