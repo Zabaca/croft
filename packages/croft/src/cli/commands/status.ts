@@ -68,6 +68,7 @@ import { readMoveRecord } from "../../history/mirror-home.ts";
 import { type DriftEntry, driftNote, recentDrift } from "../../history/drift.ts";
 import { logDir, tail } from "../../history/logs.ts";
 import { RUNS_DB_FILE, RunsDb, type RunRecord, type StepRecord } from "../../history/runs-db.ts";
+import { sameSource } from "../../project/source-hash.ts";
 import { discoverAssets, type DiscoveredAsset } from "../../project/discover.ts";
 import { bucketPath } from "../../project/lake-config.ts";
 import type { ResolvedAsset, ResolvedProject } from "../../project/resolve.ts";
@@ -687,7 +688,11 @@ export async function collectStatus(project: Project, now: Date, o: { resolved?:
         const ranWith = ran?.codeHash ?? cat?.codeHash ?? null;
         // A code hash that differs only because croft.json's timezone or DuckDB changed is no edit (resolve.ts
         // timeZoneChanged, engineChanged).
-        if (current && ranWith) edited = current !== ranWith && !((def?.timeZoneChanged || def?.engineChanged) && ranWith === cat?.codeHash);
+        // Nor is this machine's last run by another Bun, of the source that built the table (project/source-hash.ts).
+        if (current && ranWith) {
+          edited = current !== ranWith && !((def?.timeZoneChanged || def?.engineChanged) && ranWith === cat?.codeHash)
+            && !(db && current === cat?.codeHash && sameSource(db, ranWith, current));
+        }
         else if (ran) {
           try {
             edited = statSync(file.path).mtimeMs > Date.parse(ran.startedAt);

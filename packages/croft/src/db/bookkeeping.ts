@@ -131,6 +131,8 @@ export interface Bookkeeping {
   /** Insert a row, replacing the one with the same key (INSERT OR REPLACE). Name every column of the table: the file's
    *  INSERT OR REPLACE sets only the columns it names, the log's new row has NULL in the others. */
   upsert(table: StateTableName, row: Record<string, string>, params?: unknown[]): Promise<void>;
+  /** Upsert rows of _croft.meta: in one statement, or in a lake in as few as keep the rows in its catalog. */
+  setMeta(rows: readonly (readonly [key: string, value: string])[]): Promise<void>;
   /** Insert a row whose key is new. A key that is already there is refused (the file's primary key, the log's duplicate-key check). */
   insert(table: StateTableName, row: Record<string, string>, params?: unknown[]): Promise<void>;
   /** Set columns of the rows where `where` holds. A column of the key is changed with rekey(), never here. */
@@ -145,6 +147,8 @@ export interface Bookkeeping {
 
 const cols = (row: Record<string, string>) => Object.keys(row).join(", ");
 const vals = (row: Record<string, string>) => Object.values(row).join(", ");
+/** `($1, $2), ($3, $4)` for `n` rows of two. */
+const pairs = (n: number) => Array.from({ length: n }, (_, i) => `($${2 * i + 1}, $${2 * i + 2})`).join(", ");
 
 class FileBookkeeping implements Bookkeeping {
   readonly kind = "file" as const;
@@ -152,6 +156,9 @@ class FileBookkeeping implements Bookkeeping {
 
   async upsert(table: StateTableName, row: Record<string, string>, params: unknown[] = []): Promise<void> {
     await this.tx.exec(`INSERT OR REPLACE INTO _croft.${table} (${cols(row)}) VALUES (${vals(row)})`, params);
+  }
+  async setMeta(rows: readonly (readonly [key: string, value: string])[]): Promise<void> {
+    await this.tx.exec(`INSERT OR REPLACE INTO _croft.meta (key, value) VALUES ${pairs(rows.length)}`, rows.flat());
   }
   async insert(table: StateTableName, row: Record<string, string>, params: unknown[] = []): Promise<void> {
     await this.tx.exec(`INSERT INTO _croft.${table} (${cols(row)}) VALUES (${vals(row)})`, params);
@@ -235,6 +242,16 @@ class LogBookkeeping implements Bookkeeping {
     }
     const [done] = await this.tx.all<{ Count: number | bigint }>(text(high), params);
     await this.tx.exec(`SET VARIABLE ${seqVariable(table)} = getvariable('${seqVariable(table)}') + ${Number(done?.Count ?? 0)}`);
+  }
+
+  async setMeta(rows: readonly (readonly [key: string, value: string])[]): Promise<void> {
+    // More rows at once than the lake's inlining limit would be written as a file of the store (D179, D197).
+    const at = rows.length > 1 ? (await inliningLimit(this.tx)) || rows.length : 1;
+    for (let i = 0; i < rows.length; i += at) {
+      const some = rows.slice(i, i + at);
+      await this.tx.exec(`MERGE INTO _croft.meta AS t USING (SELECT * FROM (VALUES ${pairs(some.length)}) AS v(key, value)) AS s ON t.key = s.key
+        WHEN MATCHED THEN UPDATE SET value = s.value WHEN NOT MATCHED THEN INSERT (key, value) VALUES (s.key, s.value)`, some.flat());
+    }
   }
 
   async upsert(table: StateTableName, row: Record<string, string>, params: unknown[] = []): Promise<void> {
