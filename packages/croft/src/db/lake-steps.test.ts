@@ -81,6 +81,19 @@ for (const kind of ["local", "postgres"] as const) {
   const maybe = ready.ready ? test : test.skip;
 
   describe(`a pass on a ${kind} lake`, () => {
+    maybe("the files its flush writes take no place among a table's 5 newest versions", async () => {
+      const l = await fresh(kind);
+      const h = await history(l);
+      // A delete from rows that are in a file, held in the catalog until a pass flushes it: the 6th newest change of orders
+      // is its 4th write.
+      await version(l, "orders", (tx) => tx.exec("DELETE FROM orders WHERE v = 8 AND id = 3"), 40);
+      const report = await pass(l);
+      expect(report.ok, JSON.stringify(report.steps)).toBe(true);
+      for (let k = 5; k <= 8; k++) expect(await rowsAt(l, "orders", h.orders[k - 1]), `orders v${k}`).toBe(12 * k);
+      expect(await readable(l, "orders", h.orders[3]!), "orders v4 is gone").toBe(false);
+      expect(await rowsAt(l, "orders")).toBe(95);
+    }, 120_000);
+
     maybe("expires the snapshots outside the promise, keeps the rest, and what is kept reads back exactly", async () => {
       const l = await fresh(kind);
       const h = await history(l);
