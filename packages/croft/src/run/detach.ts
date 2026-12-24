@@ -397,7 +397,7 @@ if (import.meta.main) {
     return (text) => env.redact(text);
   });
   const { main } = await import("../cli/main.ts");
-  const code = await main(process.argv.slice(2));
+  const code = await main(process.argv.slice(2), { endStuck: true });
   // The run is recorded and its after-run work done: exit now, with every warehouse closed first. Asset code may leave
   // a timer or a socket open (a client's keep-alive pool), which would keep this process alive with nothing to do and
   // its parent waiting out the grace for its exit. Nothing is cut off: stdout and stderr are _process.log, a file,

@@ -57,6 +57,7 @@ import { hasState } from "../db/state.ts";
 import { baseFrom, type CatalogBase, getCatalog, putCatalog, readCatalogEntry } from "../history/catalog.ts";
 import type { IngestInput, IngestOutcome } from "../run/ingest.ts";
 import type { ConfirmRequest } from "../run/step.ts";
+import { assertUnchanged, tableGeneration } from "../safety/delete.ts";
 import { isoMicros, readStoredColumns, type StoredColumn, tableStats } from "../safety/guards.ts";
 import { checkOutOfBand } from "../safety/out-of-band.ts";
 import { plannedTrashPath, trashFailed, trashTable, type TrashEntry } from "../safety/trash.ts";
@@ -465,6 +466,8 @@ export interface ConfigChangeInput {
    *  the confirmed impact counted; any other number is CONFIRMATION_STALE, and nothing changes. */
   convert?: { key: string[]; write: WriteMode; behaviorHash: string; cursor?: string; removed: number };
   now?: Date;
+  /** The table as it went to the trash: a write since makes the change CONFIRMATION_STALE (D215). Absent on a preview. */
+  unchanged?: { rows: number; generation: string | null; again: string; trashPath: string };
 }
 
 /**
@@ -477,6 +480,7 @@ export interface ConfigChangeInput {
 export async function applyConfigChange(tx: Sql, o: ConfigChangeInput): Promise<{ removed: number; changes: SchemaChange[]; outOfBand: Problem | null }> {
   const db = await currentDatabase(tx);
   const ref = tableRef(db, o.asset);
+  if (o.unchanged) await assertUnchanged(tx, o.asset, o.unchanged, o.unchanged.again, o.unchanged.trashPath);
   const oob = await checkOutOfBand(tx, o.asset);
   const changes: SchemaChange[] = [];
   await retypeAll(tx, { ref, table: o.asset, db }, o.pins);
@@ -695,6 +699,7 @@ export async function settleConfig<R = undefined>(
     : lossy.map((c) => `${c.column} of ${asset} would become ${c.to}: ${plural(c.changed, "stored value")} change`).join("; ");
 
   let trashed: TrashEntry | null = null;
+  let generation: string | null = null;
   const preview = i.preview !== undefined;
   if (!preview) {
     if (!i.confirmChange) throw new CroftError(code, init);
@@ -708,14 +713,25 @@ export async function settleConfig<R = undefined>(
     }
     log.write(`confirmed: moving ${asset} to the trash first, then ${converting ? "converting it in place" : "retyping its pinned columns"}`);
     const why = `${converting ? `key ${k} added` : `pin ${lossy.map((c) => `${c.column} ${c.from} → ${c.to}`).join(", ")}`} (${runId})`;
+    generation = await warehouse.read((sql) => tableGeneration(sql, asset), { purpose: `count ${asset}`, signal });
     try {
       trashed = await trashTable(warehouse, asset, why, { runId, signal });
     } catch (te) {
-      const busy = te instanceof CroftError && (te.code === "DB_BUSY" || te.code === "DB_HELD_BY_OTHER_PROGRAM");
+      const busy = te instanceof CroftError && (te.code === "DB_BUSY" || te.code === "DB_HELD_BY_OTHER_PROGRAM" || te.code === "LAKE_LEASE_LOST");
       if (busy) throw te;
       throw trashFailed(asset, te);
     }
     if (i.fault === "between_trash_and_drop") process.kill(process.pid, "SIGKILL");
+    // The rows the person was told of are the ones in the trash.
+    if (trashed?.rows !== state.rows) {
+      throw new CroftError("CONFIRMATION_STALE", {
+        asset,
+        message: `${asset} had ${trashed?.rows ?? "no"} rows when they went to the trash, not the ${state.rows} that were counted; nothing was changed`,
+        hint: `the table changed meanwhile; run ${changeCommand(asset)} again to see the impact now`,
+        effect: `nothing was changed${trashed ? `; an extra copy of the table is in the trash (${trashed.path})` : ""}`,
+        details: { asset, counted: state.rows, ...(trashed ? { rows: trashed.rows, trashPath: trashed.path } : {}) },
+      });
+    }
   } else {
     log.write(`preview: ${what}; applied to the preview's copy (a real run asks for confirmation first)`);
   }
@@ -735,6 +751,8 @@ export async function settleConfig<R = undefined>(
       asset, pins: [...lossy, ...keyPins],
       ...(convert ? { convert: { key: convert.key, write: step.write, behaviorHash: step.behaviorHash, removed: convert.removed, ...(cursor ? { cursor } : {}) } } : {}),
       ...(i.now ? { now: i.now() } : {}),
+      // The rows counted when it was asked, all of them in the trash, and nothing written since.
+      ...(trashed ? { unchanged: { rows: trashed.rows, generation, again: changeCommand(asset), trashPath: trashed.path } } : {}),
     });
     return { ...out, entry: await readCatalogEntry(tx, base) };
   }, { runId, asset, signal });

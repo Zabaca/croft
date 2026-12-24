@@ -26,8 +26,9 @@ import type { ProjectEnv } from "../project/env.ts";
 import type { LakeConfig } from "../project/lake-config.ts";
 import type { Project } from "../project/root.ts";
 import { catalogClient, type CatalogClient } from "./catalog-client.ts";
-import { BACKUP_PREFIX, type Command, type KeeperEvent, type KeeperStart, type LeaseHolder, type Reply } from "./lake-lease-keeper.ts";
-import { LakeWriteLock } from "./lake.ts";
+import { BACKUP_PREFIX, LEASE_DDL, LEASE_TABLE, type Command, type KeeperEvent, type KeeperStart, type LeaseHolder, type Reply } from "./lake-lease-keeper.ts";
+import { LakeWriteLock, machineId } from "./lake.ts";
+import { armedEnder, lostLeases } from "./lease-lost.ts";
 
 export type { LeaseHolder } from "./lake-lease-keeper.ts";
 
@@ -39,15 +40,17 @@ export const FENCE_KEY = "lease.fence";
 const RECORD_FILE = "lake-lease.json";
 const RECORD_LOCK = "lake-lease.lock";
 
-export interface LeaseTimes { ttlMs: number; renewMs: number; pollMs: number; statementMs: number }
-export const LEASE_TIMES: LeaseTimes = { ttlMs: 120_000, renewMs: 20_000, pollMs: 2_000, statementMs: 10_000 };
+export interface LeaseTimes { ttlMs: number; renewMs: number; pollMs: number; statementMs: number; stuckMs: number }
+/** `stuckMs`: how long a command that lost the lake has to end by itself before croft ends it (lease-lost.ts). Longer
+ *  than an unattended run's alert takes (three posts of 10 s). */
+export const LEASE_TIMES: LeaseTimes = { ttlMs: 120_000, renewMs: 20_000, pollMs: 2_000, statementMs: 10_000, stuckMs: 60_000 };
 
-/** croft's own tests shorten the times: `CROFT_TEST_LEASE=<ttl>,<renew>,<poll>` in ms, only under CROFT_TEST_HARNESS=1. */
+/** croft's own tests shorten the times: `CROFT_TEST_LEASE=<ttl>,<renew>,<poll>[,<stuck>]` in ms, only under CROFT_TEST_HARNESS=1. */
 export function leaseTimes(env: Record<string, string | undefined> = process.env): LeaseTimes {
   const set = env.CROFT_TEST_HARNESS === "1" ? env.CROFT_TEST_LEASE : undefined;
   if (!set) return LEASE_TIMES;
-  const [ttlMs, renewMs, pollMs] = set.split(",").map(Number) as [number, number, number];
-  return { ttlMs, renewMs, pollMs, statementMs: Math.max(1000, Math.min(LEASE_TIMES.statementMs, Math.ceil(ttlMs / 3))) };
+  const [ttlMs, renewMs, pollMs, stuckMs] = set.split(",").map(Number) as [number, number, number, number?];
+  return { ttlMs, renewMs, pollMs, stuckMs: stuckMs ?? LEASE_TIMES.stuckMs, statementMs: Math.max(1000, Math.min(LEASE_TIMES.statementMs, Math.ceil(ttlMs / 3))) };
 }
 
 /** What taking a lake's lease needs, made from the project (lake.ts lakeConnection). */
@@ -56,6 +59,8 @@ export interface LeaseSpec {
   /** The lake, for messages: no credential in it. */
   label: string;
   client: CatalogClient;
+  /** The writer login's name, for the statement that grants it the table. */
+  writer: string;
   readers: string[];
   times: LeaseTimes;
 }
@@ -67,6 +72,7 @@ export function leaseSpec(project: Project, env: ProjectEnv, lake: Extract<LakeC
     stateDir: project.paths.stateDir,
     label: project.databaseLabel,
     client: catalogClient(project, env, lake, "write"),
+    writer: lake.catalog.writer.user,
     readers: lake.catalog.reader.user === lake.catalog.writer.user ? [] : [lake.catalog.reader.user],
     times: { ...times, ...(Number.isFinite(connect) && connect > 0 ? { statementMs: Math.min(times.statementMs, connect * 1000) } : {}) },
   };
@@ -137,7 +143,10 @@ class KeeperClient {
   constructor(private readonly spec: LeaseSpec) {
     this.child = spawnKeeper(spec);
     this.child.unref();
-    const start: KeeperStart = { ...spec.client, statementMs: spec.times.statementMs, ttlMs: spec.times.ttlMs, renewMs: spec.times.renewMs, readers: spec.readers };
+    const start: KeeperStart = {
+      ...spec.client, statementMs: spec.times.statementMs, ttlMs: spec.times.ttlMs, renewMs: spec.times.renewMs, readers: spec.readers,
+      ...(armedEnder() ? { killParentAfterMs: spec.times.stuckMs * 2 } : {}),
+    };
     this.write(start);
     void this.listen();
   }
@@ -206,11 +215,15 @@ class KeeperClient {
 
 /** An answer that is an error of the catalog, as croft says it. */
 function refused(spec: LeaseSpec, r: Extract<Reply, { why: "error" }>): CroftError {
+  // A writer that may not create in `public` (Postgres 15 and later grant it to no one): someone who may, makes it once.
+  const noCreate = /permission denied for schema/i.test(r.message);
+  const sql = `${LEASE_DDL.replace(/\s+/g, " ")}; GRANT SELECT, INSERT, UPDATE, DELETE ON ${LEASE_TABLE} TO "${spec.writer.replaceAll('"', '""')}";`;
   const unreached = r.code === "ERR_POSTGRES_CONNECTION_TIMEOUT" || r.code === "ERR_POSTGRES_CONNECTION_CLOSED";
   return new CroftError("LAKE_ATTACH_FAILED", {
     message: unreached ? `croft could not reach the catalog of ${spec.label} to take its hold on the lake`
       : `croft could not take its hold on ${spec.label}: ${r.message}`,
     hint: unreached ? "check that this machine can reach the lake's Postgres (network, VPN, firewall), then run the command again"
+      : noCreate ? `the lake's writer login may not create the table ${LEASE_TABLE}: ask the database's owner to run, once: ${sql} (croft docs lake)`
       : "the lake's writer login must be able to create, read and update the table public.croft_lease (croft docs lake)",
     retryable: unreached,
     details: { database: spec.label, ...(unreached ? { unreached: true } : {}) },
@@ -222,7 +235,7 @@ function refused(spec: LeaseSpec, r: Extract<Reply, { why: "error" }>): CroftErr
 interface LeaseRecord {
   lake: string; holder: string; fence: number; owners: ProcessIdentity[];
   /** Where the owners' process ids mean something: a state folder can be on a disk another machine or container mounts. */
-  host: string; pidNamespace: string | null;
+  host: string; machine: string; pidNamespace: string | null;
   /** What the take said: the holder before gave the lease up cleanly. */
   clean: boolean;
   /** A commit of this hold may still land, or a process of it was killed: not to be given up as clean. */
@@ -265,7 +278,7 @@ const others = (r: LeaseRecord): ProcessIdentity[] => r.owners.filter((o) => o.p
 /** Whether a process of it ended without taking itself off the record: it was killed. */
 const killedOne = (r: LeaseRecord): boolean => r.owners.some((o) => o.pid !== process.pid && !recordAlive(o));
 /** Whether a record whose owners are all gone is this machine's own to take back at once. */
-const ours = (r: LeaseRecord): boolean => r.host === hostname() && r.pidNamespace === pidNamespace() && others(r).length === 0;
+const ours = (r: LeaseRecord): boolean => r.machine === machineId() && r.host === hostname() && r.pidNamespace === pidNamespace() && others(r).length === 0;
 
 /** The lease this process holds: one for each state folder, whoever in the process asked. */
 class Held {
@@ -294,9 +307,13 @@ class Held {
   lose(why: Parameters<typeof leaseLost>[1]): CroftError {
     if (this.signal.aborted) return this.signal.reason as CroftError;
     const error = leaseLost(this.spec.label, why);
+    lostLeases.set(this.spec.stateDir, error);
     this.aborter.abort(error);
     held.delete(this.spec.stateDir);
-    this.keeper.close();
+    const ender = armedEnder();
+    // Armed, the keeper stays: it is what ends a process that cannot end itself. Its stdin ends when this one does.
+    if (ender) setTimeout(() => ender.end(error), this.spec.times.stuckMs).unref();
+    else this.keeper.close();
     // Others of this machine must not join a lease that is gone. Not waited for: who reads it next finds it lost anyway.
     void withRecord(this.spec.stateDir, async () => {
       if (readRecord(this.spec.stateDir, this.spec.label)?.holder === this.holder) removeRecord(this.spec.stateDir);
@@ -425,10 +442,13 @@ export interface HoldOptions {
 
 /**
  * Take the lake's lease, or join the one a process of this machine holds. Waits up to `waitMs` while another machine
- * holds it, then fails with DB_BUSY naming the holder. A catalog that does not answer fails at once.
+ * holds it, then fails with DB_BUSY naming the holder. A catalog that does not answer fails at once. A command that
+ * lost this lake's lease is refused for the rest of it (lease-lost.ts).
  */
 export async function holdLease(spec: LeaseSpec, o: HoldOptions): Promise<Lease> {
   for (;;) {
+    const gone = lostLeases.get(spec.stateDir);
+    if (gone) throw gone;
     const mine = held.get(spec.stateDir);
     if (mine) return use(mine);
     const under = taking.get(spec.stateDir);
@@ -476,7 +496,7 @@ async function take(spec: LeaseSpec, o: HoldOptions): Promise<Held> {
         const dead = record && ours(record) ? { replaces: record.holder } : {};
         const r = await keeper.send({ cmd: "take", name: WRITER_ROW, holder, what: o.what, host: hostname(), runId: o.runId, ...dead });
         if (!r.ok) return r;
-        writeRecord(stateDir, { lake: label, holder, fence: r.fence!, owners: [me], host: hostname(), pidNamespace: pidNamespace(), clean: r.clean === true });
+        writeRecord(stateDir, { lake: label, holder, fence: r.fence!, owners: [me], host: hostname(), machine: machineId(), pidNamespace: pidNamespace(), clean: r.clean === true });
         return new Held(spec, keeper, holder, r.fence!, false, r.clean === true);
       });
       if (got instanceof Held) return got;

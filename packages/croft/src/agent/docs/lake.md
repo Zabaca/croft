@@ -144,8 +144,9 @@ machine: a laptop by hand today, a server on a schedule tonight. On the machine,
 naming the holder; a writer that was killed is reclaimed by the next.
 
 Between machines, a lake with a Postgres catalog has a **lease**: a row of the table `public.croft_lease` in the
-catalog's database, which croft makes with the writer's login (and grants the reader's SELECT on, so that `pg_dump`
-and `croft backup` keep working). A run takes it before it reads what is built and holds it to its end, so two machines
+catalog's database, which croft makes with the writer's login (and grants SELECT on to the lake block's reader login,
+so that `pg_dump` and `croft backup` keep working; grant any other login that dumps the catalog yourself). A writer
+that may not create in `public` (Postgres 15 and later) is refused once, with the statement the database's owner runs. A run takes it before it reads what is built and holds it to its end, so two machines
 never run the project's pipeline at once and never ask an API for the same page twice; `delete`, `restore`, `rename` and
 `maintain` hold it while they change the lake. The processes of one machine that share a state folder share one lease.
 
@@ -158,13 +159,17 @@ never run the project's pipeline at once and never ask an API for the same page 
   takes the lake back at once.
 - **A late holder writes nothing.** The lake carries the number of the newest holder (`_croft.meta`, `lease.fence`), and
   every commit reads and rewrites it. A run whose lease another machine took (a laptop's lid was shut, the network went
-  away) fails with LAKE_LEASE_LOST: it stops fetching and no write of it commits. A request it had in flight may still
-  have reached the API, and the next holder asks again.
+  away) fails with LAKE_LEASE_LOST: it stops fetching, no write of it commits and it does not take the lake again, so a
+  `delete`, `restore` or `--rebuild` that was interrupted this way removes nothing another machine wrote: run it again
+  and agree to what it shows then. A request it had in flight may still have reached the API, and the next holder asks
+  again. A command stuck on a database that answers nothing is ended by croft 60 s after it lost the lake.
 - **Poolers.** croft asks for the lease with single statements, so a pooler in transaction mode serves it.
 - **Limits.** Run history, schedules and crash recovery stay each machine's own. Maintenance waits while a backup
   copies, on any machine that has the writer's login. A lake with a SQLite catalog (one machine's folder) has no lease:
-  one machine writes it. A croft older than the lease ignores it, so upgrade every machine that writes a lake; `croft
-  doctor` names one that has not (LAKE_OTHER_WRITER).
+  one machine writes it.
+- **Upgrade every machine together.** A croft older than the lease ignores it: it writes while another machine holds the
+  lake, and rows can be doubled or lost with both runs exiting 0. A run and `croft doctor` warn when they find such a
+  write (LAKE_OTHER_WRITER).
 
 Every write records which machine made it (`_croft.meta`, one row `writer.<machine>` each), ordered by a counter that
 follows the lake's commit order (never by a machine's clock). A machine is told apart by the platform's machine id;

@@ -35,8 +35,9 @@ import { type AccessMode, canonicalPath, connect, type LockConflict, lockConflic
 import { bookkeepingOf, seqResetSql } from "./bookkeeping.ts";
 import * as intents from "./intent.ts";
 import { FENCE_KEY, holdLease, type Lease } from "./lake-lease.ts";
+import { testPause } from "./test-pause.ts";
 import {
-  isCommitFailure, isConflict, isConnectionError, LAKE_RETRY, type LakeConnection, lakeBackoffMs, landedTag, LakeWriteLock, newCommitTag, TX_VARIABLE, WRITER_PREFIX, writerKey, writerRecord,
+  isCommitFailure, isConflict, isConnectionError, LAKE_RETRY, type LakeConnection, lakeBackoffMs, landedTag, LakeWriteLock, newCommitTag, TX_VARIABLE, WRITER_PREFIX, writerKey, writerRecord, type Crossing,
 } from "./lake.ts";
 import { LAKE_ALIAS, modeSecrets, scrub, scrubThrown } from "./modes.ts";
 import { storeTlsError } from "./store-tls.ts";
@@ -646,6 +647,9 @@ export class DuckWarehouse implements Warehouse {
     });
   }
 
+  /** A write of a machine without the lease that a write through this warehouse found (D215): the run warns of it. */
+  unleasedWrite: Crossing | null = null;
+
   /**
    * One write step on the lake: croft's lock first (one write at a time on this machine), then the body in a transaction, tagged with a
    * token the snapshot it commits carries. When the connection to the catalog dropped, or the commit's outcome is not known, the tags of
@@ -699,6 +703,7 @@ export class DuckWarehouse implements Warehouse {
           if (lease?.signal.aborted) throw lease.signal.reason;
           if (!o?.fenceOnly) await this.recordWriter(tx, o?.runId, lease !== null);
           if (lease) await this.fence(tx, lease);
+          await testPause(`commit:${label}`);
           await this.o.beforeLakeCommit?.({ attempt, tag });
           await conn.run(tagged(tag));
         };
@@ -769,6 +774,7 @@ export class DuckWarehouse implements Warehouse {
   async holdLease(o: { what: string; runId?: string | null; waitMs?: number; signal?: AbortSignal }): Promise<Lease | null> {
     if (!this.lake?.lease) return null;
     const lease = await this.takeLease(o);
+    await testPause("taken");
     try {
       // After a clean holder nothing can still land, and the first write carries the number.
       if (!lease.stamped && !lease.clean) await this.write("take the lake", async () => {}, { runId: o.runId ?? "", fenceOnly: true, ...(o.signal ? { signal: o.signal } : {}), ...(o.waitMs !== undefined ? { waitMs: o.waitMs } : {}) });
@@ -816,6 +822,9 @@ export class DuckWarehouse implements Warehouse {
     if (!(await hasState(tx))) await ensureState(tx, { bookkeeping: "log" });
     const rows = await tx.all<{ key: string; value: string }>(`SELECT key, value FROM _croft.meta WHERE key LIKE '${WRITER_PREFIX}%'`);
     const record = writerRecord(runId || null, clockNow(), rows, { lease: leased });
+    // Found by this write (not carried over), since a write of this machine's own: a croft that takes no turns wrote
+    // meanwhile, and may be writing now.
+    if (leased && record.crossed?.seen === record.at && rows.some((r) => r.key === writerKey(record.machine))) this.unleasedWrite = record.crossed;
     await (await bookkeepingOf(tx)).upsert("meta", { key: "$1", value: "$2" }, [writerKey(record.machine), JSON.stringify(record)]);
   }
 

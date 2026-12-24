@@ -24,6 +24,8 @@ export interface KeeperStart extends CatalogClient {
   renewMs: number;
   /** Logins that only read the catalog: they need SELECT on the table, or pg_dump (croft backup) refuses the database. */
   readers: string[];
+  /** Once the lease is lost, kill the croft that started this if it still runs after this long (db/lease-lost.ts). */
+  killParentAfterMs?: number;
 }
 
 export interface LeaseHolder {
@@ -59,7 +61,7 @@ export type KeeperEvent =
   | { event: "lost"; why: "taken"; holder: LeaseHolder | null }
   | { event: "lost"; why: "unreached"; seconds: number };
 
-const DDL = `CREATE TABLE IF NOT EXISTS ${LEASE_TABLE} (name text PRIMARY KEY, holder text NOT NULL, fence bigint NOT NULL,
+export const LEASE_DDL = `CREATE TABLE IF NOT EXISTS ${LEASE_TABLE} (name text PRIMARY KEY, holder text NOT NULL, fence bigint NOT NULL,
   run_id text, what text NOT NULL, host text NOT NULL, taken_at timestamptz NOT NULL, expires_at timestamptz NOT NULL,
   clean boolean NOT NULL DEFAULT false)`;
 
@@ -96,6 +98,7 @@ class Keeper {
   private mine: Mine | null = null;
   private timer: ReturnType<typeof setTimeout> | null = null;
   private last = { wall: 0, mono: 0 };
+  private doomed = false;
 
   constructor(private readonly start: KeeperStart, private readonly say: (line: KeeperEvent) => void) {}
 
@@ -134,7 +137,7 @@ class Keeper {
     const [there] = await this.query(`SELECT (to_regclass('${LEASE_TABLE}') IS NOT NULL)::text AS there`);
     if (there?.there !== "true") {
       try {
-        await this.query(DDL);
+        await this.query(LEASE_DDL);
       } catch (e) {
         // Two that make it at once: the loser is told the name is taken, and the table is there.
         if (!["23505", "42P07", "42710"].includes(sqlState(e))) throw e;
@@ -192,6 +195,19 @@ class Keeper {
     this.mine = null;
   }
 
+  /** The lease is gone. A croft still running long after is stuck: a database step that never returns. */
+  private gone(): void {
+    this.drop();
+    const after = this.start.killParentAfterMs;
+    if (after === undefined || this.doomed) return;
+    this.doomed = true;
+    const parent = process.ppid;
+    setTimeout(() => {
+      // Still its child: a parent that ended closed stdin, which ended this process first.
+      if (process.ppid === parent) process.kill(parent, "SIGKILL");
+    }, after);
+  }
+
   private async beat(): Promise<void> {
     const mine = this.mine;
     if (!mine) return;
@@ -200,7 +216,7 @@ class Keeper {
       const still = await this.renew();
       if (this.mine !== mine) return;
       if (!still) {
-        this.drop();
+        this.gone();
         this.say({ event: "lost", why: "taken", holder: await this.holder(mine.name).catch(() => null) });
         return;
       }
@@ -211,7 +227,7 @@ class Keeper {
       // Given up before the row's time runs out, so that this croft stops before another may start.
       if (this.quiet() >= ttlMs - Math.min(renewMs, ttlMs / 4)) {
         const seconds = Math.round(this.quiet() / 1000);
-        this.drop();
+        this.gone();
         this.say({ event: "lost", why: "unreached", seconds });
         return;
       }
@@ -246,7 +262,7 @@ class Keeper {
     const key = [mine.name, mine.holder, mine.fence];
     if (command.cmd === "check") {
       if (await this.renew()) return { ok: true, fence: mine.fence };
-      this.drop();
+      this.gone();
       return { ok: false, why: "lost", holder: await this.holder(mine.name) };
     }
     if (command.cmd === "raise") {
@@ -276,6 +292,12 @@ async function main(): Promise<void> {
   // A Ctrl-C or a stop sent to the whole process group is the parent's to answer: it gives the lease up through this
   // process, or ends, which closes stdin.
   for (const signal of ["SIGINT", "SIGTERM", "SIGHUP"] as const) process.on(signal, () => {});
+  // Except the third Ctrl-C: a croft that answers its signals has ended by the second, so one still here is stuck.
+  let interrupts = 0;
+  const parent = process.ppid;
+  process.on("SIGINT", () => {
+    if (++interrupts === 3) setTimeout(() => { if (process.ppid === parent) process.kill(parent, "SIGKILL"); }, 1000);
+  });
   const write = (line: unknown) => process.stdout.write(`${JSON.stringify(line)}\n`);
   let keeper: Keeper | null = null;
   let chain: Promise<unknown> = Promise.resolve();

@@ -251,7 +251,8 @@ export interface CarryOut<T> {
   shown: HashedImpact | null;
   /** The impact now, under the asset's lease. */
   impact(): Promise<HashedImpact>;
-  act(runId: string): Promise<T>;
+  /** `lost` aborts if this command loses the lake (D215): every write of the action takes it. */
+  act(runId: string, lost: AbortSignal | undefined): Promise<T>;
   record(value: T): StepRecord;
 }
 
@@ -282,7 +283,7 @@ export async function carryOut<T>(ctx: Ctx, s: Session, a: CarryOut<T>): Promise
     s.runs.setLockHolder({ runId, asset: a.asset, action: a.action });
     let value: T;
     try {
-      value = await a.act(runId);
+      value = await a.act(runId, lake?.signal);
     } finally {
       s.runs.clearLockHolder();
     }
@@ -512,21 +513,23 @@ export const del: CommandImpl<DeleteData> = {
         shown = impact;
       }
       const prev = getCatalog(s.runs, asset);
-      // The rows the person agreed to (the impact counted under the lease, which the consent was checked against).
-      let agreed: number | undefined;
+      // What the person agreed to (the impact counted under the lease, which the consent was checked against).
+      let agreed: DeleteImpact | undefined;
       // A whole-table delete: the code hash the scheduler was allowed to run, cleared before the table goes.
       let approved: string | null = null;
       const { value: r, runId } = await carryOut<DeleteResult>(ctx, s, {
         asset, command, action: "delete", shown,
         argv: ["delete", ...ctx.argv.filter((a) => a !== "--json")],
         impact: async () => {
-          const i = toImpact(project, await deleteImpact(s.warehouse, asset, where), ctx.now());
-          agreed = i.rows;
-          return i;
+          agreed = await deleteImpact(s.warehouse, asset, where);
+          return toImpact(project, agreed, ctx.now());
         },
-        act: async (id) => {
-          const o = { runId: id, now: ctx.now(), ...(ctx.processEnv.CROFT_FAULT ? { fault: ctx.processEnv.CROFT_FAULT } : {}) };
-          if (where !== null) return deleteWhere(s.warehouse, asset, where, { ...o, ...(agreed !== undefined ? { expectRows: agreed } : {}) });
+        act: async (id, signal) => {
+          const o = {
+            runId: id, now: ctx.now(), ...(signal ? { signal } : {}), ...(ctx.processEnv.CROFT_FAULT ? { fault: ctx.processEnv.CROFT_FAULT } : {}),
+            ...(agreed ? { expectRows: agreed.rows, expectGeneration: agreed.generation } : {}),
+          };
+          if (where !== null) return deleteWhere(s.warehouse, asset, where, o);
           // Held first: no scheduled fire may build the asset again from scratch once its table is gone. A delete that
           // fails gives the approval back; a crash leaves the asset held, which only asks for a run by hand.
           approved = s.runs.approvedCode(asset);

@@ -15,6 +15,8 @@ export interface DelayProxy {
   /** HTTP requests seen from the client since the last reset. */
   requests(): number;
   reset(): void;
+  /** From now on nothing gets through, either way, and no connection is closed: packets dropped on the way. */
+  drop(): void;
   stop(): void;
 }
 
@@ -27,9 +29,10 @@ export function delayProxy(targetPort: number, oneWayMs = 0, listen = 0): DelayP
   let trips = 0;
   let requests = 0;
   let serverSpoke = false;
+  let dropped = false;
   const later = (fn: () => void) => (oneWayMs > 0 ? void setTimeout(fn, oneWayMs) : fn());
   const send = (to: Side | undefined, d: Uint8Array) => {
-    if (!to) return;
+    if (!to || dropped) return;
     if (to.data.pending) {
       const joined = new Uint8Array(to.data.pending.length + d.length);
       joined.set(to.data.pending);
@@ -80,5 +83,5 @@ export function delayProxy(targetPort: number, oneWayMs = 0, listen = 0): DelayP
       close(client) { close(client.data.peer); },
     },
   });
-  return { port: server.port, trips: () => trips, requests: () => requests, reset: () => { trips = 0; requests = 0; serverSpoke = false; }, stop: () => server.stop(true) };
+  return { port: server.port, trips: () => trips, requests: () => requests, reset: () => { trips = 0; requests = 0; serverSpoke = false; }, drop: () => { dropped = true; }, stop: () => server.stop(true) };
 }
