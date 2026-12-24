@@ -31,6 +31,7 @@ import type { DuckWarehouse } from "../db/warehouse.ts";
 import type { ProjectEnv } from "../project/env.ts";
 import type { Project } from "../project/root.ts";
 import type { CatalogAsset } from "./catalog.ts";
+import { applyHistory, type LakeHistory, readHistory } from "./lake-history.ts";
 import { probeLake } from "./lake-mark.ts";
 import { type CatalogEntry, RUNS_DB_FILE, RunsDb } from "./runs-db.ts";
 
@@ -64,7 +65,7 @@ export interface FillOptions {
 export async function fillMirror(project: Project, env: () => ProjectEnv, o: FillOptions = {}): Promise<MirrorFill> {
   if (!project.config.lake) return { filled: false };
   const stateDir = project.paths.stateDir;
-  let before: Before = { rows: new Map(), filled: null };
+  let before: Before = { rows: new Map(), runs: new Map(), filled: null };
   try {
     // What the mirror says before the lake is read: an entry that changes meanwhile (a run of this machine) is newer
     // than what was read.
@@ -77,15 +78,15 @@ export async function fillMirror(project: Project, env: () => ProjectEnv, o: Fil
     }
     if (probe.kind === "unreached" && !o.required) return unread(probe.error.problem, before.filled);
     const catalog = await import("./catalog.ts");
-    let entries: CatalogAsset[];
+    let read: Read;
     try {
-      entries = await readLake(catalog, project, env, o.warehouse ?? "read", o.required === true);
+      read = await readLake(catalog, project, env, o.warehouse ?? "read", o.required === true, before.runs);
     } catch (e) {
       // A command that writes needs no reader login: a machine that only ever writes may have none, or a stale one.
       if (!(o.writes && !o.warehouse && e instanceof CroftError)) throw e;
-      entries = await readLake(catalog, project, env, "write", o.required === true);
+      read = await readLake(catalog, project, env, "write", o.required === true, before.runs);
     }
-    apply(catalog, stateDir, entries, before.rows, mark);
+    apply(catalog, stateDir, read, before.rows, mark);
     return { filled: true };
   } catch (e) {
     if (o.required) throw e;
@@ -99,13 +100,18 @@ export async function fillMirror(project: Project, env: () => ProjectEnv, o: Fil
   }
 }
 
-interface Before { rows: Map<string, string>; filled: Filled | null }
+interface Before { rows: Map<string, string>; runs: Map<string, string | null>; filled: Filled | null }
+interface Read { entries: CatalogAsset[]; history: LakeHistory }
+const NOTHING: Read = { entries: [], history: { runs: [], confirmations: [], clock: null } };
 
 function mirrorNow(stateDir: string): Before {
-  if (!existsSync(join(stateDir, RUNS_DB_FILE))) return { rows: new Map(), filled: null };
+  if (!existsSync(join(stateDir, RUNS_DB_FILE))) return { rows: new Map(), runs: new Map(), filled: null };
   const db = RunsDb.open(stateDir);
   try {
-    return { rows: new Map(db.catalogAll().map((row) => [row.asset, JSON.stringify(row)])), filled: db.getSetting<Filled>(FILLED_SETTING) };
+    return {
+      rows: new Map(db.catalogAll().map((row) => [row.asset, JSON.stringify(row)])), runs: db.lakeRevisions(),
+      filled: db.getSetting<Filled>(FILLED_SETTING),
+    };
   } finally {
     db.close();
   }
@@ -143,13 +149,13 @@ function unread(p: Problem, filled: Filled | null): MirrorFill {
 
 type Catalog = typeof import("./catalog.ts");
 
-/** The entries the lake records, [] when nothing has written the lake yet. */
+/** The entries the lake records and the history this machine lacks, nothing when nothing has written the lake yet. */
 async function readLake(catalog: Catalog, project: Project, env: () => ProjectEnv, from: DuckWarehouse | "read" | "write",
-  required: boolean): Promise<CatalogAsset[]> {
-  const body = async (sql: Sql) => {
+  required: boolean, runs: ReadonlyMap<string, string | null>): Promise<Read> {
+  const body = async (sql: Sql): Promise<Read> => {
     const entries = await catalog.readLakeEntries(sql);
     await addPendingWrites(catalog, sql, entries);
-    return entries;
+    return { entries, history: await readHistory(sql, runs) };
   };
   const read = { purpose: "read what the lake records" };
   try {
@@ -170,7 +176,7 @@ async function readLake(catalog: Catalog, project: Project, env: () => ProjectEn
     }
   } catch (e) {
     // Nothing has written the lake: it records nothing.
-    if (e instanceof CroftError && e.code === "DB_NOT_FOUND") return [];
+    if (e instanceof CroftError && e.code === "DB_NOT_FOUND") return NOTHING;
     throw e;
   }
 }
@@ -199,12 +205,15 @@ async function addPendingWrites(catalog: Catalog, sql: Sql, entries: CatalogAsse
 
 /** Make the mirror say what `entries` say, in one transaction of runs.sqlite. `before`: the mirror as it was when the
  *  lake was about to be read; an entry that changed since is left as it is. */
-function apply({ allCatalog, getCatalog, putCatalog }: Catalog, stateDir: string, entries: readonly CatalogAsset[],
+function apply({ allCatalog, getCatalog, putCatalog }: Catalog, stateDir: string, { entries, history }: Read,
   before: ReadonlyMap<string, string>, mark: string | null): void {
   // A read-only command in a project with no history and an empty lake creates nothing.
-  if (entries.length === 0 && !existsSync(join(stateDir, RUNS_DB_FILE))) return;
+  if (entries.length === 0 && history.runs.length === 0 && !existsSync(join(stateDir, RUNS_DB_FILE))) return;
   const db = RunsDb.open(stateDir);
   try {
+    // First the history: an entry names the run that wrote its table only where that run is in it.
+    applyHistory(db, stateDir, history);
+    const built = (runId: string, asset: string) => db.stepsFor(runId).some((s) => s.asset === asset && s.status === "ok");
     db.transaction(() => {
       const there = new Map<string, CatalogEntry>(db.catalogAll().map((row) => [row.asset, row]));
       const changed = (asset: string): boolean => {
@@ -214,7 +223,7 @@ function apply({ allCatalog, getCatalog, putCatalog }: Catalog, stateDir: string
       for (const entry of entries) {
         if (changed(entry.asset)) continue;
         const prev = getCatalog(db, entry.asset);
-        const next = merged(prev, entry);
+        const next = merged(prev, entry, built);
         if (JSON.stringify(prev) !== JSON.stringify(next)) putCatalog(db, next, "run");
       }
       const recorded = new Set(entries.map((e) => e.asset));
@@ -229,15 +238,17 @@ function apply({ allCatalog, getCatalog, putCatalog }: Catalog, stateDir: string
 }
 
 /**
- * The lake's entry with what only this machine knows. The run that wrote the table is known here only while the table
- * is as that run left it; a write from elsewhere means this machine's checks no longer vouch for every row
- * (runs-db.ts lastStepChecks).
+ * The lake's entry with what only this machine knows. The run that wrote the table is the one the lake names, when the
+ * history has its step (`built`), or else the one known here while the table is as that run left it. A write no run of
+ * the history made means its checks no longer vouch for every row (runs-db.ts lastStepChecks).
  */
-function merged(prev: CatalogAsset | null, lake: CatalogAsset): CatalogAsset {
+function merged(prev: CatalogAsset | null, lake: CatalogAsset, built: (runId: string, asset: string) => boolean): CatalogAsset {
   const record = { ...lake.lake! };
-  if (!prev || prev.kind !== lake.kind) return { ...lake, lake: { ...record, elsewhere: true } };
+  /** The run that wrote what the table holds, when the history has its step, whichever machine ran it. */
+  const writer = record.writer !== undefined && built(record.writer, lake.asset) ? record.writer : null;
+  if (!prev || prev.kind !== lake.kind) return writer ? { ...lake, lastRunId: writer, lake: record } : { ...lake, lake: { ...record, elsewhere: true } };
   const untouched = prev.lastLoadedAt === lake.lastLoadedAt && prev.lastReplacedAt === lake.lastReplacedAt;
-  if (!untouched || prev.lake?.elsewhere) record.elsewhere = true;
+  if (!writer && (!untouched || prev.lake?.elsewhere)) record.elsewhere = true;
   const sameShape = prev.write === lake.write && JSON.stringify(prev.key) === JSON.stringify(lake.key);
   const out: CatalogAsset = {
     ...lake,
@@ -245,7 +256,7 @@ function merged(prev: CatalogAsset | null, lake: CatalogAsset): CatalogAsset {
     cursor: prev.cursor && sameShape
       ? { field: prev.cursor.field, value: record.cursorValue, type: record.cursorType, unit: record.cursorUnit ?? prev.cursor.unit }
       : null,
-    lastRunId: untouched ? prev.lastRunId : null,
+    lastRunId: writer ?? (untouched ? prev.lastRunId : null),
     columns: lake.columns.map((c) => {
       const keys = prev.columns.find((x) => x.name === c.name)?.jsonKeys;
       return keys ? { ...c, jsonKeys: keys } : c;

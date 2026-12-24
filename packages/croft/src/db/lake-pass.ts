@@ -26,6 +26,7 @@ import {
   type StepName,
 } from "./lake-maintenance.ts";
 import { markerStatement } from "./modes.ts";
+import { syncHistory } from "../history/lake-history.ts";
 import { ensureState, MAINTENANCE_RETRY, maintenanceDue, type MaintenanceState, type PassSummary, writeState } from "./lake-maintenance-state.ts";
 import { storeTlsProblem } from "./store-tls.ts";
 import { openWarehouse } from "./warehouse.ts";
@@ -169,9 +170,11 @@ export async function maintainProject(project: Project, env: ProjectEnv, o: Main
         outcome = { status: "failed", problem: p };
       }
     } finally {
+      finish(runs, o.now, outcome, attempted);
+      // The clock every machine of the lake goes by, while the lake is still held (D216).
+      if (attempted && !held?.signal.aborted) await syncHistory({ project, env, warehouse, runs, clock: true, now: o.now });
       await held?.release();
       await warehouse.close();
-      finish(runs, o.now, outcome, attempted);
     }
     return outcome;
   } finally {

@@ -25,6 +25,7 @@
 // snapshot a trashed version was taken from), or is the newest snapshot. Everything else is expired.
 import type { Sql } from "../core/types.ts";
 import { TRASH_RETENTION } from "../safety/trash.ts";
+import { pruneHistory } from "../history/lake-history.ts";
 import { ASSET_TABLES, INLINE_MAX_ROWS, inliningLimit, kindOfObjects, STATE_SPECS, stateObjects } from "./bookkeeping.ts";
 import { isConnectionError } from "./lake.ts";
 import { LAKE_ALIAS } from "./modes.ts";
@@ -507,7 +508,11 @@ export async function runPass(sql: Sql, o: PassOptions): Promise<PassReport> {
       });
     }
   };
-  await step("prune", async () => pruneBookkeeping(sql, { filesInStore: (before.bookkeepingFiles ?? 0) > 0, ...(o.reinlineMaxRows !== undefined ? { maxRows: o.reinlineMaxRows } : {}) }));
+  await step("prune", async () => {
+    // The run history past what is kept (D216) first: its rows are in the catalog, with the rest of croft's bookkeeping.
+    await pruneHistory(sql, o.now);
+    return pruneBookkeeping(sql, { filesInStore: (before.bookkeepingFiles ?? 0) > 0, ...(o.reinlineMaxRows !== undefined ? { maxRows: o.reinlineMaxRows } : {}) });
+  });
   await step("flush", async () => {
     // The assets' schema alone (D162): the rows of `_croft` are a few at a time, and read on every run, so they are kept where a read of them is
     // one round trip to the catalog, not a list and a range read of a Parquet file for each table in the store.

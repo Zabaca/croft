@@ -120,9 +120,25 @@ The scheduler does not ask at every tick, so that a catalog that sleeps while id
 something, and otherwise once an hour in a project with a transform. What another machine loaded reaches it at its next
 start or within the hour. `croft serve` asks when `/status` is requested, at most once a minute.
 
-Run history stays on the machine that ran: `croft logs`, a run's duration, the scheduler's approvals and state, and the
-trash. So `croft status` shows a write this machine's run history does not have (another machine made it, or `.croft/`
-is new) as `2 h ago, elsewhere`, with no run id.
+Each run is recorded in the lake as it ends, so every machine has it: `croft logs --runs`, `croft logs <asset>` and
+`croft wait` show another machine's runs, a failed step with its error and the last 200 lines of its log (64 KB, secrets
+redacted). That is all of a log that leaves its machine, and it is rows of the catalog, not files in the bucket. A
+confirmation asked for on one machine is confirmed on another, once; a `restore` is confirmed where the trash is. Request
+budgets (`croft docs HTTP_BUDGET_SPENT`) count what every machine sent, to the minute; a run that was killed leaves its
+count on its own machine. Maintenance has one clock. A run whose machine stopped is recorded `crashed` by the next
+machine that takes the lake.
+
+A run that could not send its record says nothing and tries again at the machine's next command that writes the lake.
+So does a confirmation asked for while another machine holds the lake (croft waits 5 s for it): until then only the
+machine that asked can confirm it.
+The lake keeps 90 days of history and always the last 20 runs of each job; the maintenance pass removes the rest.
+
+A job may say how long it can go without a good run, with `"jobs": {"nightly": {"overdueAfterHours": 26}}` in
+croft.json (`croft docs JOB_OVERDUE`).
+
+What stays on its machine: the whole logs, the scheduler's approvals and state, and the trash. A run made before this
+croft stays on the machine that ran it, so `croft status` shows a write no history has as `2 h ago, elsewhere`, with no
+run id.
 
 With the catalog unreachable:
 
@@ -161,7 +177,7 @@ never run the project's pipeline at once and never ask an API for the same page 
   away) fails with LAKE_LEASE_LOST: it stops fetching and no write of it commits. A request it had in flight may still
   have reached the API, and the next holder asks again.
 - **Poolers.** croft asks for the lease with single statements, so a pooler in transaction mode serves it.
-- **Limits.** Run history, schedules and crash recovery stay each machine's own. Maintenance waits while a backup
+- **Limits.** Schedules stay each machine's own, and so does the recovery of a killed run's own files. Maintenance waits while a backup
   copies, on any machine that has the writer's login. A lake with a SQLite catalog (one machine's folder) has no lease:
   one machine writes it. A croft older than the lease ignores it, so upgrade every machine that writes a lake; `croft
   doctor` names one that has not (LAKE_OTHER_WRITER).

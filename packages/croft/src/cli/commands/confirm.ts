@@ -22,6 +22,8 @@
 // A destructive step that ran without spending the token would be croft's bug, reported as INTERNAL_ERROR.
 import { CroftError, EXIT } from "../../core/errors.ts";
 import type { Confirmation, Envelope, Problem } from "../../core/types.ts";
+import { syncProject } from "../../history/lake-history.ts";
+import { fillMirror } from "../../history/lake-mirror.ts";
 import { Confirmations } from "../../safety/confirm.ts";
 import type { CommandImpl, CommandResult, Ctx } from "../command.ts";
 import { type Dispatch, main, scanArgv } from "../main.ts";
@@ -145,6 +147,8 @@ export const confirm: CommandImpl<ConfirmData> = {
         hint: "usage: croft confirm <token> (tokens look like c_7f3a9e); run it only after the user said yes",
       });
     }
+    // A token asked for on another machine of a lake is in the lake, and so is that it was spent (D216).
+    if (ctx.project.config.lake) await fillMirror(ctx.project, () => ctx.env, { writes: true });
     // Unknown, used or expired: refused here, before the stored command runs at all (tokens are single-use).
     const stored: Confirmation = confirmations(ctx, token, (c) => c.usable(token));
     const argv = confirmArgv(stored.command, ctx.json);
@@ -186,6 +190,7 @@ export const confirm: CommandImpl<ConfirmData> = {
     if (dispatch.confirmationNotNeeded || (!spent && ok && exit === EXIT.OK)) {
       // Nothing destructive was left to do: a plain run. Spend the token anyway (single use).
       if (!spent) confirmations(ctx, token, (c) => c.spendUnused(token));
+      await syncProject(ctx.project, ctx.env);
       outcome = "not_needed";
       note = `${stored.command} did not need confirmation ${token}: nothing destructive was left to do, so it ran as a plain command. The token is spent.`;
     } else if (spent) {

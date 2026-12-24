@@ -23,7 +23,7 @@ afterEach(() => {
 });
 
 const EXPECTED_COLUMNS: Record<string, string[]> = {
-  runs: ["id", "trigger", "human", "argv", "pid", "proc_start", "boot_id", "started_at", "finished_at", "status", "summary"],
+  runs: ["id", "trigger", "human", "argv", "pid", "proc_start", "boot_id", "started_at", "finished_at", "status", "summary", "job", "lake"],
   steps: ["run_id", "asset", "attempt", "status", "reason", "started_at", "finished_at", "rows_in", "added", "updated",
     "error", "code_hash", "log_path"],
   leases: ["asset", "run_id", "pid", "proc_start", "boot_id", "since"],
@@ -31,7 +31,7 @@ const EXPECTED_COLUMNS: Record<string, string[]> = {
   lock_waiters: ["pid", "purpose", "since"],
   schedule_state: ["asset", "phrase", "cron", "file_hash", "last_fire_at", "last_attempt_at", "approved_code_hash"],
   tick: ["id", "pid", "proc_start", "heartbeat_at"],
-  confirmations: ["token", "command", "impact", "impact_hash", "created_at", "expires_at", "used_at"],
+  confirmations: ["token", "command", "impact", "impact_hash", "created_at", "expires_at", "used_at", "lake"],
   catalog: ["asset", "json", "source", "refreshed_at"],
   settings: ["key", "value"],
   http_requests: ["host", "at", "run_id", "asset"],

@@ -18,6 +18,7 @@ import type { CommandResult, Ctx, OptionValues } from "../cli/command.ts";
 import { LAUNCH_ENV } from "../cli/launcher.ts";
 import { CroftError, exitCodeFor, problem } from "../core/errors.ts";
 import type { Problem } from "../core/types.ts";
+import { syncProject } from "../history/lake-history.ts";
 import { logDir } from "../history/logs.ts";
 import { RunsDb } from "../history/runs-db.ts";
 import { commandText, type ProjectEnv } from "../project/env.ts";
@@ -188,6 +189,8 @@ async function afterCommand(ctx: Ctx, project: Project, run: RunSummary, after: 
   } catch {
     // The result and the alert still say it.
   }
+  // The record the lake has says the run was good: it is sent again (D216).
+  await syncProject(project, env);
   return failed;
 }
 

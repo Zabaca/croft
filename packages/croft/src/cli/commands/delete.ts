@@ -37,6 +37,7 @@ import { refreshReadCopy } from "../../db/readcopy.ts";
 import { type DuckWarehouse, openWarehouse } from "../../db/warehouse.ts";
 import { type Lease, lakeWaitText } from "../../db/lake-lease.ts";
 import { baseFrom, type CatalogAsset, getCatalog, putCatalog, readCatalogEntry } from "../../history/catalog.ts";
+import { syncHistory } from "../../history/lake-history.ts";
 import { fillMirror } from "../../history/lake-mirror.ts";
 import { acquire, release } from "../../history/leases.ts";
 import { logPath, openLog } from "../../history/logs.ts";
@@ -328,6 +329,8 @@ export async function carryOut<T>(ctx: Ctx, s: Session, a: CarryOut<T>): Promise
     throw e;
   } finally {
     release(s.runs, runId);
+    // The run, and the token it spent, for the other machines; while the lake is still held (D216).
+    await syncHistory({ project: s.project, env: ctx.env, warehouse: s.warehouse, runs: s.runs });
     await lake?.release();
   }
 }
@@ -504,6 +507,7 @@ export const del: CommandImpl<DeleteData> = {
         const readers = await rebuildOf(i.downstream);
         if (!s.ask) {
           const c = new Confirmations(s.runs).create({ command, impact });
+          await syncHistory({ project, env: ctx.env, warehouse: s.warehouse, runs: s.runs });
           const { head, first, held } = impactLines(i, readers);
           problems.push(confirmationProblem(c, head, first, held));
           return { data: data(i, "needs_confirmation", readers), problems, next: [], confirmation: c };

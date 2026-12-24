@@ -35,8 +35,10 @@ export type StaleReason = "expired" | "impact_changed" | "used" | "superseded";
  *  compared again. */
 const SUPERSEDED = "superseded:";
 
-interface Row { token: string; command: string; impact: string; impact_hash: string; created_at: string;
+/** A token as runs.sqlite and a lake keep it. */
+export interface StoredConfirmation { token: string; command: string; impact: string; impact_hash: string; created_at: string;
   expires_at: string; used_at: string | null }
+type Row = StoredConfirmation;
 
 /**
  * Hash of what the user agreed to. It covers what the action does (asset, action, rows,
@@ -151,12 +153,12 @@ export class Confirmations {
    */
   supersede(command: string, by: string | null): number {
     return this.db.sqlite
-      .query("UPDATE confirmations SET used_at = ?, impact_hash = ? WHERE command = ? AND used_at IS NULL AND token <> ?")
+      .query("UPDATE confirmations SET used_at = ?, impact_hash = ?, lake = NULL WHERE command = ? AND used_at IS NULL AND token <> ?")
       .run(this.db.nowIso(), `${SUPERSEDED}${by ?? ""}`, command, by ?? "").changes;
   }
 
   private claim(token: string): boolean {
-    return this.db.sqlite.query("UPDATE confirmations SET used_at = ? WHERE token = ? AND used_at IS NULL")
+    return this.db.sqlite.query("UPDATE confirmations SET used_at = ?, lake = NULL WHERE token = ? AND used_at IS NULL")
       .run(this.db.nowIso(), token).changes === 1;
   }
 
@@ -187,6 +189,30 @@ export class Confirmations {
       if (won) this.supersede(row.command, token);
       return won;
     });
+  }
+
+  /** The tokens a lake does not have as they stand (history/lake-history.ts). */
+  unsent(): StoredConfirmation[] {
+    return this.db.sqlite.query(
+      "SELECT token, command, impact, impact_hash, created_at, expires_at, used_at FROM confirmations WHERE lake IS NULL").all() as StoredConfirmation[];
+  }
+
+  /** The lake has these as they were read here: one spent since stays unsent. */
+  markSent(rows: readonly StoredConfirmation[]): void {
+    const mark = this.db.sqlite.query("UPDATE confirmations SET lake = 1 WHERE token = ? AND used_at IS ?");
+    for (const r of rows) mark.run(r.token, r.used_at);
+  }
+
+  /** Tokens as a lake has them: one this machine lacks is added, and one spent elsewhere is spent here. */
+  receive(rows: readonly StoredConfirmation[]): void {
+    const insert = this.db.sqlite.query(
+      `INSERT INTO confirmations (token, command, impact, impact_hash, created_at, expires_at, used_at, lake)
+       VALUES (?, ?, ?, ?, ?, ?, ?, 1) ON CONFLICT (token) DO UPDATE SET used_at = excluded.used_at, impact_hash = excluded.impact_hash, lake = 1
+       WHERE confirmations.used_at IS NULL AND excluded.used_at IS NOT NULL`);
+    const forgotten = new Date(this.db.now().getTime() - KEEP_MS).toISOString();
+    for (const r of rows) {
+      if (r.expires_at >= forgotten) insert.run(r.token, r.command, r.impact, r.impact_hash, r.created_at, r.expires_at, r.used_at);
+    }
   }
 
   private row(token: string): Row | null {

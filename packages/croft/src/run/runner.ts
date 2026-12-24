@@ -120,6 +120,8 @@ import { isSourceFailure, lastGoodAt, latestLoad, type LoadState, loadState, noG
 import { backfillUnsupported, buildFirst, isGlob, loadErrors, planRun, type PlannedStep, rebuildSelectors, type RunPlan, skipProblem } from "./plan.ts";
 import { rebuildQuestion, Rebuilds, rebuildTrashes } from "./rebuild.ts";
 import { redactValue } from "./redact.ts";
+import { sendHistory } from "../history/lake-history.ts";
+import { overdueJobs } from "../schedule/overdue.ts";
 import { runSqlStep } from "./sql.ts";
 import { staleReasons } from "./staleness.ts";
 import type { ConfirmDecider, ConfirmRequest, StepInput, StepOutcome } from "./step.ts";
@@ -194,6 +196,8 @@ export interface RunnerOptions {
   argv: readonly string[];
   /** A detached run's id, chosen by the parent. */
   runId?: string;
+  /** `croft run --unattended --job <name>`. */
+  job?: string | null;
   trigger?: RunTrigger;
   /** A person started the run (a terminal, Claude Code), not the scheduler: a successful step approves its code
    *  (§6 scheduler hold), and the cost guard may ask for a confirmation. Default true. */
@@ -692,6 +696,7 @@ async function ranNothing(o: RunnerOptions, runs: RunsDb, why: CroftError, event
   const asked = await askedFor(project, o.selectors);
   const run = runs.createRun({
     ...(o.runId ? { id: o.runId } : {}), trigger: o.trigger ?? "manual", human: o.human ?? true, argv: [...o.argv], timeZone: project.timezone,
+    job: o.job ?? null,
   });
   const runId = run.id;
   const log = events ?? new EventLog(project.paths.stateDir, runId, o.onEvent, redact);
@@ -809,8 +814,11 @@ async function runSteps(o: RunnerOptions): Promise<RunOutcome> {
       throw e;
     }
 
+    // Said before this run is one of them: what was overdue as it began (D216).
+    const overdue = overdueJobs(project.config, runs, clock());
     const run = runs.createRun({
       ...(o.runId ? { id: o.runId } : {}), trigger: o.trigger ?? "manual", human: o.human ?? true, argv: [...o.argv], timeZone: project.timezone,
+      job: o.job ?? null,
     });
     const runId = run.id;
     const runStartedMs = Date.now();
@@ -828,7 +836,7 @@ async function runSteps(o: RunnerOptions): Promise<RunOutcome> {
     await lease?.tag(runId);
 
     const reserved = stateDirProblem(project);
-    const problems: Problem[] = [...(reserved ? [reserved] : []), ...rec.problems, ...plan.problems];
+    const problems: Problem[] = [...(reserved ? [reserved] : []), ...rec.problems, ...plan.problems, ...overdue];
     const results = new Map<string, StepResult>();
     /** A scheduled run: assets another run held when this one took its leases (overlaps skip, §8), by holder. */
     const leasedBy = new Map<string, string>();
@@ -862,7 +870,7 @@ async function runSteps(o: RunnerOptions): Promise<RunOutcome> {
       }
       return out;
     };
-    const finish = (): RunOutcome => {
+    const finish = async (): Promise<RunOutcome> => {
       const steps = order.map((n) => results.get(n)).filter((r): r is StepResult => r !== undefined);
       const interrupted = runSignal.aborted && (croftError(runSignal.reason)?.code ?? "INTERRUPTED") === "INTERRUPTED";
       if (interrupted && !problems.some((p) => p.code === "INTERRUPTED")) problems.push({ ...(croftError(runSignal.reason) ?? interruptedError()).problem, runId });
@@ -889,7 +897,12 @@ async function runSteps(o: RunnerOptions): Promise<RunOutcome> {
       });
       release(runs, runId);
       const stored = redactValue(summary, env);
+      // Into the lake before runs.sqlite says ended: whoever sees the run ended finds it there (D216). A run that lost
+      // the lake writes nothing more, and the next one sends it.
+      const sent = lakeRead && warehouse && !lease?.signal.aborted
+        ? await sendHistory({ project, env, warehouse, runs, ending: { runId, status, summary: stored } }) : null;
       runs.finishRun(runId, status, stored);
+      sent?.();
       // Whatever the run's end: a failed run kept its staging for 3 days "for inspection" (7 MB in a lake trial), and nothing reads it: the
       // error is in `croft logs`, and a rerun extracts again. What a process that died leaves is reconcile's and pruneStaging's (D164).
       rmSync(join(paths.stateDir, "staging", runId), { recursive: true, force: true });
@@ -939,7 +952,7 @@ async function runSteps(o: RunnerOptions): Promise<RunOutcome> {
           problems.push({ ...err.problem, runId: err.problem.runId ?? runId });
           const why = err.code === "ASSET_BUSY" ? `${err.problem.asset} is busy (run ${err.problem.runId})` : err.problem.message;
           for (const s of plan.steps) skipped(s, why);
-          return finish();
+          return await finish();
         }
       }
 
@@ -1392,11 +1405,11 @@ async function runSteps(o: RunnerOptions): Promise<RunOutcome> {
           own.resolve();
         }
       }));
-      return finish();
+      return await finish();
     } catch (e) {
       // A croft bug outside any step: record it and end the run, rather than leave it "running" until reconcile.
       problems.push({ ...(croftError(e) ?? internal(e)).problem, runId });
-      return finish();
+      return await finish();
     } finally {
       o.signal?.removeEventListener("abort", onOuterAbort);
       release(runs, runId);

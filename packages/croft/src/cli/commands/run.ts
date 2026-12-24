@@ -328,6 +328,7 @@ export const run: CommandImpl<RunData | DryRunData> = {
       const delays = retryDelays(ctx.processEnv);
       const out = await executeRun({
         project, env: ctx.env, selectors, argv, trigger: due ? "schedule" : unattended ? "unattended" : confirmToken !== undefined ? "confirm" : "manual",
+        ...(unattended && str(v.job) !== undefined ? { job: str(v.job)! } : {}),
         human: !due && !unattended, interactive, planner, ...(unattended ? { unattended: true } : {}),
         ...(runIdFlag ? { runId: runIdFlag } : {}), ...(from !== undefined ? { from } : {}), allowShrink, ...(rebuild ? { rebuild } : {}),
         ...(confirmToken !== undefined ? { confirmToken } : {}),

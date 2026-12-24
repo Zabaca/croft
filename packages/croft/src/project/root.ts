@@ -25,8 +25,9 @@ export type WebhookFormat = "json" | "text";
 /** The command `croft run --unattended` runs after a good run (D213): an argv, no shell; its time limit; and the secrets
  *  it is handed, which it gets none of otherwise. */
 export interface AfterConfig { command: string[]; timeoutMs: number; secrets: string[] }
-/** One named job (`croft run --unattended --job <name>`). `after`: absent means croft.json's own, null means none. */
-export interface JobConfig { after?: AfterConfig | null }
+/** One named job (`croft run --unattended --job <name>`). `after`: absent means croft.json's own, null means none.
+ *  `overdueAfterHours`: with no good run of it for longer, runs and status say so (D216). */
+export interface JobConfig { after?: AfterConfig | null; overdueAfterHours?: number }
 export interface ServeConfig {
   port: number; host: string; queryTimeoutMs: number; maxConcurrent: number; maxBytes: number; maxRows: number; allowOrigins: string[];
   /** The tables a key may read (D122), by name; none by default, and with none every key query is refused. */
@@ -157,7 +158,7 @@ export const CONFIG_KEYS: { key: string; type: string; default: string; descript
   { key: "after.command", type: "string[]", default: "null", description: "a command, run from the project folder without a shell, after each good `croft run --unattended`, e.g. [\"bun\", \"scripts/publish.ts\"] (croft docs unattended)" },
   { key: "after.timeout", type: "string", default: `"${DEFAULTS.after.timeout}"`, description: "how long the after command may take before it is stopped, e.g. \"10m\" (1 second to 24 hours)" },
   { key: "after.secrets", type: "string[]", default: "[]", description: "the NAMES of the secrets (or other variables) the after command is handed; besides them it gets only what a program needs to run (PATH, HOME and the like)" },
-  { key: "jobs", type: "object", default: "{}", description: "named jobs for `croft run --unattended --job <name>`, each with its own \"after\", or false to run nothing; a job without one uses the top-level \"after\": {\"nightly\": {\"after\": false}}" },
+  { key: "jobs", type: "object", default: "{}", description: "named jobs for `croft run --unattended --job <name>`, each with its own \"after\", or false to run nothing; a job without one uses the top-level \"after\": {\"nightly\": {\"after\": false}}. With \"overdueAfterHours\": 30, every run and croft status warn once the job has had no good run for that long" },
 ];
 
 const TOP_KEYS = ["$schema", "database", "timezone", "readCopy", "serverMode", "lake", "notify", "concurrency", "run", "http", "serve", "stateDir", "secretsFrom", "after", "jobs"];
@@ -170,7 +171,7 @@ const SERVER_MODE_KEYS = ["enabled", "acceptFullCopyCost", "quackHost", "quackPo
 const SHARED_TABLE = /^[a-z][a-z0-9_]*$/;
 const NOTIFY_KEYS = ["desktop", "webhook", "webhookSecret", "webhookFormat", "pingSecret"];
 const AFTER_KEYS = ["command", "timeout", "secrets"];
-const JOB_KEYS = ["after"];
+const JOB_KEYS = ["after", "overdueAfterHours"];
 /** A job's name as it may sit in a message, a log line and CROFT_JOB. */
 const JOB_NAME = /^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/;
 /** A secret's name, as .env takes it (project/env.ts). */
@@ -680,6 +681,13 @@ export function validateConfig(raw: unknown, locate: Locate = () => undefined, p
           add(at, message, hint);
         }
         jobs[name] = v.after === undefined ? {} : { after: v.after === null ? null : afterOf(own, v.after) };
+        const hours = v.overdueAfterHours;
+        if (hours === undefined) continue;
+        if (typeof hours === "number" && Number.isFinite(hours) && hours > 0) jobs[name]!.overdueAfterHours = hours;
+        else {
+          const at = joinPath(path, "overdueAfterHours");
+          add(at, `"${at}" must be a number of hours above 0; found ${show(hours)}`, "write it like 30");
+        }
       }
     }
   }

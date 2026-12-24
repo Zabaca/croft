@@ -54,6 +54,7 @@ import { newerStorage } from "../db/connect.ts";
 import { lakeOption } from "../db/lake.ts";
 import type { DuckWarehouse, LeaseSql } from "../db/warehouse.ts";
 import type { Lease } from "../db/lake-lease.ts";
+import { renameHistory, syncHistory } from "../history/lake-history.ts";
 import { fillMirror } from "../history/lake-mirror.ts";
 import type { CatalogAsset } from "../history/catalog.ts";
 import { newRunId, RUNS_DB_FILE, RunsDb } from "../history/runs-db.ts";
@@ -908,6 +909,7 @@ async function renameInWarehouse(w: DuckWarehouse, runs: RunsDb, plan: RenamePla
         for (const [table, column] of STATE_MOVES) await bk.rekey(table, column, from, to);
         await bk.rekey("inputs", "input", from, to);
         await renameLastGood(tx, from, to, clockNow().toISOString());
+        await renameHistory(tx, from, to);
       }
       let rows: number | null = null;
       if (fromRel === "table" || toRel === "table") {
@@ -1319,6 +1321,7 @@ export async function applyRename(root: string, plan: RenamePlan, o: ApplyRename
     throw err;
   } finally {
     if (runId) release(runs, runId);
+    if (runId && warehouse) await syncHistory({ project, env: o.env ?? ProjectEnv.load(project.root), warehouse, runs });
     runs.close();
     await lake?.release();
     await warehouse?.close();

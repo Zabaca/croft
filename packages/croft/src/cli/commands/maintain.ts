@@ -19,6 +19,8 @@ import { existsSync } from "node:fs";
 import { join } from "node:path";
 import { CroftError, problem } from "../../core/errors.ts";
 import type { LockHolder, Problem } from "../../core/types.ts";
+import { syncProject } from "../../history/lake-history.ts";
+import { fillMirror } from "../../history/lake-mirror.ts";
 import { RunsDb, RUNS_DB_FILE } from "../../history/runs-db.ts";
 import { deleteOrphansOf, listOrphansOf, type MaintenancePlan, maintainIfDue, maintainProject, type PassOutcome, planProject, retryKnob } from "../../db/lake-pass.ts";
 import { lakeWaitText } from "../../db/lake-lease.ts";
@@ -158,6 +160,7 @@ async function orphans(ctx: Ctx): Promise<CommandResult<MaintainData>> {
   // The age a file must be older than is fixed when the list is made, and the confirmation carries it: confirming lists and deletes with the
   // cutoff the person was shown, not with a clock that has moved on.
   let cutoff = orphanCutoff(ctx.now());
+  if (token !== undefined && project.config.lake) await fillMirror(project, () => ctx.env, { writes: true });
   if (token !== undefined && existsSync(join(stateDir, RUNS_DB_FILE))) {
     const peek = RunsDb.open(stateDir);
     try {
@@ -180,6 +183,7 @@ async function orphans(ctx: Ctx): Promise<CommandResult<MaintainData>> {
     if (token === undefined) {
       if (!ask) {
         const c = confirmations.create({ command: COMMAND, impact: orphanImpact(found, cutoff) });
+        await syncProject(project, ctx.env);
         return {
           data: data(ctx, "needs_confirmation", { orphans: listed }),
           problems: [confirmationProblem(c, head, null, "they are gone for good: they are not in the trash, and not in any snapshot")],
@@ -207,6 +211,7 @@ async function orphans(ctx: Ctx): Promise<CommandResult<MaintainData>> {
         // The files are gone; a token left open meets a changed list.
       }
     }
+    await syncProject(project, ctx.env);
     return { data: data(ctx, "orphans_deleted", { orphans: { files: done, deleted: done.length, olderThan: cutoff.toISOString() } }), problems: [], next: [] };
   } finally {
     runs.close();

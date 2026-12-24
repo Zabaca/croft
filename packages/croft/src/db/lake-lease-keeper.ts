@@ -45,13 +45,18 @@ export type Command =
   | { cmd: "tag"; runId: string }
   | { cmd: "check" }
   | { cmd: "release"; clean: boolean }
-  | { cmd: "others"; prefix: string };
+  | { cmd: "others"; prefix: string }
+  | { cmd: "dead" }
+  | { cmd: "buried" };
 
 export type Reply =
-  | { ok: true; fence?: number; others?: number; clean?: boolean }
+  | { ok: true; fence?: number; others?: number; clean?: boolean; dead?: DeadHolder[] }
   | { ok: false; why: "held"; holder: LeaseHolder | null }
   | { ok: false; why: "lost"; holder: LeaseHolder | null }
   | { ok: false; why: "error"; code: string | null; message: string };
+
+/** A holder that did not give the lease up cleanly, with the run it named: the next one records that run (db/lake-lease.ts). */
+export interface DeadHolder { runId: string; what: string; host: string; since: string }
 
 /** What the process says unasked. */
 export type KeeperEvent =
@@ -61,9 +66,15 @@ export type KeeperEvent =
 
 const DDL = `CREATE TABLE IF NOT EXISTS ${LEASE_TABLE} (name text PRIMARY KEY, holder text NOT NULL, fence bigint NOT NULL,
   run_id text, what text NOT NULL, host text NOT NULL, taken_at timestamptz NOT NULL, expires_at timestamptz NOT NULL,
-  clean boolean NOT NULL DEFAULT false)`;
+  clean boolean NOT NULL DEFAULT false, dead text)`;
 
 const EXPIRES = (param: number) => `clock_timestamp() + $${param}::float8 * interval '1 millisecond'`;
+
+/** The row's list of holders that did not give it up cleanly and whose runs nobody has recorded yet, with the one being
+ *  replaced added. A take clears nothing: a holder that dies before it records them leaves them to the next. */
+const DEAD = `CASE WHEN l.holder = excluded.holder OR l.expires_at = '-infinity' OR l.run_id IS NULL THEN l.dead
+    ELSE (coalesce(l.dead, '[]')::jsonb || jsonb_build_array(jsonb_build_object('runId', l.run_id, 'what', l.what,
+      'host', l.host, 'since', floor(extract(epoch FROM l.taken_at)))))::text END`;
 
 /** One statement: it takes the row only when there is none, its time has run out, it is this holder's already (a
  *  take whose answer was lost and is asked again, which keeps its number), or it is the holder `$7` that this machine
@@ -74,7 +85,7 @@ const TAKE = `INSERT INTO ${LEASE_TABLE} AS l (name, holder, fence, run_id, what
   ON CONFLICT (name) DO UPDATE SET holder = excluded.holder,
     fence = CASE WHEN l.holder = excluded.holder THEN l.fence ELSE l.fence + 1 END,
     run_id = excluded.run_id, what = excluded.what, host = excluded.host, taken_at = excluded.taken_at, expires_at = excluded.expires_at,
-    clean = (l.expires_at = '-infinity')
+    clean = (l.expires_at = '-infinity'), dead = ${DEAD}
   WHERE l.expires_at <= clock_timestamp() OR l.holder = excluded.holder OR l.holder = $7
   RETURNING fence::text AS fence, clean::text AS clean`;
 
@@ -254,6 +265,15 @@ class Keeper {
       if (!rows.length) return { ok: false, why: "lost", holder: await this.holder(mine.name) };
       mine.fence = command.to;
       return { ok: true, fence: command.to };
+    }
+    if (command.cmd === "dead") {
+      const [r] = await this.query(`SELECT dead FROM ${LEASE_TABLE} ${MINE}`, key);
+      const dead = JSON.parse(r?.dead ?? "[]") as { runId: string; what: string; host: string; since: number }[];
+      return { ok: true, dead: dead.map((d) => ({ ...d, since: new Date(d.since * 1000).toISOString() })) };
+    }
+    if (command.cmd === "buried") {
+      await this.query(`UPDATE ${LEASE_TABLE} SET dead = NULL ${MINE}`, key);
+      return { ok: true };
     }
     if (command.cmd === "tag") {
       await this.query(`UPDATE ${LEASE_TABLE} SET run_id = $4 ${MINE}`, [...key, command.runId]);

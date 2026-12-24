@@ -111,6 +111,8 @@ Its output is on stderr and in .croft/logs/<runId>/_after.log, never in the aler
 steps, and croft status says when the last one failed. Past 10,000 lines or 1 MB only the last lines are kept.
 
 --job <name> takes the "after" of jobs.<name> in place of the top-level one; a job without "after" uses that one.
+jobs.<name>.overdueAfterHours says how long that job can go without a good run before every run and croft status
+call it overdue (croft docs JOB_OVERDUE).
 "after": false runs nothing, at the top or for a job. --no-after runs none, for a run you start by hand.
 
 ## A cron line

@@ -100,9 +100,9 @@ export interface WriteOptions {
   /** A write that does not write the lake (`transaction: false` bodies that write a trash file, with the lake only read): no commit tag,
    *  no record of the writer, no second try. Default true; a file warehouse ignores it. */
   touchesLake?: boolean;
-  /** The write by which a new holder of the lake's lease puts its number there (holdLease): nothing else is written, not even the
-   *  record of which machine wrote. */
-  fenceOnly?: true;
+  /** A write that records no writer (which machine wrote the lake's data): the one by which a new holder of the lease puts its
+   *  number there (holdLease), and records about runs (history/lake-history.ts). The lease is checked as for any write. */
+  unrecorded?: true;
   /** Tests only: the tag the lake commit carries, in place of a fresh one. */
   commitTag?: string;
   /** Ends the wait for the file (and for this process's earlier writes) at once: the signal's CroftError
@@ -697,7 +697,7 @@ export class DuckWarehouse implements Warehouse {
         const beforeCommit = async () => {
           ran = true;
           if (lease?.signal.aborted) throw lease.signal.reason;
-          if (!o?.fenceOnly) await this.recordWriter(tx, o?.runId, lease !== null);
+          if (!o?.unrecorded) await this.recordWriter(tx, o?.runId, lease !== null);
           if (lease) await this.fence(tx, lease);
           await this.o.beforeLakeCommit?.({ attempt, tag });
           await conn.run(tagged(tag));
@@ -771,7 +771,7 @@ export class DuckWarehouse implements Warehouse {
     const lease = await this.takeLease(o);
     try {
       // After a clean holder nothing can still land, and the first write carries the number.
-      if (!lease.stamped && !lease.clean) await this.write("take the lake", async () => {}, { runId: o.runId ?? "", fenceOnly: true, ...(o.signal ? { signal: o.signal } : {}), ...(o.waitMs !== undefined ? { waitMs: o.waitMs } : {}) });
+      if (!lease.stamped && !lease.clean) await this.write("take the lake", async () => {}, { runId: o.runId ?? "", unrecorded: true, ...(o.signal ? { signal: o.signal } : {}), ...(o.waitMs !== undefined ? { waitMs: o.waitMs } : {}) });
     } catch (e) {
       await lease.release();
       throw e;

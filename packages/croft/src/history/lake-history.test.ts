@@ -1,0 +1,299 @@
+// A lake's history (history/lake-history.ts, D216): what one machine ran, asked, spent and cleaned is known to the next.
+// Each "machine" is a project folder of its own (its own .croft) naming the same lake, with its own CROFT_MACHINE_ID,
+// against a real Postgres and a test bucket, as in lake-mirror.test.ts.
+import { afterAll, beforeAll, describe, expect, test } from "bun:test";
+import { cpSync, existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { cli, cleanup, makeProject, type CliResult, writeFiles } from "../cli/commands/inspect-testkit.ts";
+import { lakeRigReady, type LakeRig, type RigLake, startLakeRig, useLake } from "../db/lake-testkit.ts";
+import { closeAllWarehouses, openWarehouse } from "../db/warehouse.ts";
+import { ensureHistory, KEEP_HISTORY, type LakeRun, pruneHistory, putRuns } from "./lake-history.ts";
+
+const ready = lakeRigReady();
+if (!ready.ready) console.warn(`[lake-history.test] SKIPPING the lake history tests: ${ready.skipReason}`);
+const maybe = ready.ready ? test : test.skip;
+
+let rig: LakeRig;
+beforeAll(async () => {
+  if (ready.ready) rig = await startLakeRig();
+}, 120_000);
+afterAll(async () => {
+  await closeAllWarehouses();
+  await rig?.stop();
+  await cleanup();
+});
+
+/** An ingest of a few rows that says a lot and then fails while files/down exists. */
+const NOISY = `import { fail, ingest } from "@zabaca/croft";
+import { existsSync } from "node:fs";
+import { join } from "node:path";
+export default ingest({
+  description: "noisy",
+  key: "id",
+  async *rows({ log }) {
+    if (existsSync(join(import.meta.dir, "../files/down"))) {
+      for (let i = 0; i < 2000; i++) log("line " + i + " " + "x".repeat(100));
+      log("the last thing it said");
+      fail("SOURCE_UNAVAILABLE", "the source is down");
+    }
+    yield [{ id: 1 }, { id: 2 }, { id: 3 }];
+  },
+});
+`;
+const FILES: Record<string, string> = { "assets/noisy.ts": NOISY };
+
+interface Machine { root: string; stateDir: string; env: Record<string, string>; lake: RigLake }
+
+function machine(lake: RigLake, id: string, o: { from?: Machine; files?: Record<string, string>; config?: Record<string, unknown> } = {}): Machine {
+  const p = makeProject({ files: o.from ? {} : o.files ?? FILES });
+  if (o.from) for (const d of ["assets", "files"]) cpSync(join(o.from.root, d), join(p.root, d), { recursive: true });
+  useLake(p.root, { block: lake.block, env: lake.env });
+  if (o.config) {
+    const file = join(p.root, "croft.json");
+    writeFileSync(file, JSON.stringify({ ...JSON.parse(readFileSync(file, "utf8")), ...o.config }));
+  }
+  return { root: p.root, stateDir: p.stateDir, lake, env: { CROFT_EXTENSION_DIR: ready.dir, CROFT_MACHINE_ID: id, CROFT_RETRY_DELAYS: "0,0", ...lake.env } };
+}
+
+const croft = (m: Machine, argv: string[], env: Record<string, string> = {}): Promise<CliResult> => cli([...argv, "--json"], { cwd: m.root, env: { ...m.env, ...env } });
+const run = async (m: Machine, argv: string[] = [], env: Record<string, string> = {}, exit = 0): Promise<CliResult> => {
+  const r = await croft(m, ["run", ...argv, "--foreground"], env);
+  expect(r.exit, r.stdout).toBe(exit);
+  return r;
+};
+const codes = (r: CliResult): string[] => r.json.problems.map((p: { code: string }) => p.code);
+
+/** The same in a process of its own. */
+async function own(m: Machine, argv: string[], env: Record<string, string> = {}): Promise<CliResult> {
+  const child = Bun.spawn([process.execPath, join(import.meta.dir, "../../bin/croft.mjs"), ...argv, "--json"], {
+    cwd: m.root, stdout: "pipe", stderr: "pipe", env: { PATH: process.env.PATH!, HOME: process.env.HOME!, ...m.env, ...env },
+  });
+  const [stdout, stderr, exit] = await Promise.all([new Response(child.stdout).text(), new Response(child.stderr).text(), child.exited]);
+  return { exit, stdout, stderr, json: JSON.parse(stdout) };
+}
+
+/** A process of its own where CROFT_NOW is the clock of everything it does. */
+const at = (m: Machine, hours: number, argv: string[]): Promise<CliResult> =>
+  own(m, argv, { CROFT_NOW: new Date(Date.parse("2026-03-01T00:00:00Z") + hours * 3_600_000).toISOString() });
+
+/** Every file under a lake's folder, relative to it. */
+function lakeFiles(lake: RigLake): string[] {
+  if (!existsSync(lake.files)) return [];
+  return (readdirSync(lake.files, { recursive: true }) as string[]).sort();
+}
+
+describe("a lake's history on a second machine", () => {
+  maybe("a failure on one machine is read on another: the run, the error and the last lines of the log, with no bucket", async () => {
+    const lake = await rig.lake();
+    const a = machine(lake, "machine-a");
+    await run(a);
+    writeFiles(a.root, { "files/down": "" });
+    const failed = await run(a, [], {}, 1);
+    const runId = failed.json.data.runId;
+    // The history is rows of the catalog: nothing of it is a file in the bucket, however long the log was.
+    expect(lakeFiles(lake).filter((f) => f.includes("_croft"))).toEqual([]);
+
+    // B reaches the catalog and no bucket.
+    const b = machine(lake, "machine-b", { from: a, config: {} });
+    const file = join(b.root, "croft.json");
+    const config = JSON.parse(readFileSync(file, "utf8"));
+    config.lake.bucket.endpoint = "127.0.0.1:1";
+    writeFileSync(file, JSON.stringify(config));
+
+    const listed = await croft(b, ["logs", "--runs"]);
+    expect(listed.json.data, listed.stdout).not.toBeNull();
+    expect(listed.json.data.runs.map((r: any) => [r.runId ?? r.id, r.status])).toContainEqual([runId, "failed"]);
+    const logs = await croft(b, ["logs", "noisy", "--failed"]);
+    const step = logs.json.data.steps[0];
+    expect([step.runId, step.status, step.error.code, step.error.message]).toEqual([runId, "failed", "SOURCE_UNAVAILABLE", expect.stringContaining("the source is down")]);
+    expect(step.lines.some((l: string) => l.includes("the last thing it said"))).toBe(true);
+    // The tail only: the first of the two thousand lines stayed on A.
+    const whole = await croft(b, ["logs", "noisy", "--failed", "--lines", "5000"]);
+    const lines: string[] = whole.json.data.steps[0].lines;
+    expect([lines.length <= 200, lines.join("\n").length <= 64 * 1024, lines.some((l) => l.includes("line 0 "))]).toEqual([true, true, false]);
+    // wait says of that run what A's run said.
+    const waited = await croft(b, ["wait", runId]);
+    expect([waited.exit, waited.json.data.status]).toEqual([1, "failed"]);
+    // status on B shows the failure.
+    const status = await croft(b, ["status"]);
+    expect(status.json.data.assets[0].status).toBe("failed");
+  }, 180_000);
+
+  maybe("what one machine asks to delete another confirms, once", async () => {
+    const lake = await rig.lake();
+    const a = machine(lake, "machine-a");
+    await run(a);
+    const asked = await croft(a, ["delete", "noisy"]);
+    expect(asked.exit, asked.stdout).toBe(5);
+    const token = asked.json.confirmation.token;
+
+    const b = machine(lake, "machine-b", { from: a });
+    const done = await croft(b, ["confirm", token]);
+    expect([done.exit, done.json.data.outcome], done.stdout).toEqual([0, "used"]);
+    for (const m of [a, b, machine(lake, "machine-c", { from: a })]) {
+      const again = await croft(m, ["confirm", token]);
+      expect([codes(again), again.json.problems[0].details.reason], again.stdout).toEqual([["CONFIRMATION_STALE"], "used"]);
+    }
+  }, 180_000);
+
+  maybe("asking to delete does not wait out another machine's run, and the next write sends what was asked", async () => {
+    const lake = await rig.lake();
+    const a = machine(lake, "machine-a");
+    await run(a);
+    await rig.pg.sql(`UPDATE public.croft_lease SET holder = 'other', run_id = NULL, what = 'a scheduled run', host = 'elsewhere', clean = false,
+      expires_at = clock_timestamp() + interval '1 hour' WHERE name = 'writer'`, lake.db);
+    // A process of its own, as a person's command is: it must not wait as long as a write does (90 s off a terminal).
+    const t0 = Date.now();
+    const asked = await own(a, ["delete", "noisy"]);
+    expect([asked.exit, Date.now() - t0 < 45_000], asked.stdout).toEqual([5, true]);
+    await rig.pg.sql("UPDATE public.croft_lease SET expires_at = '-infinity', clean = true WHERE name = 'writer'", lake.db);
+    await run(a);
+    const done = await croft(machine(lake, "machine-b", { from: a }), ["confirm", asked.json.confirmation.token]);
+    expect([done.exit, done.json.data?.outcome], done.stdout).toEqual([0, "used"]);
+  }, 180_000);
+
+  maybe("a request budget spent on one machine holds another", async () => {
+    let hits = 0;
+    const api = Bun.serve({ port: 0, hostname: "127.0.0.1", fetch: () => (hits++, Response.json([{ id: hits }])) });
+    try {
+      const lake = await rig.lake();
+      const files = {
+        "assets/paid.ts": `import { ingest } from "@zabaca/croft";
+export default ingest({ key: "id", async *rows({ http }) { yield await (await http.get("http://127.0.0.1:${api.port}/")).json(); } });
+`,
+      };
+      const config = { http: { budgets: { "127.0.0.1": { perDay: 2 } } } };
+      const a = machine(lake, "machine-a", { files, config });
+      await run(a);
+      await run(a);
+      const b = machine(lake, "machine-b", { from: a, config });
+      const held = await croft(b, ["run", "--foreground"]);
+      expect(hits, held.stdout).toBe(2);
+      expect(codes(held).join()).toContain("HTTP");
+    } finally {
+      api.stop(true);
+    }
+  }, 180_000);
+
+  maybe("a machine that starts empty makes a maintenance pass when the lake is due for one, and not before", async () => {
+    const lake = await rig.lake();
+    const a = machine(lake, "machine-a");
+    const view = async (m: Machine, hours: number) => (await at(m, hours, ["status"])).json.data.lake.maintenance;
+    const runAt = async (m: Machine, hours: number) => {
+      const r = await at(m, hours, ["run", "--foreground"]);
+      expect(r.exit, r.stdout).toBe(0);
+    };
+    await runAt(a, 0);
+    const { nextDueAt: due, everyHours: every } = await view(a, 1);
+
+    const b = machine(lake, "machine-b", { from: a });
+    await runAt(b, 1);
+    const early = await view(b, 1);
+    expect([early.lastOkAt, early.nextDueAt]).toEqual([null, due]);
+
+    const c = machine(lake, "machine-c", { from: a });
+    await runAt(c, every + 1);
+    const made = (await view(c, every + 1)).lastOkAt;
+    expect(made).not.toBeNull();
+
+    const d = machine(lake, "machine-d", { from: a });
+    await runAt(d, every + 2);
+    expect((await view(d, every + 2)).lastOkAt).toBe(made);
+  }, 180_000);
+
+  maybe("a job with no good run for too long is called overdue by every machine", async () => {
+    const lake = await rig.lake();
+    const config = { jobs: { nightly: { overdueAfterHours: 24 } } };
+    const a = machine(lake, "machine-a", { config });
+    const first = await at(a, 0, ["run", "--unattended", "--job", "nightly"]);
+    expect([first.exit, codes(first).includes("JOB_OVERDUE")], first.stdout).toEqual([0, false]);
+
+    const b = machine(lake, "machine-b", { from: a, config });
+    const fine = await at(b, 23, ["status", "--check"]);
+    expect([fine.exit, codes(fine)], fine.stdout).toEqual([0, []]);
+    const late = await at(b, 30, ["status", "--check"]);
+    expect([late.exit, codes(late), late.json.data.healthy], late.stdout).toEqual([1, ["JOB_OVERDUE"], false]);
+    expect(codes(await at(b, 30, ["run", "--foreground"]))).toContain("JOB_OVERDUE");
+    // Its own good run ends that.
+    await at(b, 31, ["run", "--unattended", "--job", "nightly"]);
+    expect(codes(await at(a, 32, ["status"]))).not.toContain("JOB_OVERDUE");
+  }, 180_000);
+
+  maybe("a run whose machine stopped is recorded as crashed by the next one to take the lake", async () => {
+    const lake = await rig.lake();
+    const a = machine(lake, "machine-a");
+    await run(a);
+    // The lease as a machine that lost power leaves it: held by a run, its time over.
+    await rig.pg.sql(`UPDATE public.croft_lease SET holder = 'gone', run_id = 'r_0301_0000_dead', what = 'a scheduled run', host = 'old-box',
+      expires_at = clock_timestamp() WHERE name = 'writer'`, lake.db);
+    const b = machine(lake, "machine-b", { from: a });
+    await run(b);
+    const c = machine(lake, "machine-c", { from: a });
+    const listed = await croft(c, ["logs", "--runs"]);
+    const dead = listed.json.data.runs.find((r: any) => (r.runId ?? r.id) === "r_0301_0000_dead");
+    expect(dead?.status, listed.stdout).toBe("crashed");
+    expect(await rig.pg.sql("SELECT coalesce(dead, 'none') FROM public.croft_lease WHERE name = 'writer'", lake.db)).toBe("none");
+  }, 180_000);
+
+  maybe("a renamed asset keeps its history on every machine", async () => {
+    const lake = await rig.lake();
+    const a = machine(lake, "machine-a");
+    writeFiles(a.root, { "files/down": "" });
+    const failed = await run(a, [], {}, 1);
+    const renamed = await croft(a, ["rename", "noisy", "quiet"]);
+    expect(renamed.exit, renamed.stdout).toBe(0);
+    const b = machine(lake, "machine-b", { from: a });
+    const logs = await croft(b, ["logs", "quiet", "--failed"]);
+    expect([logs.json.data.steps[0]?.runId, logs.json.data.steps[0]?.lines.some((l: string) => l.includes("the last thing it said"))], logs.stdout)
+      .toEqual([failed.json.data.runId, true]);
+    // And on the machine that renamed it, whose own log file stays where it is.
+    const own = await croft(a, ["logs", "quiet", "--failed", "--lines", "5000"]);
+    expect(own.json.data.steps[0].lines.some((l: string) => l.includes("line 0 "))).toBe(true);
+  }, 180_000);
+});
+
+describe("the records themselves", () => {
+  const NOW = new Date("2026-06-30T00:00:00Z");
+  const record = (id: string, job: string | null, daysAgo: number): { rev: string; record: LakeRun } => {
+    const at = new Date(NOW.getTime() - daysAgo * 86_400_000).toISOString();
+    return {
+      rev: `rev-${id}`,
+      record: {
+        run: { id, job, trigger: "manual", human: true, argv: ["run"], pid: null, procStart: null, bootId: null, startedAt: at, finishedAt: at, status: "succeeded", summary: null },
+        steps: [], logs: {}, requests: [],
+      },
+    };
+  };
+
+  test("sending a record again leaves one, and pruning keeps 90 days and the newest 20 of each job", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "croft-history-"));
+    const warehouse = openWarehouse({ path: join(dir, "w.duckdb"), mode: "read_write", timezone: "UTC", root: dir, stateDir: join(dir, ".croft") });
+    try {
+      const old = KEEP_HISTORY.days + 10;
+      const records = [
+        ...Array.from({ length: 25 }, (_, i) => record(`nightly-${String(i).padStart(2, "0")}`, "nightly", old + 25 - i)),
+        ...Array.from({ length: 2 }, (_, i) => record(`fresh-${i}`, "nightly", i + 1)),
+        ...Array.from({ length: 3 }, (_, i) => record(`hand-${i}`, null, old + i)),
+      ];
+      const left = await warehouse.write("test", async (tx) => {
+        await ensureHistory(tx);
+        await putRuns(tx, records);
+        await putRuns(tx, records.slice(0, 3));
+        await putRuns(tx, [record("hand-0", null, 1)], { onlyNew: true });
+        const before = await tx.all<{ n: number | bigint }>("SELECT count(*) AS n FROM _croft.history");
+        const pruned = await pruneHistory(tx, NOW);
+        const ids = (await tx.all<{ run_id: string }>("SELECT run_id FROM _croft.history ORDER BY run_id")).map((r) => r.run_id);
+        return { before: Number(before[0]!.n), pruned, ids };
+      });
+      expect(left.before).toBe(30);
+      // Nightly: its 2 fresh ones and the newest 18 of the old; the 7 oldest go. Runs by hand are fewer than 20.
+      expect(left.pruned).toBe(7);
+      expect(left.ids.filter((id) => id.startsWith("nightly-"))[0]).toBe("nightly-07");
+      expect(left.ids.filter((id) => id.startsWith("hand-"))).toEqual(["hand-0", "hand-1", "hand-2"]);
+    } finally {
+      await warehouse.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+});

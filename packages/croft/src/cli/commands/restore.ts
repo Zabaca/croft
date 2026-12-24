@@ -24,6 +24,7 @@
 import { CroftError } from "../../core/errors.ts";
 import { formatInstant, parseInstant, zonedParts } from "../../core/time.ts";
 import { type CatalogAsset, getCatalog } from "../../history/catalog.ts";
+import { syncHistory } from "../../history/lake-history.ts";
 import { unfinishedRename } from "../../project/rename.ts";
 import type { Project } from "../../project/root.ts";
 import { didYouMean } from "../../project/suggest.ts";
@@ -271,6 +272,7 @@ async function restoreOne(ctx: Ctx, asset: string, at: string | undefined): Prom
       const readers = await rebuildOf(i.downstream);
       if (!s.ask) {
         const c = new Confirmations(s.runs).create({ command, impact });
+        await syncHistory({ project, env: ctx.env, warehouse: s.warehouse, runs: s.runs });
         const { head, first } = impactLines(i, localTime(version.trashedAt, tz).slice(0, 19), readers);
         problems.push(confirmationProblem(c, head, first));
         return { data: data(i, "needs_confirmation", tz, readers), problems, next: [], confirmation: c };

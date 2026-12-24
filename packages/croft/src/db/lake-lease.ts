@@ -26,10 +26,10 @@ import type { ProjectEnv } from "../project/env.ts";
 import type { LakeConfig } from "../project/lake-config.ts";
 import type { Project } from "../project/root.ts";
 import { catalogClient, type CatalogClient } from "./catalog-client.ts";
-import { BACKUP_PREFIX, type Command, type KeeperEvent, type KeeperStart, type LeaseHolder, type Reply } from "./lake-lease-keeper.ts";
+import { BACKUP_PREFIX, type Command, type DeadHolder, type KeeperEvent, type KeeperStart, type LeaseHolder, type Reply } from "./lake-lease-keeper.ts";
 import { LakeWriteLock } from "./lake.ts";
 
-export type { LeaseHolder } from "./lake-lease-keeper.ts";
+export type { DeadHolder, LeaseHolder } from "./lake-lease-keeper.ts";
 
 /** The row of the lease's table that says who writes the lake. */
 const WRITER_ROW = "writer";
@@ -332,6 +332,17 @@ class Held {
     await this.ask({ cmd: "tag", runId }).catch(() => {});
   }
 
+  /** The holders before that did not give the lease up cleanly and whose runs are not recorded yet. */
+  async dead(): Promise<DeadHolder[]> {
+    const r = await this.ask({ cmd: "dead" });
+    return r.ok ? r.dead ?? [] : [];
+  }
+
+  /** Their runs are recorded in the lake. */
+  async buried(): Promise<void> {
+    await this.ask({ cmd: "buried" });
+  }
+
   /** How many backups of this lake are copying, on any machine. */
   async backups(): Promise<number> {
     const r = await this.ask({ cmd: "others", prefix: BACKUP_PREFIX });
@@ -383,6 +394,8 @@ export interface Lease {
   check(): Promise<void>;
   raise(to: number): Promise<void>;
   tag(runId: string): Promise<void>;
+  dead(): Promise<DeadHolder[]>;
+  buried(): Promise<void>;
   backups(): Promise<number>;
   release(): Promise<void>;
 }
@@ -402,6 +415,8 @@ function use(h: Held): Lease {
     check: () => h.check(),
     raise: (to) => h.raise(to),
     tag: (runId) => h.tag(runId),
+    dead: () => h.dead(),
+    buried: () => h.buried(),
     backups: () => h.backups(),
     async release() {
       if (released) return;

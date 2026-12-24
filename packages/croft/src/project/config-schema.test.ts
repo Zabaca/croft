@@ -276,6 +276,7 @@ describe("croft.server.schema.json", () => {
   test("is croft.schema.json for a partial file, without a timezone (change it with croft.schema.json)", () => {
     const { timezone: _timezone, ...properties } = overlayOf(schema).properties!;
     properties.jobs!.additionalProperties = { ...(properties.jobs!.additionalProperties as Schema), properties: {
+      ...(properties.jobs!.additionalProperties as Schema).properties,
       after: { ...(properties.jobs!.additionalProperties as Schema).properties!.after!, type: ["object", "boolean"] },
     } };
     const { title: _title, description: _description, properties: own, ...rest } = over;

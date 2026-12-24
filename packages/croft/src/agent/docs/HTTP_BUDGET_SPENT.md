@@ -5,7 +5,9 @@ croft.json can cap the requests ctx.http sends to a host, across every run and p
   "http": {"budgets": {"api.example.com": {"perHour": 50, "perDay": 125}}}
 
 perMinute, perHour and perDay each count the requests in any rolling window of that length, retries included,
-in .croft/runs.sqlite. Before each request to a budgeted host, ctx.http checks that every window has room. When
+in .croft/runs.sqlite. In a project with a lake, what each machine sent goes into the lake as its run ends and counts
+on every machine (croft docs lake).
+Before each request to a budgeted host, ctx.http checks that every window has room. When
 one is full, the request is not sent. If the budget frees within 5 minutes, ctx.http waits for it, as it waits
 for a server's Retry-After; otherwise the request fails with HTTP_BUDGET_SPENT.
 
