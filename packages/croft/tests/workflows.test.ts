@@ -7,6 +7,7 @@ import { describe, expect, test } from "bun:test";
 import { readdirSync, readFileSync } from "node:fs";
 import { existsSync } from "node:fs";
 import { join, resolve } from "node:path";
+import { BUN_TESTED } from "../src/cli/version.ts";
 import { GRACE_SECONDS, JOB_KINDS, judge, LIMIT_SECONDS, type CiJob, type CiRun } from "../scripts/release-gate.ts";
 
 const REPO = resolve(import.meta.dir, "../../..");
@@ -69,7 +70,7 @@ describe("which workflows can publish", () => {
 
   test("every job of ci.yml, the log run of the suite (test-log) and the smoke included, publishes nothing, mints no token and holds no secret", () => {
     const { doc } = load("ci.yml");
-    expect(Object.keys(doc.jobs)).toEqual(["changes", "test", "smoke", "test-log", "test-lake-local", "test-lake-postgres", "test-two-machines", "alpine", "windows", "site"]);
+    expect(Object.keys(doc.jobs)).toEqual(["changes", "test", "smoke", "test-bun", "test-log", "test-lake-local", "test-lake-postgres", "test-two-machines", "alpine", "windows", "site"]);
     // ci.yml does not run on the release tag: the commit was tested by the push to main, and publish-npm.yml refuses without that run (D196).
     expect(doc.on.push.tags).toEqual(["phase-*"]);
     for (const [name, job] of Object.entries<any>(doc.jobs)) {
@@ -102,10 +103,19 @@ describe("which workflows can publish", () => {
     for (const [name, j] of Object.entries<any>(doc.jobs)) expect(JSON.stringify([j["runs-on"], j.strategy?.matrix]), name).not.toMatch(/macos/i);
   });
 
-  test("the other platforms and Bun versions run the smoke and nothing else, on every run; there is a daily run of what a push runs (D191, D206)", () => {
+  test("what Bun has changed between versions is also tested on the newest Bun croft is tested on, on a pull request too (D217)", () => {
+    const { doc } = load("ci.yml");
+    const job = doc.jobs["test-bun"];
+    expect(onPullRequest(job)).toBe(true);
+    expect(job.name).toContain(`bun ${BUN_TESTED} ·`);
+    expect(job.steps.find((st: any) => /oven-sh\/setup-bun/.test(st.uses ?? "")).with["bun-version"]).toBe(BUN_TESTED);
+    expect(job.steps.map((st: any) => st.run ?? "").join("\n")).toMatch(/bun test --timeout 60000 src\/testing src\/history\/lake-mark\.test\.ts src\/db\/lake-lease-keeper\.test\.ts src\/project\/source-hash\.test\.ts$/m);
+  });
+
+  test("the other platforms and Bun versions run the smoke and, on BUN_TESTED, the tests of D217; there is a daily run of what a push runs (D191, D206, D217)", () => {
     const { doc } = load("ci.yml");
     // The suite runs on Linux x64 and the Bun floor only (the maintainer's decision of 2026-11-04, D206): no job but `smoke` and the Alpine and
-    // Windows smokes names another operating system, architecture or Bun version.
+    // Windows smokes names another operating system, architecture or Bun version, but for `test-bun` (D217), which names BUN_TESTED.
     for (const [name, job] of Object.entries<any>(doc.jobs)) {
       if (["smoke", "alpine", "windows", "site"].includes(name)) continue;
       expect(JSON.stringify([job["runs-on"], job.strategy?.matrix, job.container, job.steps.map((st: any) => st.with?.["bun-version"])]), name).not.toMatch(/-arm|latest|windows|alpine/);

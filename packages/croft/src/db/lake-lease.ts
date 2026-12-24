@@ -26,7 +26,7 @@ import { spanText } from "../core/time.ts";
 import type { ProjectEnv } from "../project/env.ts";
 import type { LakeConfig } from "../project/lake-config.ts";
 import type { Project } from "../project/root.ts";
-import { catalogClient, type CatalogClient } from "./catalog-client.ts";
+import { catalogClient, type CatalogClient, UNREACHED_CODES } from "./catalog-client.ts";
 import { BACKUP_PREFIX, LEASE_DDL, LEASE_TABLE, type Command, type KeeperEvent, type KeeperStart, type LeaseHolder, type Reply } from "./lake-lease-keeper.ts";
 import { LakeWriteLock, machineId } from "./lake.ts";
 import { armedEnder, lostLeases } from "./lease-lost.ts";
@@ -221,7 +221,7 @@ function refused(spec: LeaseSpec, r: Extract<Reply, { why: "error" }>): CroftErr
   // A writer that may not create in `public` (Postgres 15 and later grant it to no one): someone who may, makes it once.
   const noCreate = /permission denied for schema/i.test(r.message);
   const sql = `${LEASE_DDL.replace(/\s+/g, " ")}; GRANT SELECT, INSERT, UPDATE, DELETE ON ${LEASE_TABLE} TO "${spec.writer.replaceAll('"', '""')}";`;
-  const unreached = r.code === "ERR_POSTGRES_CONNECTION_TIMEOUT" || r.code === "ERR_POSTGRES_CONNECTION_CLOSED";
+  const unreached = UNREACHED_CODES.has(r.code ?? "");
   return new CroftError("LAKE_ATTACH_FAILED", {
     message: unreached ? `croft could not reach the catalog of ${spec.label} to take its hold on the lake`
       : `croft could not take its hold on ${spec.label}: ${r.message}`,

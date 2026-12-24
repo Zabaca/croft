@@ -9,19 +9,23 @@
 import { existsSync, readdirSync, readFileSync, realpathSync } from "node:fs";
 import { isAbsolute, join, relative, sep } from "node:path";
 import { bindProject as bindSql, type BoundProject } from "../cli/commands/validate.ts";
+import { CroftError } from "../core/errors.ts";
 import { captureOutput, collectingSink, type OutputSink } from "../core/output.ts";
 import { discoverAssets } from "../project/discover.ts";
 import { parseDotenv, staticSecrets } from "../project/env.ts";
-import type { Project } from "../project/root.ts";
+import { lakeSecretNames } from "../project/lake-config.ts";
+import { afterSecretNames, alertSecretNames, loadProject, type Project } from "../project/root.ts";
 import { resolveProject } from "../project/resolve.ts";
 import { type LoadedTsAsset, loadTsAsset, scanImportGraph, type Unimportable } from "../project/ts-asset.ts";
 import { type PlannedStep, planRun, type RunPlan } from "../run/plan.ts";
-import { hideFrom, newRequests, type Requests, runNow, withRequests } from "./sandbox.ts";
+import { hideFrom, isKey, newRequests, type Requests, runNow, withRequests } from "./sandbox.ts";
 
 export interface ProjectCode {
   plan: RunPlan;
-  /** The secrets the project's code declares. */
+  /** The secrets the project's code declares, and those croft.json's settings name. */
   declared: string[];
+  /** A secret may be declared through something other than a string, so what files spell is hidden where they run. */
+  indirect: boolean;
   /** The files of the project that are never run here, for a top-level await in them or in what they import: each
    *  with the file that has it, root-relative. */
   awaits: ReadonlyMap<string, string>;
@@ -125,6 +129,51 @@ function requireAll(store: Requests, files: readonly string[], awaits: ReadonlyM
   });
 }
 
+/** Every string a source spells that could name a variable, as `const KEY = "SHOP_TOKEN"` does. */
+const SPELLED = /(["'`])([A-Za-z_][\w.-]*)\1/g;
+export const spelledIn = (files: readonly string[]): string[] =>
+  [...new Set(files.flatMap((f) => [...readFileSync(f, "utf8").matchAll(SPELLED)].map((m) => m[2]!)))];
+
+/** The code of a file without its comments and types; the file as it is where it does not parse. */
+function bare(file: string): string {
+  const source = readFileSync(file, "utf8");
+  try {
+    return new Bun.Transpiler({ loader: file.endsWith("x") ? "tsx" : "ts" }).transformSync(source);
+  } catch {
+    return source;
+  }
+}
+
+/** A `secrets` list of plain strings, whose names are read off the text. */
+const PLAIN_SECRETS = /\bsecrets["']?\s*:\s*\[\s*(?:(["'`])[A-Za-z_][\w.-]*\1\s*,?\s*)*\](?=\s*[,}])/g;
+/** Any other place a spec's `secrets` could be set from: `secrets: KEYS`, `[KEY]`, `{ secrets }`, `.secrets =`,
+ *  `get secrets()`. */
+const OTHER_SECRETS = /\bsecrets\b["'`]?\]?\s*[:,}=(]/;
+
+/** Those of `names` that the environment has a value under. */
+export const inEnvironment = (names: readonly string[]): string[] => names.filter((name) => process.env[name] !== undefined);
+
+/** The secrets croft.json's own settings name (the lake's, the alerts', `after`'s). No asset code has a use for the real
+ *  ones in a test. */
+function settingsSecrets(root: string): string[] {
+  const config = loadProject({ root, env: {} }).config;
+  return [...[config.lake, config.idleLake].flatMap((lake) => lake ? lakeSecretNames(lake) : []), ...alertSecretNames(config), ...afterSecretNames(config)];
+}
+
+/** Fail for a secret an asset declares and whose real value its top level could read as it ran: one in the environment
+ *  whose name was not among `hidden`, being put together by the code or coming from a package. */
+export function refuseUnseen(plan: RunPlan, hidden: ReadonlySet<string>): void {
+  for (const step of plan.steps) {
+    const name = inEnvironment(step.spec?.secrets ?? []).find((n) => isKey(n) && !hidden.has(n));
+    if (name === undefined) continue;
+    throw new CroftError("ASSET_INVALID", {
+      message: `${step.asset} declares the secret ${name}, and the test kit could not tell that from the code before the file's top level ran, so it is not built`,
+      hint: `write the list in the asset as plain strings: secrets: ["${name}"]`,
+      asset: step.asset, file: step.file,
+    });
+  }
+}
+
 /** Loading runs the top level of each asset. No build's stub or secret is there for it, so what it does is the same
  *  for all. */
 async function load(project: Project): Promise<{ code: ProjectCode; beyond: string[]; beyondSeen: string }> {
@@ -135,6 +184,13 @@ async function load(project: Project): Promise<{ code: ProjectCode; beyond: stri
   const assets = (await discoverAssets(project.root, { assetsDir: project.paths.assetsDir })).assets.filter((a) => a.kind === "ts");
   const modules = [...new Set(assets.flatMap((a) => scanImportGraph(a.path, project.root).files))].map(real);
   const found = await topLevelAwaits(modules);
+  // A name declared through a constant is known only once the top level has run, which is too late for that run. So
+  // where one may be, whatever the sources spell, and the environment has under that name, is hidden while they load.
+  // Where every list is of plain strings, nothing else of the environment is touched.
+  const files = [...new Set([...sources.map(real), ...modules])];
+  const indirect = files.some((f) => OTHER_SECRETS.test(bare(f).replace(PLAIN_SECRETS, "")));
+  const settings = settingsSecrets(project.root);
+  const early = [...dotenvNames(project), ...settings, ...named, ...(indirect ? inEnvironment(spelledIn(files)) : [])];
   // A package's await is waited out before anything require()s a file that imports it.
   await Promise.allSettled(found.packages.map((file) => import(file)));
   const awaits = new Map([...found.own].map(([file, at]) => [file, relative(real(project.root), at)]));
@@ -144,13 +200,14 @@ async function load(project: Project): Promise<{ code: ProjectCode; beyond: stri
   };
   const unanswered = <T>(work: () => Promise<T>): Promise<T> => serially(() => {
     const store = newRequests({ placeholder: LOADING });
-    hideFrom(store, [...dotenvNames(project), ...named]);
+    hideFrom(store, early);
     return withRequests(store, async () => {
       requireAll(store, modules, awaits, collectingSink());
       return work();
     });
   });
   const plan = await unanswered(() => planOf(at, unimportable));
+  refuseUnseen(plan, new Set(early));
   let bound: Promise<BoundProject> | undefined;
   const inside = [project.paths.assetsDir, project.paths.libDir];
   // Code the assets import from elsewhere in the project or a linked package.
@@ -159,7 +216,8 @@ async function load(project: Project): Promise<{ code: ProjectCode; beyond: stri
     beyond, beyondSeen: beyond.map(seen).join("\n"),
     code: {
       plan,
-      declared: [...new Set([...named, ...plan.steps.flatMap((s) => s.spec?.secrets ?? [])])],
+      declared: [...new Set([...named, ...settings, ...plan.steps.flatMap((s) => s.spec?.secrets ?? [])])],
+      indirect,
       awaits,
       unimportable,
       bound: () => bound ??= unanswered(async () => {

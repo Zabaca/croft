@@ -10,9 +10,15 @@
 // fetch (ctx.http and most SDKs) is answered by the stub. node:http clients and raw sockets (node:net, node:tls) are
 // refused: a stub cannot answer them. In Bun, patching the prototypes reaches the functions a module imported by name.
 // What is not reached is listed for users in agent/docs/testing.md, "No request leaves".
+//
+// A hidden name of the environment is an accessor of ours, which answers by context. Bun 1.3.14 takes it on the
+// environment object itself. Bun 1.4 refuses that, so there the name is taken off the object and the accessor sits on
+// a prototype under it (DESIGN.md D217). Either way the value is read back, as a build would, before any asset code runs.
 import { AsyncLocalStorage } from "node:async_hooks";
-import { ClientRequest } from "node:http";
+import { Agent, ClientRequest } from "node:http";
 import { Socket } from "node:net";
+import { BUN_FLOOR, BUN_TESTED } from "../cli/version.ts";
+import { CroftError } from "../core/errors.ts";
 import type { TestRequest } from "./api.d.ts";
 
 /** What one build's code is given, and what went wrong in it (the code may have caught the error it was thrown). */
@@ -37,10 +43,10 @@ export const newRequests = (o: Partial<Pick<Requests, "stub" | "values" | "place
 const requests = new AsyncLocalStorage<Requests>();
 const clock = new AsyncLocalStorage<number>();
 
-/** Builds running now, and the hidden names that had no value: their getters come off when none runs, so that `in`
- *  says again that they are not set. */
+/** Builds running now, and the hidden names that had no value, by the object their accessor is on: the accessors come
+ *  off when none runs, so that `in` says again that they are not set. */
 let running = 0;
-const unset = new Set<string>();
+const unset = new Map<object, Set<string>>();
 
 let clockUsers = 0;
 let restoreDate = () => {};
@@ -75,11 +81,10 @@ type Method = (this: unknown, ...args: unknown[]) => unknown;
 /** The functions this module put in place, so that each is put once, and again if a test replaced it. */
 const ours = new WeakSet<object>();
 
-/** Replace `target[name]` with one that refuses inside a build and passes through outside. */
-function guard(target: object, name: string, what: (self: unknown, args: unknown[]) => string | null): void {
-  const methods = target as Record<string, Method>;
-  const real = methods[name]!;
-  if (ours.has(real)) return;
+type What = (self: unknown, args: unknown[]) => string | null;
+
+/** `real`, refused inside a build and passed through outside. */
+function refusing(real: Method, what: What): Method {
   const guarded: Method = function (...args) {
     const store = requests.getStore();
     const refused = store ? what(this, args) : null;
@@ -87,7 +92,30 @@ function guard(target: object, name: string, what: (self: unknown, args: unknown
     return real.apply(this, args);
   };
   ours.add(guarded);
-  methods[name] = guarded;
+  return guarded;
+}
+
+/** Replace `target[name]` with one that refuses inside a build and passes through outside. */
+function guard(target: object, name: string, what: What): void {
+  const methods = target as Record<string, Method>;
+  const real = methods[name]!;
+  if (!ours.has(real)) methods[name] = refusing(real, what);
+}
+
+/**
+ * Bun 1.3.14 gives each ClientRequest a write, an end and a flushHeaders of its own as it is made, over the
+ * prototype's and over a subclass's, and those are what send. The constructor assigns it `_ensureTls` after them: an
+ * accessor for that, on the prototype, guards what the request then has of the three.
+ */
+function guardOwnSenders(): void {
+  if (Object.getOwnPropertyDescriptor(ClientRequest.prototype, "_ensureTls")?.set) return;
+  Object.defineProperty(ClientRequest.prototype, "_ensureTls", {
+    configurable: true,
+    set(this: object, assigned: unknown) {
+      Object.defineProperty(this, "_ensureTls", { configurable: true, enumerable: true, writable: true, value: assigned });
+      for (const name of SENDERS) if (Object.hasOwn(this, name)) guard(this, name, httpRequest);
+    },
+  });
 }
 
 function guardFetch(): void {
@@ -103,6 +131,9 @@ function guardFetch(): void {
   ours.add(guarded);
   globalThis.fetch = guarded;
 }
+
+/** The methods of a ClientRequest that send. */
+const SENDERS = ["write", "end", "flushHeaders"];
 
 const httpRequest = (self: unknown): string => {
   const r = self as { method?: string; protocol?: string; host?: string; path?: string };
@@ -123,46 +154,155 @@ function socketTarget(_self: unknown, args: unknown[]): string | null {
 
 function guardNetwork(): void {
   guardFetch();
-  for (const name of ["write", "end", "flushHeaders"]) guard(ClientRequest.prototype, name, httpRequest);
+  for (const name of SENDERS) guard(ClientRequest.prototype, name, httpRequest);
+  guardOwnSenders();
+  // Bun 1.4 builds node:http on sockets, as Node does: refused here, before a socket is given to the request, or an
+  // agent with kept-alive sockets (the global one) is left holding it and fails what is asked of it outside a build.
+  guard(Agent.prototype, "addRequest", (_self, args) => httpRequest(args[0]));
   guard(Socket.prototype, "connect", socketTarget);
 }
 
-/** Put a getter over `process.env[name]` (Bun.env and import.meta.env are the same object) that gives a build's code
- *  the build's value and everything else the real one. */
+/** The object Bun keeps the environment in. Bun.env and import.meta.env are it, and so is process.env until something
+ *  puts another object there. */
+const native = Bun.env as Record<string, string | undefined>;
+
+/** What holds the accessors of the names a Bun would not let be put on `native` itself (see hideOn), once there is one. */
+let under: Record<string, string | undefined> | undefined;
+
+/** `process.env` once a name is under `native`: the same object, which also lists those names. */
+let listed: Record<string, string | undefined> | undefined;
+
+const isUnder = (name: string | symbol): name is string => typeof name === "string" && under !== undefined && Object.hasOwn(under, name);
+
+/** Give a build's code the build's value for `name`, through every way to the environment, and the rest the real one. */
 function hide(name: string): void {
-  const own = Object.getOwnPropertyDescriptor(process.env, name);
+  hideOn(native, name);
+  // Another object in place of it, as a test that restores `{ ...process.env }` leaves: its own values are hidden too.
+  const current = process.env;
+  if (current !== native && current !== listed) hideOn(current, name);
+}
+
+/**
+ * Put an accessor over `env[name]`. Bun 1.4 refuses one on its environment object, as Node does. It still calls one on
+ * that object's prototype for a name the object does not own, reading and assigning alike, through every reference to
+ * the object (one kept before this too). So there the name is taken off the object and its accessor put under it. What
+ * is under an object is not among its own keys: `process.env` is made to list it, Bun.env and import.meta.env are not.
+ */
+function hideOn(env: Record<string, string | undefined>, name: string): void {
+  const own = Object.getOwnPropertyDescriptor(env, name);
   if (own?.get && ours.has(own.get)) return;
-  let real = process.env[name];
-  if (real === undefined) unset.add(name);
+  // Under `native` already. A test may have put back the process.env it kept from before, which does not list it.
+  if (env === native && !own && isUnder(name)) return listUnder();
+  const real = env[name];
+  if (!(env === native && under)) {
+    try {
+      Object.defineProperty(env, name, accessor(env, name, real));
+      return;
+    } catch (e) {
+      if (env !== native || (e as { code?: unknown }).code !== "ERR_INVALID_OBJECT_DEFINE_PROPERTY") throw e;
+    }
+    under = Object.create(Object.getPrototypeOf(native)) as Record<string, string | undefined>;
+  }
+  if (Object.getPrototypeOf(native) !== under) Object.setPrototypeOf(native, under!);
+  Object.defineProperty(under!, name, accessor(under!, name, real));
+  delete native[name];
+  listUnder();
+}
+
+/** The accessor of one name, kept on `holder`. */
+function accessor(holder: object, name: string, real: string | undefined): PropertyDescriptor {
+  const drop = unset.get(holder) ?? new Set<string>();
+  unset.set(holder, drop);
+  if (real === undefined) drop.add(name);
+  else drop.delete(name);
   const get = () => {
     const store = requests.getStore();
     return store?.hidden.has(name) ? store.values.get(name) ?? store.placeholder : real;
   };
   ours.add(get);
-  Object.defineProperty(process.env, name, {
+  return {
     configurable: true, enumerable: real !== undefined, get,
     set: (value: unknown) => {
       const store = requests.getStore();
       if (store?.hidden.has(name)) store.values.set(name, String(value));
       else {
         real = String(value);
-        unset.delete(name);
-        Object.defineProperty(process.env, name, { enumerable: true });
+        drop.delete(name);
+        Object.defineProperty(holder, name, { enumerable: true });
       }
     },
+  };
+}
+
+/** Put a process.env in place that lists the names under `native` too: what a spread of it, Object.keys and a child
+ *  given it or its default read. Reads and writes are the object's own. */
+function listUnder(): void {
+  listed ??= new Proxy(native, {
+    set: (target, name, value) => Reflect.set(target, name, value),
+    has: (target, name) => isUnder(name) ? target[name] !== undefined : Reflect.has(target, name),
+    ownKeys: (target) => [...new Set([...Reflect.ownKeys(target), ...Object.getOwnPropertyNames(under!).filter((n) => target[n] !== undefined)])],
+    getOwnPropertyDescriptor: (target, name) => {
+      const own = Reflect.getOwnPropertyDescriptor(target, name);
+      if (own || !isUnder(name)) return own;
+      const value = target[name];
+      return value === undefined ? undefined : { value, writable: true, enumerable: true, configurable: true };
+    },
+    deleteProperty: (target, name) => {
+      if (isUnder(name)) {
+        const store = requests.getStore();
+        // A build's code takes away its own value; anything else takes the name away, to be taken again by the next build.
+        if (store?.hidden.has(name)) store.values.delete(name);
+        else delete under![name];
+      }
+      return Reflect.deleteProperty(target, name);
+    },
+  });
+  if (process.env === native) process.env = listed;
+}
+
+/** A value no environment holds, for asking what a build would read. */
+const PROBE = "croft-test-kit-probe";
+
+/** Refuse to build unless a build's code would read the test's value for `name`, and not the real one, by every way
+ *  in: what a Bun does with its environment object has changed once (1.4), and a real key must not be how it is found. */
+function proveHidden(name: string): void {
+  const probe = newRequests({ values: new Map([[name, PROBE]]) });
+  probe.hidden.add(name);
+  const read = requests.run(probe, () => [Bun.env[name], import.meta.env[name], process.env[name]]);
+  if (read.every((value) => value === PROBE)) return;
+  throw cannotHide();
+}
+
+function cannotHide(cause?: unknown): CroftError {
+  return new CroftError("BUN_UNSUPPORTED", {
+    message: `croft's test kit cannot keep your real secrets from asset code on Bun ${Bun.version}, so it builds nothing`,
+    hint: `run the tests on Bun ${BUN_FLOOR} or ${BUN_TESTED} (curl -fsSL https://bun.sh/install | bash -s bun-v${BUN_TESTED}), or on a newer croft`,
+    details: { bun: Bun.version, tested: BUN_TESTED, ...(cause instanceof Error ? { error: cause.message } : {}) },
   });
 }
 
 /** Names that say how a program runs and hold no key: a .env file may set them, and hiding them changes behaviour. */
 const NOT_KEYS = new Set(["TZ", "NODE_ENV", "PATH", "HOME"]);
 
+/** Whether `name` is one a build's code can be kept from reading: the few that are not keys are left as they are. */
+export const isKey = (name: string): boolean => !NOT_KEYS.has(name);
+
 /** Hide these names from the code of `store`'s build, from now on. */
 export function hideFrom(store: Requests, names: Iterable<string>): void {
   for (const name of names) {
     if (NOT_KEYS.has(name)) continue;
     store.hidden.add(name);
-    hide(name);
+    hideAndProve(name);
   }
+}
+
+function hideAndProve(name: string): void {
+  try {
+    hide(name);
+  } catch (e) {
+    throw cannotHide(e);
+  }
+  proveHidden(name);
 }
 
 // From the moment the kit is imported, so that code which keeps a reference to fetch keeps the guarded one.
@@ -172,15 +312,19 @@ guardNetwork();
 export async function withRequests<T>(store: Requests, work: () => Promise<T>): Promise<T> {
   // Again for each build: a test may have put its own fetch in place of the guarded one since.
   guardNetwork();
-  for (const name of store.hidden) hide(name);
+  for (const name of store.hidden) hideAndProve(name);
+  // The same for a build that hides nothing itself.
+  if (under) listUnder();
   running++;
   try {
     return await requests.run(store, work);
   } finally {
     store.closed = true;
     if (--running === 0) {
-      for (const name of unset) delete process.env[name];
-      unset.clear();
+      for (const [holder, names] of unset) {
+        for (const name of names) delete (holder as Record<string, unknown>)[name];
+        names.clear();
+      }
     }
   }
 }

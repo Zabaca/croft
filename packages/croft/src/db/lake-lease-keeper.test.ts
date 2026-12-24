@@ -1,7 +1,10 @@
 import { expect, test } from "bun:test";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
+import { createServer, type AddressInfo, type Socket } from "node:net";
 import { join } from "node:path";
+import type { CroftError } from "../core/errors.ts";
+import { holdLease, LEASE_TIMES } from "./lake-lease.ts";
 
 const KEEPER = join(import.meta.dir, "lake-lease-keeper.ts");
 
@@ -45,3 +48,33 @@ test("presses of Ctrl-C close together never end the croft the keeper serves; on
     rmSync(dir, { recursive: true, force: true });
   }
 }, 60_000);
+
+// No Postgres in what follows: port 1 refuses, and a server of the test's own hangs up. The names Bun's client gives
+// these differ between Bun versions, so CI runs this file on the newest too (D217).
+async function hangsUp(): Promise<{ port: number; stop(): void }> {
+  const server = createServer((socket: Socket) => socket.on("error", () => {}).destroy());
+  await new Promise<void>((done) => server.listen(0, "127.0.0.1", done));
+  return { port: (server.address() as AddressInfo).port, stop: () => server.close() };
+}
+
+for (const how of ["refuses the connection", "hangs up"]) {
+  test(`a take from a catalog that ${how} says the catalog was not reached, and may be tried again`, async () => {
+    const dir = mkdtempSync(join(tmpdir(), "croft-lease-"));
+    const server = how === "hangs up" ? await hangsUp() : null;
+    try {
+      const spec = {
+        stateDir: dir, label: "the lake", writer: "w", readers: [], times: { ...LEASE_TIMES, statementMs: 2_000 },
+        client: { urls: [`postgres://u:p@127.0.0.1:${server?.port ?? 1}/d?sslmode=disable`] },
+      };
+      const { problem } = await holdLease(spec, { what: "a test", runId: null, waitMs: 0 })
+        .then(() => { throw new Error("the lease was taken"); }, (e: unknown) => e as CroftError);
+      expect(problem).toMatchObject({
+        code: "LAKE_ATTACH_FAILED", message: "croft could not reach the catalog of the lake to take its hold on the lake",
+        retryable: true, details: { unreached: true },
+      });
+    } finally {
+      server?.stop();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  }, 60_000);
+}

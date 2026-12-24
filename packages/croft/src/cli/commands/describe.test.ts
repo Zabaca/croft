@@ -489,6 +489,7 @@ describe("helpers", () => {
 
   test("staticSecrets finds secrets lists and secret() calls", () => {
     expect(staticSecrets(`ingest({ secrets: ["A_KEY", 'B'], rows({ secret }) { secret("C"); secret(\`D\`); secret(name); } })`)).toEqual(["A_KEY", "B", "C", "D"]);
+    expect(staticSecrets(`ingest({ "secrets": ["A"] }); ingest({ 'secrets': ["B"] }); spec["secrets"] = ["C"]; spec.secrets = ['D']; x({ ["secrets"]: ["E"] })`)).toEqual(["A", "B", "C", "D", "E"]);
     expect(staticSecrets("nothing here")).toEqual([]);
   });
 
