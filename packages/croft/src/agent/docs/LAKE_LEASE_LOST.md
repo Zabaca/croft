@@ -14,8 +14,9 @@ lake again: the lake carries the number of the newest holder, and every commit i
 committed before stays. exit 4.
 
 A command waiting on a database step that never returns (packets dropped on the way) is ended by croft itself 60 s
-after it lost the lake, with this code; its run then shows as crashed in croft status. Where even that cannot happen,
-the process is killed after 120 s.
+after it lost the lake, with this code; its run then shows as crashed in croft status, and croft wait <run id> says it
+lost the lake. Where even that cannot happen, the process is killed after 120 s (exit 137, with nothing printed: croft
+wait says why).
 
 What to do:
 - croft status shows what each asset holds. Running the command again is safe: it starts from what was committed.

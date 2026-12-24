@@ -20,6 +20,7 @@ import { join } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
 import { CroftError } from "../core/errors.ts";
 import type { LockHolder } from "../core/types.ts";
+import { LAKE_LOST_RECORD, writeRunRecord } from "../history/logs.ts";
 import { currentIdentity, pidNamespace, type ProcessIdentity, recordAlive } from "../core/proc.ts";
 import { spanText } from "../core/time.ts";
 import type { ProjectEnv } from "../project/env.ts";
@@ -140,12 +141,14 @@ class KeeperClient {
   /** It ended without being asked to. */
   onGone: () => void = () => {};
 
-  constructor(private readonly spec: LeaseSpec) {
+  /** `endsParent`: the writer's lease, whose loss a stuck command cannot outlive. A backup's row says only that one is
+   *  copying: losing it ends nothing. */
+  constructor(private readonly spec: LeaseSpec, endsParent = true) {
     this.child = spawnKeeper(spec);
     this.child.unref();
     const start: KeeperStart = {
       ...spec.client, statementMs: spec.times.statementMs, ttlMs: spec.times.ttlMs, renewMs: spec.times.renewMs, readers: spec.readers,
-      ...(armedEnder() ? { killParentAfterMs: spec.times.stuckMs * 2 } : {}),
+      ...(endsParent && armedEnder() ? { killParentAfterMs: spec.times.stuckMs * 2, stateDir: spec.stateDir } : {}),
     };
     this.write(start);
     void this.listen();
@@ -292,7 +295,8 @@ class Held {
     /** Taken with another process of this machine, whose number this is. */
     readonly joined: boolean,
     /** The holder before gave the lease up cleanly: nothing of it can still land. */
-    readonly clean: boolean) {
+    readonly clean: boolean,
+    private runId: string | null) {
     keeper.onEvent = (e) => {
       if (e.event === "lost") this.lose(e.why === "taken" ? { holder: e.holder } : { unreachedS: e.seconds });
     };
@@ -308,6 +312,14 @@ class Held {
     if (this.signal.aborted) return this.signal.reason as CroftError;
     const error = leaseLost(this.spec.label, why);
     lostLeases.set(this.spec.stateDir, error);
+    // Read only if the run ends without a result of its own (history/logs.ts).
+    if (this.runId) {
+      try {
+        writeRunRecord(this.spec.stateDir, this.runId, LAKE_LOST_RECORD, { ...error.problem, runId: this.runId });
+      } catch {
+        // The reason is still in what this command says.
+      }
+    }
     this.aborter.abort(error);
     held.delete(this.spec.stateDir);
     const ender = armedEnder();
@@ -346,6 +358,7 @@ class Held {
 
   /** Name the run in the row, for what others are told while they wait. */
   async tag(runId: string): Promise<void> {
+    this.runId = runId;
     await this.ask({ cmd: "tag", runId }).catch(() => {});
   }
 
@@ -486,7 +499,7 @@ async function take(spec: LeaseSpec, o: HoldOptions): Promise<Held> {
           const r = await keeper.send({ cmd: "join", name: WRITER_ROW, holder: record.holder, fence: record.fence });
           if (r.ok) {
             writeRecord(stateDir, { ...record, owners: [...rest, me], dirty: record.dirty === true || killedOne(record) });
-            return new Held(spec, keeper, record.holder, record.fence, true, record.clean);
+            return new Held(spec, keeper, record.holder, record.fence, true, record.clean, o.runId);
           }
           if (r.why === "error") return r;
           removeRecord(stateDir);
@@ -497,7 +510,7 @@ async function take(spec: LeaseSpec, o: HoldOptions): Promise<Held> {
         const r = await keeper.send({ cmd: "take", name: WRITER_ROW, holder, what: o.what, host: hostname(), runId: o.runId, ...dead });
         if (!r.ok) return r;
         writeRecord(stateDir, { lake: label, holder, fence: r.fence!, owners: [me], host: hostname(), machine: machineId(), pidNamespace: pidNamespace(), clean: r.clean === true });
-        return new Held(spec, keeper, holder, r.fence!, false, r.clean === true);
+        return new Held(spec, keeper, holder, r.fence!, false, r.clean === true, o.runId);
       });
       if (got instanceof Held) return got;
       const waited = Math.round(performance.now() - started);
@@ -527,7 +540,7 @@ async function take(spec: LeaseSpec, o: HoldOptions): Promise<Held> {
 
 /** Mark that a backup of the lake is copying, for maintenance on any machine (db/lake-pass.ts). Returns what removes it. */
 export async function holdBackupRow(spec: LeaseSpec): Promise<() => Promise<void>> {
-  const keeper = new KeeperClient(spec);
+  const keeper = new KeeperClient(spec, false);
   const id = randomUUID();
   const r = await keeper.send({ cmd: "take", name: `${BACKUP_PREFIX}${id}`, holder: id, what: "croft backup", host: hostname(), runId: null });
   if (!r.ok) {

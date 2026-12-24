@@ -33,10 +33,12 @@ import {
 } from "./backup.ts";
 import { lakeOption, markBackupRunning } from "./lake.ts";
 import { holdBackupRow } from "./lake-lease.ts";
+import { METADATA_ALIAS } from "./lake-maintenance.ts";
 import { lakeExists } from "./lake-pass.ts";
 import { type ModeSpec, scrub, TLS_REFUSED } from "./modes.ts";
 import { downloadObject, listObjects, type S3Access, S3Failure } from "./s3-mirror.ts";
 import { CROFT_VERSION } from "./state.ts";
+import { testPause } from "./test-pause.ts";
 
 /** The files of a lake backup (relative to its folder). */
 export const CATALOG_DUMP = "catalog.dump";
@@ -101,7 +103,7 @@ export async function backupLake(project: Project, env: ProjectEnv, o: LakeBacku
       ...(o.isTTY !== undefined ? { isTTY: o.isTTY } : {}), ...(o.waits ? { waits: o.waits } : {}), ...(o.onWait ? { onWait: o.onWait } : {}),
       ...(o.lookupHolder ? { lookupHolder: o.lookupHolder } : {}), register: false,
     });
-    let leased: { createdAt: Date; heldMs: number; snapshot: number; formatVersion: string | null; catalogTool: string; runs: boolean; trash: boolean };
+    let leased: { createdAt: Date; heldMs: number; snapshot: number; formatVersion: string | null; catalogTool: string; runs: boolean; trash: boolean; named: NamedFile[] };
     try {
       // The row needs the writer's login: a backup on a machine that has the reader's alone goes on without it.
       if (connection.lease) row = await (async () => holdBackupRow(connection.lease!()))().catch(() => null);
@@ -131,21 +133,26 @@ export async function backupLake(project: Project, env: ProjectEnv, o: LakeBacku
         } else {
           throw new CroftError("INTERNAL_ERROR", { message: `a ${readMode.kind} mode is no lake backup's`, hint: "report this croft bug" });
         }
+        // What the dump names, to be found whole in the copy at the end.
+        const named = await sql.all<NamedFile>(`SELECT path, file_size_bytes AS bytes FROM ${METADATA_ALIAS}.ducklake_data_file
+          UNION ALL SELECT path, file_size_bytes AS bytes FROM ${METADATA_ALIAS}.ducklake_delete_file`);
         const runsFile = join(stateDir, RUNS_DB_FILE);
         const runs = existsSync(runsFile);
         if (runs) vacuumInto(stateDir, join(staging, RUNS_DB_FILE));
         const trashSrc = join(stateDir, TRASH_FOLDER);
         const trash = hasVersions(trashSrc);
         if (trash) await cloneFile(trashSrc, join(staging, TRASH_FOLDER), o, true);
-        return { createdAt, heldMs: Date.now() - started, snapshot: Number(snap?.id ?? 0), formatVersion, catalogTool, runs, trash };
+        return { createdAt, heldMs: Date.now() - started, snapshot: Number(snap?.id ?? 0), formatVersion, catalogTool, runs, trash, named };
       }, { runId: "", transaction: false, touchesLake: false, ...(o.signal ? { signal: o.signal } : {}) });
     } finally {
       await warehouse.close();
     }
     await o.afterDump?.({ staging });
+    await testPause("copy");
     // The bucket (or the data folder), with writes going on.
     const data = await mirrorData(project, readMode, join(staging, LAKE_DATA_DIR), parent, { secrets, ...(o.signal ? { signal: o.signal } : {}), ...(o.cp ? { cp: o.cp } : {}), ...(o.platform ? { platform: o.platform } : {}) });
     const files = listFiles(staging);
+    requireWhole(leased.named, files);
     const size = (rel: string) => files.filter((f) => f.path === rel || f.path.startsWith(`${rel}/`)).reduce((n, f) => n + f.bytes, 0);
     const catalogFile = shared ? CATALOG_DUMP : CATALOG_SQLITE;
     const info: LakeBackupInfo = {
@@ -186,6 +193,26 @@ export async function backupLake(project: Project, env: ProjectEnv, o: LakeBacku
     (unmark as (() => void) | null)?.();
     await (row as (() => Promise<void>) | null)?.();
   }
+}
+
+/** A file of the lake as its catalog names it. */
+interface NamedFile { path: string; bytes: number | bigint }
+
+/**
+ * Every data and delete file the dump names is in the copy, at its size, or the backup fails: another machine's
+ * maintenance can delete a file while the folder is copied, whatever row in the lease table asked it not to, and a
+ * backup without it does not restore. DuckLake names each file by a new id, so a file is found by its name.
+ */
+function requireWhole(named: readonly NamedFile[], copied: readonly { path: string; bytes: number }[]): void {
+  const sizes = new Map(copied.filter((f) => f.path.startsWith(`${LAKE_DATA_DIR}/`)).map((f) => [basename(f.path), f.bytes]));
+  const missing = named.filter((f) => sizes.get(basename(f.path)) !== Number(f.bytes)).map((f) => basename(f.path));
+  if (!missing.length) return;
+  throw new CroftError("LAKE_BACKUP_FAILED", {
+    message: `${missing.length} of the ${named.length} files the lake's catalog names ${missing.length === 1 ? "was" : "were"} not copied whole (${missing.slice(0, 3).join(", ")}${missing.length > 3 ? ", ..." : ""}); no backup was kept`,
+    hint: "run croft backup again: another machine's maintenance may have deleted files while they were copied. If it fails the same way, the lake's folder lacks files its catalog names (croft doctor)",
+    retryable: true, effect: "nothing was written: no partial backup is left",
+    details: { missing: missing.slice(0, 20), named: named.length },
+  });
 }
 
 // ---- The catalog ------------------------------------------------------------------------------------------------

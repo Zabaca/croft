@@ -17,6 +17,8 @@ export interface DelayProxy {
   reset(): void;
   /** From now on nothing gets through, either way, and no connection is closed: packets dropped on the way. */
   drop(): void;
+  /** drop(), once the client has paid `trips` round trips since the last reset: a cut in the middle of a step, at the same place every time. */
+  dropAfter(trips: number): void;
   stop(): void;
 }
 
@@ -30,6 +32,7 @@ export function delayProxy(targetPort: number, oneWayMs = 0, listen = 0): DelayP
   let requests = 0;
   let serverSpoke = false;
   let dropped = false;
+  let cutAt = Number.POSITIVE_INFINITY;
   const later = (fn: () => void) => (oneWayMs > 0 ? void setTimeout(fn, oneWayMs) : fn());
   const send = (to: Side | undefined, d: Uint8Array) => {
     if (!to || dropped) return;
@@ -75,6 +78,7 @@ export function delayProxy(targetPort: number, oneWayMs = 0, listen = 0): DelayP
       },
       data(client, d) {
         if (serverSpoke) { trips++; serverSpoke = false; }
+        if (trips >= cutAt) dropped = true;
         if (/^(?:GET|HEAD|PUT|POST|DELETE) /.test(Buffer.from(d.subarray(0, 8)).toString("latin1"))) requests++;
         if (!client.data.peer) client.data.early.push(d.slice());
         else later(() => send(client.data.peer, d));
@@ -83,5 +87,5 @@ export function delayProxy(targetPort: number, oneWayMs = 0, listen = 0): DelayP
       close(client) { close(client.data.peer); },
     },
   });
-  return { port: server.port, trips: () => trips, requests: () => requests, reset: () => { trips = 0; requests = 0; serverSpoke = false; }, drop: () => { dropped = true; }, stop: () => server.stop(true) };
+  return { port: server.port, trips: () => trips, requests: () => requests, reset: () => { trips = 0; requests = 0; serverSpoke = false; }, drop: () => { dropped = true; }, dropAfter: (n) => { cutAt = n; }, stop: () => server.stop(true) };
 }

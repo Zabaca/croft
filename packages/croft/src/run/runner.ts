@@ -882,9 +882,9 @@ async function runSteps(o: RunnerOptions): Promise<RunOutcome> {
       if (unleased) {
         problems.push({
           ...problem("LAKE_OTHER_WRITER", {
-            message: `another machine, ${unleased.host || unleased.machine}, wrote this lake without taking turns, at ${unleased.at}${unleased.run ? ` (run ${unleased.run})` : ""}: its croft is older, so both can write at once and rows can be doubled or lost`,
-            hint: "upgrade croft on every machine that writes this lake, then check the tables that machine writes; croft docs LAKE_OTHER_WRITER",
-            fix: { kind: "manual", description: "upgrade croft on the other machine, or stop it writing this lake", requiresHuman: true },
+            message: `another machine, ${unleased.host || unleased.machine}, wrote this lake without taking turns, at ${unleased.at}${unleased.run ? ` (run ${unleased.run})` : ""}: its croft was older when it wrote, so both could write at once and rows can be doubled or lost`,
+            hint: "if a machine that writes this lake is not upgraded yet, upgrade it; then check the tables that machine writes; croft docs LAKE_OTHER_WRITER",
+            fix: { kind: "manual", description: "make sure the other machine runs this croft or later, or stop it writing this lake", requiresHuman: true },
             details: { machine: unleased.machine, host: unleased.host, at: unleased.at, run: unleased.run },
           }),
           severity: "warning", runId,

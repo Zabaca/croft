@@ -76,21 +76,24 @@ export interface DeleteOptions {
 const counted = (n: number) => `${n.toLocaleString("en-US")} row${n === 1 ? "" : "s"}`;
 
 /**
- * Asked in the transaction that takes a table's rows away (D215): it must still be the table that was counted, agreed
- * to and copied to the trash. One that another machine or program wrote since makes this CONFIRMATION_STALE, and the
- * transaction changes nothing. `again`: the command that counts it anew.
+ * Asked in the transaction that takes a table's rows away (D215): it must still be the table that was counted and
+ * agreed to, and the copy made for the trash must hold that many. One another machine or program wrote since makes this
+ * CONFIRMATION_STALE, and the transaction changes nothing. `again`: the command that counts it anew.
  */
-export async function assertUnchanged(sql: Sql, asset: string, was: { rows: number; generation: string | null }, again: string,
-  trashPath: string | null): Promise<void> {
+export async function assertUnchanged(sql: Sql, asset: string,
+  was: { rows: number; generation: string | null; trash: { path: string; rows: number } | null }, again: string): Promise<void> {
   const there = (await readTableSchema(sql, asset)) !== null;
   const rows = there ? Number((await sql.all<{ n: number | bigint }>(`SELECT count(*) AS n FROM main.${quoteIdent(asset)}`))[0]!.n) : 0;
-  if (rows === was.rows && (!there || (await tableGeneration(sql, asset)) === was.generation)) return;
+  const kept = was.trash?.rows ?? was.rows;
+  if (rows === was.rows && kept === was.rows && (!there || (await tableGeneration(sql, asset)) === was.generation)) return;
+  const trashPath = was.trash?.path;
   throw new CroftError("CONFIRMATION_STALE", {
     asset,
-    message: rows === was.rows ? `${asset} was written since its ${counted(was.rows)} were counted; nothing was deleted or replaced`
+    message: kept !== was.rows ? `${asset} had ${counted(kept)} when they went to the trash, not the ${was.rows} that were counted; nothing was deleted or replaced`
+      : rows === was.rows ? `${asset} was written since its ${counted(was.rows)} were counted; nothing was deleted or replaced`
       : `${asset} has ${counted(rows)} now, not the ${was.rows} that were counted; nothing was deleted or replaced`,
     hint: `the table changed meanwhile; run ${again} again to see the impact now, and ask the user again`,
-    effect: `nothing was deleted or replaced${trashPath ? `; an extra copy of the ${counted(was.rows)} is in the trash (${trashPath})` : ""}`,
+    effect: `nothing was deleted or replaced${trashPath ? `; an extra copy of ${counted(kept)} is in the trash (${trashPath})` : ""}`,
     fix: { kind: "manual", description: "run the command again and show the user the new impact" },
     details: { asset, rows, counted: was.rows, ...(trashPath ? { trashPath } : {}) },
   });
@@ -284,19 +287,9 @@ export async function deleteTable(warehouse: DuckWarehouse, asset: string, o: De
   const generation = o.expectGeneration !== undefined ? o.expectGeneration : await warehouse.read((sql) => tableGeneration(sql, asset));
   const trashed = await toTrash(warehouse, asset, `delete${runSuffix(o.runId)}`, o);
   fault("between_trash_and_drop", o.fault);
-  if (o.expectRows !== undefined && trashed.rows !== o.expectRows) {
-    throw new CroftError("CONFIRMATION_STALE", {
-      asset,
-      message: `${asset} had ${counted(trashed.rows)} when they went to the trash, not the ${o.expectRows} the confirmation was for; nothing was deleted`,
-      hint: `the table changed meanwhile; run croft delete ${asset} again to see the impact now, and ask the user again`,
-      effect: `nothing was deleted; an extra copy of ${counted(trashed.rows)} is in the trash (${trashed.path})`,
-      fix: { kind: "manual", description: "run the delete again and show the user the new impact" },
-      details: { asset, rows: trashed.rows, counted: o.expectRows, trashPath: trashed.path },
-    });
-  }
   const gone = await warehouse.write(`delete ${asset}`, async (tx) => {
     if (!(await readTableSchema(tx, asset))) throw await unknownTable(tx, asset);
-    await assertUnchanged(tx, asset, { rows: trashed.rows, generation }, `croft delete ${asset}`, trashed.path);
+    await assertUnchanged(tx, asset, { rows: o.expectRows ?? trashed.rows, generation, trash: trashed }, `croft delete ${asset}`);
     const down = await downstreamOf(tx, asset);
     const kind = await recordedKind(tx, asset);
     await tx.exec(`DROP TABLE main.${quoteIdent(asset)}`);

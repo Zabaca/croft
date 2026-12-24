@@ -764,10 +764,10 @@ async function checkLake(r: Report, d: DoctorDeps, project: Project, bindingOk: 
       // A lake on Postgres is taken in turns by every croft with the lease (D215), so who crossed is one without it.
       const turns = lake.kind === "postgres";
       const p = problem("LAKE_OTHER_WRITER", {
-        message: `another machine, ${crossing.host || crossing.machine}, has written this lake since this machine's last write: at ${when(crossing.at)}${crossing.run ? ` (run ${crossing.run})` : ""}; ${turns ? "its croft is older and takes no turns, so both can write at once" : "a lake with a SQLite catalog has one writing machine"}`,
-        hint: turns ? "upgrade croft on that machine before it runs again, or stop it writing (croft schedule off there); croft docs LAKE_OTHER_WRITER"
+        message: `another machine, ${crossing.host || crossing.machine}, has written this lake since this machine's last write: at ${when(crossing.at)}${crossing.run ? ` (run ${crossing.run})` : ""}; ${turns ? "its croft was older when it wrote and took no turns" : "a lake with a SQLite catalog has one writing machine"}`,
+        hint: turns ? "if that machine is not upgraded yet, upgrade it before it runs again, or stop it writing (croft schedule off there); croft docs LAKE_OTHER_WRITER"
           : "run croft on one machine only for this project, and stop the scheduler on the other (croft schedule off there); croft docs LAKE_OTHER_WRITER",
-        fix: { kind: "manual", description: turns ? "upgrade croft on the other machine, or stop it writing this lake" : "decide which machine writes this lake, and stop croft on the other", requiresHuman: true },
+        fix: { kind: "manual", description: turns ? "make sure the other machine runs this croft or later, or stop it writing this lake" : "decide which machine writes this lake, and stop croft on the other", requiresHuman: true },
         details: { machine: crossing.machine, host: crossing.host, at: crossing.at, run: crossing.run, thisMachine: machineId() },
       });
       r.add("environment", "warehouse", "warn", `${parts.join(" · ")} · ${p.message}`, p, details);

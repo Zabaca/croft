@@ -11,6 +11,7 @@ import { codes, croft, killRunning, leaseRow as leaseRowOf, type Machine, machin
 import { paidApi } from "./lease-testkit.ts";
 import { lakeRigReady, type LakeRig, READER_LOGIN, rigConnection, type RigLake, startLakeRig, WRITER_LOGIN } from "./lake-testkit.ts";
 import { LEASE_TIMES } from "./lake-lease.ts";
+import { forgetLostLeases } from "./lease-lost.ts";
 import { closeAllWarehouses, type DuckWarehouse, openWarehouse } from "./warehouse.ts";
 
 const ready = lakeRigReady();
@@ -312,6 +313,21 @@ describe("the fence at the commit", () => {
   const expire = (lake: RigLake) => rig.pg.sql("UPDATE public.croft_lease SET expires_at = clock_timestamp()", lake.db);
   const snapshots = async (lake: RigLake) => Number(await rig.pg.sql("SELECT count(*) FROM public.ducklake_snapshot", lake.db));
   const values = (w: DuckWarehouse) => w.read(async (db) => (await db.all<{ a: number }>("SELECT a FROM t ORDER BY a")).map((r) => Number(r.a)), { purpose: "test" });
+
+  maybe("a command that lost the lake does not take it again, whoever in it asks", async () => {
+    const lake = await rig.lake();
+    const a = writer(lake);
+    const held = await a.w.holdLease({ what: "a run by hand" });
+    await a.w.write("make", (tx) => tx.exec("CREATE TABLE t (a INTEGER)"), { runId: "r_a" });
+    held!.lose({ holder: null });
+    // Free to be taken: nothing but the refusal stands between the command and the lake.
+    await expire(lake);
+    const before = await snapshots(lake);
+    await expect(a.w.write("again", (tx) => tx.exec("INSERT INTO t VALUES (1)"), { runId: "r_a" })).rejects.toMatchObject({ code: "LAKE_LEASE_LOST" });
+    await expect(a.w.holdLease({ what: "a run by hand" })).rejects.toMatchObject({ code: "LAKE_LEASE_LOST" });
+    expect(await snapshots(lake)).toBe(before);
+    forgetLostLeases();
+  }, 120_000);
 
   maybe("an earlier holder's next write is refused and lands nothing", async () => {
     const lake = await rig.lake();
