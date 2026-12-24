@@ -231,7 +231,11 @@ export async function recordedCodeHash(native: string, entry: string, project: T
         if (!was) continue;
         if (was === native) break;
         const record = db.codeSource(was);
-        if (record && record.engine !== engine && (await source()) === record.sourceHash) return was;
+        if (record && record.engine !== engine && (await source()) === record.sourceHash) {
+          // What this Bun printed is that source too: a lake's history may hold it as the hash of a run (D216).
+          if (db.codeSource(native)?.sourceHash !== record.sourceHash) db.noteCodeSource(native, record.sourceHash, engine);
+          return was;
+        }
       }
       const now = await source();
       const record = db.codeSource(native);
