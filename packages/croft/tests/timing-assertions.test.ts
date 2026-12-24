@@ -38,6 +38,8 @@ const SLEEPS: Record<string, number> = {
   "src/db/readcopy.test.ts": 3,
   "src/db/warehouse.test.ts": 16,
   "src/history/concurrency.test.ts": 6,
+  // A run stopped for most of its lease's time, as a machine asleep: the time is what is tested.
+  "src/history/lake-history.test.ts": 1,
   "src/project/env.test.ts": 1,
   "src/read/direct.test.ts": 2,
   "src/read/http.test.ts": 2,

@@ -46,7 +46,7 @@ croft's own records of each asset, column, input position, file and write, kept 
 The local `runs.sqlite` in the **State folder**: runs, steps, leases, schedule state and settings. In a file project it stays on its machine. In a **Lake** project the runs, their steps, pending confirmations, **Request budget** counts and the maintenance clock are also in the **Lake history**.
 
 **Lake history**:
-The records of a **Lake** project's runs in the lake itself, one per run, written as the run ends, so that any machine can list a run, read its error and the last lines of its log, confirm what another asked and count the requests another made. The rest of a log, schedules and the trash stay on their machine.
+The records of a **Lake** project's runs in the lake itself, one per run, written as the run ends, so that any machine can list a run, read its error and the last lines of its log, confirm what another asked and count the requests another made. The rest of a log, schedules and the trash stay on their machine, and so does a confirmation whose command holds a secret: the lake is sent none. A run whose end the lake was not told (its **After command** had not ended, or its machine stopped holding the lake first) is listed as that, never as good.
 _Avoid_: Shared history, remote logs
 
 **Overdue**:
