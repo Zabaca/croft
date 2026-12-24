@@ -146,6 +146,7 @@ describe("a lake's history on a second machine", () => {
     // A process of its own, as a person's command is: it must not wait as long as a write does (90 s off a terminal).
     const t0 = Date.now();
     const asked = await own(a, ["delete", "noisy"]);
+    // timing-gap: the 90 s a write waits for another machine off a terminal ends by itself, so no timeout can tell; the ask takes about 6 s.
     expect([asked.exit, Date.now() - t0 < 45_000], asked.stdout).toEqual([5, true]);
     await rig.pg.sql("UPDATE public.croft_lease SET expires_at = '-infinity', clean = true WHERE name = 'writer'", lake.db);
     await run(a);
