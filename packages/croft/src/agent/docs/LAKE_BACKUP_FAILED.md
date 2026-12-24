@@ -15,15 +15,18 @@ The usual causes, and what the hint says for them:
 - A listed file came to a different size than the listing said, which a store that is changing underneath shows.
 - Files the catalog named were removed while they were copied, by another machine's maintenance (details.missing
   and details.tables name them; retryable). Run croft backup again.
+- A listing of the bucket was not whole, or the store's answers about a file did not agree, or none of the lake's
+  files is in the folder: the store, the bucket or the folder is not as croft.json says, or is in trouble. Nothing is
+  called lost on such an answer.
 - The lake's folder lacks a file its catalog names, or holds it cut short (details.lost is true, not retryable; the
-  message names each file and its table). Something other than croft removed or changed it, and every backup of this
-  lake fails until it is back. Tell the user which files and tables, and ask them to restore each: find it by name in
-  the lake-data/ of an earlier backup, or in the bucket's own versions, put it back at the same place in the lake's
-  folder, and run croft backup again. With no copy, what the file holds is gone, and backups go on failing for as
-  long as a version croft keeps names it (30 days, and each table's 5 newest versions). Do not delete rows of the
-  catalog by hand. So that the rest of the lake is not without a backup meanwhile, croft backup --allow-missing keeps
-  one marked incomplete (croft docs LAKE_BACKUP_INCOMPLETE): ask the user first, and keep the backup failing where it
-  runs unattended, so that the loss is not forgotten.
+  message names each file by its path, and its table). Something other than croft removed or changed it, and every
+  backup of this lake fails until it is back. Tell the user which files and tables, and ask them to restore each: find
+  it at that path in the lake-data/ of an earlier backup, or in the bucket's own versions, put it back at the same path
+  under the lake's folder, and run croft backup again. With no copy, what the file holds is gone, and backups go on
+  failing for as long as a version croft keeps names it (30 days, and each table's 5 newest versions; for a file of the
+  table as it is now, for good). Do not delete rows of the catalog by hand. So that the rest of the lake is not without
+  a backup meanwhile, croft backup --allow-missing keeps one marked incomplete (croft docs LAKE_BACKUP_INCOMPLETE): ask
+  the user first, and keep the backup failing where it runs unattended, so that the loss is not forgotten.
 
 What to do:
 - Check that the catalog and the bucket are reachable (croft doctor), fix what the message names, and run

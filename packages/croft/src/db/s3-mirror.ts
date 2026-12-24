@@ -88,12 +88,13 @@ function target(a: S3Access, key: string): { base: string; host: string; path: s
 }
 
 export class S3Failure extends Error {
-  constructor(message: string, readonly status: number) {
+  /** `code`: the store's own word for what went wrong (NoSuchKey), when its answer gave one. */
+  constructor(message: string, readonly status: number, readonly code = "") {
     super(message);
   }
 }
 
-async function get(a: S3Access, key: string, query: Record<string, string>): Promise<Response> {
+async function get(a: S3Access, key: string, query: Record<string, string>, signal?: AbortSignal): Promise<Response> {
   const t = target(a, key);
   const amzDate = new Date().toISOString().replace(/[-:]|\.\d{3}/g, "");
   const headers = signV4({
@@ -104,7 +105,7 @@ async function get(a: S3Access, key: string, query: Record<string, string>): Pro
   // A redirect would send the signed request, and the key's signature with it, somewhere the store did not name: refused.
   let res: Response;
   try {
-    res = await fetch(`${t.base}${qs ? `?${qs}` : ""}`, { method: "GET", headers, redirect: "error",
+    res = await fetch(`${t.base}${qs ? `?${qs}` : ""}`, { method: "GET", headers, redirect: "error", ...(signal ? { signal } : {}),
       // Always checked: Bun's fetch honours NODE_TLS_REJECT_UNAUTHORIZED=0 and then reads a store with any certificate or none vouching for it,
       // CA file or not [V: 1.3.14]; naming `rejectUnauthorized` beats the variable (D160).
       tls: { rejectUnauthorized: true, ...(a.caFile ? { ca: Bun.file(a.caFile) } : {}) } });
@@ -115,31 +116,55 @@ async function get(a: S3Access, key: string, query: Record<string, string>): Pro
   if (!res.ok) {
     // The store's error code names what went wrong (AccessDenied, NoSuchKey); its body may echo the key id, so only the code is kept.
     const code = /<Code>([^<]*)<\/Code>/.exec(await res.text().catch(() => ""))?.[1] ?? "";
-    throw new S3Failure(`the store answered HTTP ${res.status}${code ? ` (${code})` : ""} to a read of ${key || "the bucket"}`, res.status);
+    throw new S3Failure(`the store answered HTTP ${res.status}${code ? ` (${code})` : ""} to a read of ${key || "the bucket"}`, res.status, code);
   }
   return res;
 }
 
 export interface S3Object { key: string; size: number }
 
-/** Every object under `prefix` (a "folder/" of the bucket), in key order, following the listing's pages. */
+/**
+ * Every object under `prefix` (a "folder/" of the bucket), in key order, following the listing's pages. Only a whole
+ * listing is one: an empty, cut or foreign answer read as a folder with less in it would pass for files the lake lost.
+ */
 export async function* listObjects(a: S3Access, prefix: string, pageSize = 1000): AsyncGenerator<S3Object> {
   let token: string | undefined;
   do {
     const res = await get(a, "", { "list-type": "2", prefix, "max-keys": String(pageSize), ...(token ? { "continuation-token": token } : {}) });
     const xml = await res.text();
-    for (const m of xml.matchAll(/<Contents>([\s\S]*?)<\/Contents>/g)) {
+    const broken = () => new S3Failure("the store's answer to a listing of the bucket is not a whole listing", res.status);
+    const more = /<IsTruncated>(true|false)<\/IsTruncated>/.exec(xml)?.[1];
+    if (!/<ListBucketResult[\s>]/.test(xml) || !/<\/ListBucketResult>\s*$/.test(xml) || !more) throw broken();
+    const page = [...xml.matchAll(/<Contents>([\s\S]*?)<\/Contents>/g)].map((m) => {
       const key = decodeXml(/<Key>([\s\S]*?)<\/Key>/.exec(m[1]!)?.[1] ?? "");
-      const size = Number(/<Size>(\d+)<\/Size>/.exec(m[1]!)?.[1] ?? "0");
-      if (key) yield { key, size };
-    }
-    token = /<IsTruncated>true<\/IsTruncated>/.test(xml) ? decodeXml(/<NextContinuationToken>([\s\S]*?)<\/NextContinuationToken>/.exec(xml)?.[1] ?? "") || undefined : undefined;
+      const size = /<Size>(\d+)<\/Size>/.exec(m[1]!)?.[1];
+      if (!key || size === undefined) throw broken();
+      return { key, size: Number(size) };
+    });
+    token = more === "true" ? decodeXml(/<NextContinuationToken>([\s\S]*?)<\/NextContinuationToken>/.exec(xml)?.[1] ?? "") : undefined;
+    if (token === "") throw broken();
+    yield* page;
   } while (token);
 }
 
+/** The size of one object, asked for by its key; null only where the store says it has no such key. */
+export async function objectSize(a: S3Access, key: string): Promise<number | null> {
+  let res: Response;
+  try {
+    res = await get(a, key, {});
+  } catch (e) {
+    if (e instanceof S3Failure && e.status === 404 && e.code === "NoSuchKey") return null;
+    throw e;
+  }
+  // Counted rather than read off a header, which an answer need not carry.
+  let bytes = 0;
+  if (res.body) for await (const chunk of res.body) bytes += chunk.byteLength;
+  return bytes;
+}
+
 /** Download one object to `dest`, through a temporary name that is renamed into place once the bytes are all there and as many as listed. */
-export async function downloadObject(a: S3Access, key: string, dest: string, expectBytes: number): Promise<void> {
-  const res = await get(a, key, {});
+export async function downloadObject(a: S3Access, key: string, dest: string, expectBytes: number, signal?: AbortSignal): Promise<void> {
+  const res = await get(a, key, {}, signal);
   mkdirSync(dirname(dest), { recursive: true });
   const tmp = `${dest}.part-${process.pid}`;
   try {

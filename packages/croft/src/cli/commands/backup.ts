@@ -49,7 +49,7 @@ export const backup: CommandImpl<BackupData> = {
       const lost = (data as BackupData).lake?.incomplete?.missing ?? [];
       const problems = lost.length ? [problem("LAKE_BACKUP_INCOMPLETE", {
         message: `this backup is incomplete: the lake has lost ${lost.length} file${lost.length === 1 ? "" : "s"} its catalog names (${lost.slice(0, 3).map((f) => `${f.file} of ${f.table ?? "a table that is gone"}`).join(", ")}${lost.length > 3 ? ", ..." : ""}), and it does not hold them`,
-        hint: "keep the whole backups made before; put the files back into the lake's folder (from one of them, or the bucket's versions) and run croft backup again",
+        hint: "keep the whole backups made before; put each file back at its path under the lake's folder (from one of them, or the bucket's versions) and run croft backup again",
         details: { missing: lost.slice(0, 20), count: lost.length },
       })] : [];
       return { data, problems, next: [{ command: "croft docs backup", reason: "how to put a backup back, and what it holds" }] };

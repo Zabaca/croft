@@ -5,6 +5,7 @@ import { blobValue, type DuckDBConnection, type DuckDBValue, listValue } from "@
 import { CroftError } from "../core/errors.ts";
 import type { Row } from "../types.ts";
 import { mapSandboxError, type Profile } from "../db/connect.ts";
+import { lakeFileMissing } from "../db/lake.ts";
 import { storeTlsError } from "../db/store-tls.ts";
 import { renderRows } from "../db/values.ts";
 import { assertOneSelect } from "../sql/gate.ts";
@@ -27,6 +28,9 @@ export function toDuck(v: unknown): DuckDBValue {
  */
 export function mapQueryError(err: unknown, profile: Profile): unknown {
   if (err instanceof CroftError) return err;
+  // A file of a lake that is not there is no fault of the query (D220).
+  const lost = lakeFileMissing(err);
+  if (lost) return lost;
   const mapped = mapSandboxError(err, profile);
   if (mapped !== err) return mapped;
   // A store whose certificate cannot be checked is not a problem with the query (D160).

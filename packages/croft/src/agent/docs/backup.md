@@ -65,17 +65,21 @@ is LAKE_BACKUP_FAILED, never dumped in plain text. The dump, run history and tra
 takes; the folder is then copied with runs going on. A file of a lake never changes once written, so a backup links, as a
 hard link, the same file of the last backup of this lake when its size is the same, and downloads only what is new
 (data.lake.data.reused counts them): a daily backup costs what the day wrote. At the end every file the dumped catalog
-names is looked for in the copy, at its size: one that is missing or cut short (another machine's maintenance can
+names is looked for in the copy, at its own path and size: one that is missing or cut short (another machine's maintenance can
 delete files while they are copied) fails the backup with LAKE_BACKUP_FAILED, and nothing is kept. A backup that is
 copying keeps this machine's lake maintenance from running. Files that appeared after the dump are in the mirror and not in the catalog; once
 restored they are files the lake does not own, which `croft maintain --orphans` lists.
 
 A local lake (croft's own tests) has catalog.sqlite in place of catalog.dump.
 
-Where the lake has lost a file for good, every backup fails until no version croft keeps names it. croft backup
---allow-missing, asked for by hand, keeps one of everything else: its folder ends in -incomplete, and backup.json and
-INCOMPLETE.txt in it name each missing file and its table (croft docs LAKE_BACKUP_INCOMPLETE). It is not counted as a
-backup by croft doctor, and it replaces no earlier one.
+Where the lake has lost a file for good, every backup fails until no version croft keeps names it; for a file of a table
+as it is now, that is until the file is put back. croft cannot yet rebuild or drop such a table without the file, and a
+command that needs it fails with LAKE_FILE_MISSING, though a count of rows may still answer as if nothing were gone.
+croft backup --allow-missing, asked for by hand, keeps one of everything else: its folder ends in -incomplete, and
+backup.json and INCOMPLETE.txt in it name each missing file by its path, with its table (croft docs
+LAKE_BACKUP_INCOMPLETE). It is not counted as a backup by croft doctor, and it replaces no earlier one. A file is called
+lost only when the store says it has none under that path, or holds it short: a store that cannot be believed, or a
+folder with none of the lake's files, gives no backup at all.
 
 ## Putting a lake backup back
 

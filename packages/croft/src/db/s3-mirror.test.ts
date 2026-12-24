@@ -5,7 +5,7 @@ import { mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSyn
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { startS3, type TestS3 } from "./mode-testkit.ts";
-import { downloadObject, listObjects, type S3Access, S3Failure, signV4 } from "./s3-mirror.ts";
+import { downloadObject, listObjects, objectSize, type S3Access, S3Failure, signV4 } from "./s3-mirror.ts";
 
 describe("AWS signature version 4", () => {
   test("is AWS's own worked example (IAM ListUsers, 2015-08-30)", () => {
@@ -65,5 +65,39 @@ describe("a folder of a bucket", () => {
     expect((err as S3Failure).status).toBe(403);
     expect((err as Error).message).toContain("InvalidAccessKeyId");
     expect((err as Error).message).not.toContain("UNKNOWNKEYID1234");
+  });
+});
+
+describe("an answer that is not the store's whole listing", () => {
+  const answering = async (body: string, status = 200): Promise<unknown> => {
+    const server = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: () => new Response(body, { status }) });
+    try {
+      const seen: string[] = [];
+      for await (const o of listObjects(access({ endpoint: `127.0.0.1:${server.port}` }), "proj/")) seen.push(o.key);
+      return seen;
+    } catch (e) {
+      return e;
+    } finally {
+      await server.stop(true);
+    }
+  };
+  const item = "<Contents><Key>proj/a</Key><Size>1</Size></Contents>";
+  const listing = (more: string) => `<?xml version="1.0"?><ListBucketResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/">${more}</ListBucketResult>`;
+
+  test("is refused, never read as a folder with less in it", async () => {
+    for (const body of ["", "<html><body>Down for maintenance</body></html>", listing(`<IsTruncated>false</IsTruncated>${item}`).slice(0, 120),
+      listing(item), listing(`<IsTruncated>true</IsTruncated>${item}`), listing(`<IsTruncated>false</IsTruncated><Contents><Key>proj/a</Key></Contents>`)]) {
+      const got = await answering(body);
+      expect(got, body).toBeInstanceOf(S3Failure);
+    }
+    expect(await answering(listing(`<IsTruncated>false</IsTruncated>${item}`))).toEqual(["proj/a"]);
+    expect(await answering(listing("<IsTruncated>false</IsTruncated>"))).toEqual([]);
+  });
+
+  test("a file is asked for by its key: its size, or that the store has none, and anything else is a failure", async () => {
+    expect(await objectSize(access(), "proj/main/t/f03 & more.parquet")).toBe(13);
+    expect(await objectSize(access(), "proj/main/t/gone.parquet")).toBeNull();
+    await expect(objectSize(access({ bucket: "nosuchbucket" }), "proj/main/t/gone.parquet")).rejects.toBeInstanceOf(S3Failure);
+    await expect(objectSize(access({ keyId: "UNKNOWNKEYID1234" }), "proj/main/t/gone.parquet")).rejects.toBeInstanceOf(S3Failure);
   });
 });

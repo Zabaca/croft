@@ -657,9 +657,9 @@ export function listFiles(dir: string): BackupFile[] {
 }
 
 /** `name` in `dir`, or name-2, name-3… when it is taken: a backup never replaces another. */
-export function freeName(dir: string, name: string): string {
+export function freeName(dir: string, name: string, ending = ""): string {
   for (let i = 1; ; i++) {
-    const path = join(dir, i === 1 ? name : `${name}-${i}`);
+    const path = join(dir, `${i === 1 ? name : `${name}-${i}`}${ending}`);
     if (!existsSync(path)) return path;
   }
 }

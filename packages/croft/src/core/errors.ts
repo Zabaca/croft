@@ -66,6 +66,7 @@ export const CODES = {
   LAKE_CONNECTION_LOST: { category: "run", severity: "error", exit: 1 },
   LAKE_COMMIT_UNCERTAIN: { category: "run", severity: "error", exit: 1 },
   LAKE_BACKUP_FAILED: { category: "run", severity: "error", exit: 1 },
+  LAKE_FILE_MISSING: { category: "environment", severity: "error", exit: 2 },
   MOVE_NOT_EQUAL: { category: "run", severity: "error", exit: 1 },
   MOVE_FILE_CHANGED: { category: "run", severity: "error", exit: 1 },
   HTTP_ERROR: { category: "run", severity: "error", exit: 1 },

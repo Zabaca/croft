@@ -4622,9 +4622,11 @@ The flush of rows deleted from a file is recorded by DuckLake as a delete from t
 
 ---
 
-**D219. A lake that has lost a file can still be backed up, asked for by name, and the result is never taken for whole. (new, 2026-12-24)**
+**D220. A lake that has lost a file can still be backed up, asked for by name, and the result is never taken for whole. (new, 2026-12-24)**
 - Options: fail every backup until no kept version names the file (D151 as built: up to 30 days with nothing else backed up, for one lost file); leave lost files out on croft's own; a flag a person gives.
 - Choice: `croft backup --allow-missing`, for a lake only. It keeps the backup only where every file that is missing or cut short is still named by the catalog after the copy (lost; one that a maintenance removed meanwhile fails as before, since running again gets it). The folder's name ends in `-incomplete`, `backup.json` is `croftBackup` 2 with `lake.incomplete.missing` (each file, its table, its size), `INCOMPLETE.txt` says the same to whoever restores it, the run warns (`LAKE_BACKUP_INCOMPLETE`), and `croft doctor` counts these apart and never names one as the newest backup. Without the flag nothing changes: the backup fails and keeps nothing. croft removes no project backup, so an incomplete one displaces none.
+- What counts as lost: only what the store says it has not got (`NoSuchKey`) or holds short, asked for each file by its own path after a listing that was whole. An answer that is cut, foreign or disagrees with the listing, and a folder with none of the lake's files in it, are an outage or the wrong place: nothing is kept, since "incomplete" on such a word would be a backup of nothing. Files are compared by their path under the lake's folder, not their name.
+- Not done: a table whose file is lost cannot be rebuilt or dropped without it (`run`, `run --rebuild`, `delete` and `restore` read it, and fail with `LAKE_FILE_MISSING`); after 0.7.0.
 - Reason: everything else unprotected for a month is worse than one table with a hole in it that says so.
 
 ## Open questions for the user

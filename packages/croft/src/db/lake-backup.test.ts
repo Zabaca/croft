@@ -2,8 +2,8 @@
 // command in this process, and put back by the steps `croft docs backup` gives, into a fresh catalog and a fresh bucket folder (or a fresh SQLite
 // catalog and folder), where the same tables, rows and bookkeeping read back. A Postgres and an S3-compatible store are children of this test.
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
-import { cpSync, existsSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
-import { basename, dirname, join } from "node:path";
+import { cpSync, existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { basename, dirname, join, relative } from "node:path";
 import { cleanup, cli } from "../cli/commands/inspect-testkit.ts";
 import { lakeProject, type LakeProject, ORDERS_SQL } from "../cli/commands/lake-project-testkit.ts";
 import { IN_CI } from "./extension-dir-testkit.ts";
@@ -136,8 +136,8 @@ describe("croft backup of a lake", () => {
       await expect(backupLake(loadProject({ root: l.p.root }), ProjectEnv.load(l.p.root, l.env), { afterDump: lose }))
         .rejects.toMatchObject({ code: "LAKE_BACKUP_FAILED", problem: {
           effect: "nothing was written: no partial backup is left", retryable: false,
-          message: expect.stringContaining(`${basename(path)} of main.big`), hint: expect.stringContaining("lake-data/ of an earlier backup"),
-          details: { lost: true, tables: ["main.big"], missing: [basename(path)] },
+          message: expect.stringContaining(`${relative(data, path)} of main.big`), hint: expect.stringContaining("lake-data/ of an earlier backup"),
+          details: { lost: true, tables: ["main.big"], missing: [relative(data, path)] },
         } });
       await closeAllWarehouses();
       expect(readdirSync(join(l.p.stateDir, "backups"))).toEqual([]);
@@ -163,9 +163,10 @@ describe("croft backup of a lake", () => {
 
   // One lost file must not leave everything else without a backup; asked for by name, and never taken for a whole one.
   maybe("asked for by name, a backup of a lake that has lost a file is kept, marked incomplete everywhere it is read", async () => {
-    const l = await lakeProject("local", { extensionDir: ready.dir, files: { "assets/big.sql": "-- description: b\nselect range as i from range(100000)\n" }, build: ["big"] });
+    const files = { "assets/big.sql": "-- description: b\nselect range as i from range(100000)\n", "assets/other.sql": "-- description: o\nselect range as i from range(100000)\n" };
+    const l = await lakeProject("local", { extensionDir: ready.dir, files, build: ["big", "other"] });
     const data = join(l.p.root, "lake", "data");
-    const file = join(data, readdirSync(data, { recursive: true }).map(String).find((f) => f.endsWith(".parquet"))!);
+    const file = join(data, readdirSync(data, { recursive: true }).map(String).find((f) => f.startsWith("main/big/") && f.endsWith(".parquet"))!);
     const held = readFileSync(file);
     rmSync(file);
     const refused = await run(l, ["backup"]);
@@ -174,7 +175,7 @@ describe("croft backup of a lake", () => {
 
     const made = await run(l, ["backup", "--allow-missing"]);
     expect(made.exit, made.stdout).toBe(0);
-    const missing = [{ file: basename(file), table: "main.big", bytes: held.length }];
+    const missing = [{ file: relative(data, file), table: "main.big", bytes: held.length }];
     expect(made.json.data.lake.incomplete).toEqual({ missing });
     expect(made.json.problems).toMatchObject([{ code: "LAKE_BACKUP_INCOMPLETE", severity: "warning", details: { missing } }]);
     const path = made.json.data.path as string;
@@ -201,6 +202,24 @@ describe("croft backup of a lake", () => {
     expect(both.text).toMatch(/1 by croft backup, .*newest .* · 2 incomplete/);
   }, 240_000);
 
+  // Every command that needs the file says which one, rather than calling it a fault of croft's.
+  maybe("a command that needs a file the lake has lost names it", async () => {
+    const l = await lakeProject("local", { extensionDir: ready.dir, files: { "assets/big.sql": "-- description: b\nselect range as i from range(100000)\n" }, build: ["big"] });
+    const data = join(l.p.root, "lake", "data");
+    const file = readdirSync(data, { recursive: true }).map(String).find((f) => f.endsWith(".parquet"))!;
+    const asked = await run(l, ["delete", "big"]);
+    rmSync(join(data, file));
+    const commands = [["query", "select sum(i) from big"], ["run", "big", "--foreground"], ["run", "big", "--rebuild", "--foreground"],
+      ["delete", "big", "--where", "i < 3"], ["confirm", asked.json.confirmation.token]];
+    for (const argv of commands) {
+      const r = await run(l, argv);
+      const p = r.json.problems.find((x: { severity: string }) => x.severity === "error");
+      expect([p?.code, p?.retryable ?? false], `${argv.join(" ")}: ${r.stdout.slice(0, 600)}`).toEqual(["LAKE_FILE_MISSING", false]);
+      expect(p.message).toContain(file);
+      expect(p.docs).toBe("croft docs LAKE_FILE_MISSING");
+    }
+  }, 240_000);
+
   maybe("files that an older croft's maintenance removes between the dump and the copy fail the backup", async () => {
     const l = await lakeProject("local", { extensionDir: ready.dir, files: { "assets/big.sql": "-- description: b\nselect range as i from range(100000)\n" }, build: ["big"] });
     const { backupLake } = await import("./lake-backup.ts");
@@ -220,9 +239,98 @@ describe("croft backup of a lake", () => {
     await expect(backupLake(loadProject({ root: l.p.root }), ProjectEnv.load(l.p.root, l.env), { afterCatalog, allowMissing: true }))
       .rejects.toMatchObject({ code: "LAKE_BACKUP_FAILED", problem: {
         retryable: true, message: expect.stringContaining(`${basename(file)} of main.big`), hint: expect.stringContaining("run croft backup again"),
-        details: { tables: ["main.big"], missing: [basename(file)] },
+        details: { tables: ["main.big"], missing: [file] },
       } });
     await closeAllWarehouses();
+    expect(readdirSync(join(l.p.stateDir, "backups"))).toEqual([]);
+  }, 240_000);
+
+  // An answer that is wrong or missing is an outage, not a loss: nothing may be kept as "incomplete" on its word.
+  maybePg("a store that cannot be believed gives no backup, whole or incomplete; only a file it says it has not got is lost", async () => {
+    const big = (n: number) => `-- description: b${n}\nselect range + ${n} as i from range(100000)\n`;
+    const l = await lakeProject("postgres", { extensionDir: ready.dir, rig, files: { "assets/big.sql": big(0), "assets/other.sql": big(1) }, build: ["big", "other"] });
+    const folder = join(rig.s3.root, l.shared!.bucket, l.shared!.folder);
+    const parquet = Object.keys(tree(folder)).filter((f) => f.endsWith(".parquet")).sort();
+    const lost = parquet.find((f) => f.startsWith("main/big/"))!;
+    /** What the store in front answers: the true store's answer unless a case says otherwise. */
+    let listing: (xml: string) => string = (x) => x;
+    let file: (key: string) => Response | null | Promise<Response | null> = () => null;
+    const front = Bun.serve({ hostname: "127.0.0.1", port: 0, idleTimeout: 60, async fetch(req) {
+      const url = new URL(req.url);
+      const listed = url.searchParams.has("list-type");
+      const given = listed ? null : await file(decodeURIComponent(url.pathname).slice(1));
+      if (given) return given;
+      const real = await fetch(`http://${rig.s3.endpoint}${url.pathname}${url.search}`, { headers: req.headers });
+      return listed ? new Response(listing(await real.text()), { status: real.status }) : new Response(real.body, { status: real.status });
+    } });
+    const config = join(l.p.root, "croft.json");
+    const json = JSON.parse(readFileSync(config, "utf8"));
+    json.lake.bucket.endpoint = `127.0.0.1:${front.port}`;
+    writeFileSync(config, JSON.stringify(json));
+    const backups = () => (existsSync(join(l.p.stateDir, "backups")) ? readdirSync(join(l.p.stateDir, "backups")) : []);
+    const backup = async (...args: string[]) => run(l, ["backup", ...args], { CROFT_PG_DUMP: pgDump! });
+    const refused = async (why: string, ...args: string[]) => {
+      const r = await backup(...args);
+      expect([r.exit, r.json.problems[0]?.code, backups()], `${why}: ${r.stdout.slice(0, 600)}`).toEqual([1, "LAKE_BACKUP_FAILED", []]);
+      return r.json.problems[0];
+    };
+    const without = (key: string) => (xml: string) => xml.replace(/<Contents>[\s\S]*?<\/Contents>/g, (c) => (c.includes(key) ? "" : c));
+    const xmlError = (code: string, status: number) => new Response(`<Error><Code>${code}</Code></Error>`, { status });
+    try {
+      listing = () => "<html>sorry</html>";
+      await refused("a page in place of the listing", "--allow-missing");
+      // Another store with a bucket of that name: a whole listing with nothing in it, and no file under any key.
+      listing = (x) => x.replace(/<Contents>[\s\S]*?<\/Contents>/g, "");
+      file = () => xmlError("NoSuchKey", 404);
+      expect((await refused("an empty bucket", "--allow-missing")).message).toContain("none of the");
+      listing = without(lost);
+      file = () => null;
+      await refused("the listing leaves out a file the store has", "--allow-missing");
+      const held = readFileSync(join(folder, lost));
+      rmSync(join(folder, lost));
+      listing = (x) => x;
+      file = (key) => (key.endsWith(lost) ? xmlError("NoSuchBucket", 404) : null);
+      await refused("the bucket is not there when the file is asked for", "--allow-missing");
+      file = (key) => (key.endsWith(lost) ? new Response("not found", { status: 404 }) : null);
+      await refused("a 404 that says nothing of the file", "--allow-missing");
+      writeFileSync(join(folder, lost), held);
+      // One download fails while the others are still going: nothing of the folder may come back after it was removed.
+      file = async (key) => {
+        if (key.endsWith(lost)) return xmlError("InternalError", 500);
+        await Bun.sleep(700); // timing-gap: the other downloads must still be under way when the first fails
+        return null;
+      };
+      await refused("a download fails");
+      await Bun.sleep(1500); // timing-gap: time for a download left running to write its file
+      expect(backups()).toEqual([]);
+      // Really lost: kept, when asked for, and said by its whole path.
+      file = () => null;
+      rmSync(join(folder, lost));
+      expect((await refused("a lost file, not asked for")).message).toContain(lost);
+      const read = await run(l, ["query", "select sum(i) from big"]);
+      expect([read.json.problems[0].code, read.json.problems[0].message], read.stdout.slice(0, 600)).toEqual(["LAKE_FILE_MISSING", expect.stringContaining(lost)]);
+      const made = await backup("--allow-missing");
+      expect(made.exit, made.stdout.slice(0, 600)).toBe(0);
+      expect(made.json.data.lake.incomplete.missing).toMatchObject([{ file: lost, table: "main.big" }]);
+      expect(readFileSync(join(made.json.data.path, "INCOMPLETE.txt"), "utf8")).toContain(lost);
+    } finally {
+      await front.stop(true);
+    }
+  }, 300_000);
+
+  // The names alone say nothing: a file in the wrong folder is not where the catalog will look for it.
+  maybe("a file of a local lake that is not at its own path is not there, and a folder that is gone is no lake to back up", async () => {
+    const l = await lakeProject("local", { extensionDir: ready.dir, files: { "assets/big.sql": "-- description: b\nselect range as i from range(100000)\n" }, build: ["big"] });
+    const data = join(l.p.root, "lake", "data");
+    const rel = readdirSync(data, { recursive: true }).map(String).find((f) => f.endsWith(".parquet"))!;
+    renameSync(join(data, rel), join(data, basename(rel)));
+    for (const args of [["backup"], ["backup", "--allow-missing"]]) {
+      const r = await run(l, args);
+      expect([r.exit, r.json.problems[0]?.code], r.stdout).toEqual([1, "LAKE_BACKUP_FAILED"]);
+    }
+    rmSync(data, { recursive: true });
+    const gone = await run(l, ["backup", "--allow-missing"]);
+    expect([gone.exit, gone.json.problems[0]?.code, gone.json.problems[0]?.message], gone.stdout).toEqual([1, "LAKE_BACKUP_FAILED", expect.stringContaining("none of the")]);
     expect(readdirSync(join(l.p.stateDir, "backups"))).toEqual([]);
   }, 240_000);
 
@@ -247,7 +355,7 @@ describe("croft backup of a lake", () => {
     const held = readFileSync(lost);
     rmSync(lost);
     const failed = await run(l, ["backup"], { CROFT_PG_DUMP: pgDump! });
-    expect(failed.json.problems[0], failed.stdout.slice(0, 1500)).toMatchObject({ code: "LAKE_BACKUP_FAILED", retryable: false, details: { lost: true, missing: [basename(lost)] } });
+    expect(failed.json.problems[0], failed.stdout.slice(0, 1500)).toMatchObject({ code: "LAKE_BACKUP_FAILED", retryable: false, details: { lost: true, missing: [relative(join(rig.s3.root, l.shared!.bucket, l.shared!.folder), lost)] } });
     expect(failed.json.problems[0].message).toMatch(new RegExp(`${basename(lost)} of (main|_croft)\\.\\w+`));
     writeFileSync(lost, held);
     // A change, then a second backup: the files that were there are linked, not downloaded again.

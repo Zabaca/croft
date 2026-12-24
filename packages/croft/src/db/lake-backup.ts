@@ -20,7 +20,7 @@
 import { spawn } from "node:child_process";
 import { existsSync, linkSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
-import { basename, dirname, join } from "node:path";
+import { basename, dirname, join, resolve } from "node:path";
 import type { Sql } from "../core/types.ts";
 import { CroftError } from "../core/errors.ts";
 import { formatInstant, now as clockNow } from "../core/time.ts";
@@ -37,7 +37,7 @@ import { holdBackupRow } from "./lake-lease.ts";
 import { METADATA_ALIAS } from "./lake-alias.ts";
 import { lakeExists } from "./lake-pass.ts";
 import { type ModeSpec, scrub, TLS_REFUSED } from "./modes.ts";
-import { downloadObject, listObjects, type S3Access, S3Failure } from "./s3-mirror.ts";
+import { downloadObject, listObjects, objectSize, type S3Access, S3Failure } from "./s3-mirror.ts";
 import { CROFT_VERSION } from "./state.ts";
 import { testPause } from "./test-pause.ts";
 
@@ -62,6 +62,7 @@ export interface LakeBackupInfo {
   incomplete?: { missing: LakeMissingFile[] };
 }
 
+/** `file`: its path under the lake's folder, and so under lake-data/ of a backup. */
 export interface LakeMissingFile { file: string; table: string | null; bytes: number }
 
 /** Beside backup.json in an incomplete backup, for whoever restores it. */
@@ -175,7 +176,7 @@ export async function backupLake(project: Project, env: ProjectEnv, o: LakeBacku
         }
         await o.afterCatalog?.();
         // What the dump names, to be found whole in the copy at the end.
-        const named = [...new Map([...before, ...await namedFiles(sql)].map((f) => [basename(f.path), f])).values()];
+        const named = [...new Map([...before, ...await namedFiles(sql)].map((f) => [f.path, f])).values()];
         const runsFile = join(stateDir, RUNS_DB_FILE);
         const runs = existsSync(runsFile);
         if (runs) vacuumInto(stateDir, join(staging, RUNS_DB_FILE));
@@ -205,9 +206,10 @@ export async function backupLake(project: Project, env: ProjectEnv, o: LakeBacku
       } finally {
         await again.close();
       }
-      const current = new Set((now ?? []).map((f) => basename(f.path)));
-      if (!(o.allowMissing && missing.every((f) => current.has(basename(f.path))))) throw incomplete(missing, leased.named.length, now);
-      lost = missing.map((f) => ({ file: basename(f.path), table: f.table, bytes: Number(f.bytes) }));
+      const current = new Set((now ?? []).map((f) => f.path));
+      if (!(o.allowMissing && missing.every((f) => current.has(f.path)))) throw incomplete(missing, leased.named.length, now);
+      await confirmLost(leased.named, missing, files, data.sizeOf);
+      lost = missing.map((f) => ({ file: f.path, table: f.table, bytes: Number(f.bytes) }));
     }
     const size = (rel: string) => files.filter((f) => f.path === rel || f.path.startsWith(`${rel}/`)).reduce((n, f) => n + f.bytes, 0);
     const catalogFile = shared ? CATALOG_DUMP : CATALOG_SQLITE;
@@ -226,7 +228,7 @@ export async function backupLake(project: Project, env: ProjectEnv, o: LakeBacku
     };
     if (lost.length) writeFileSync(join(staging, INCOMPLETE_NOTE), incompleteNote(lost));
     writeFileSync(join(staging, BACKUP_MANIFEST), JSON.stringify(manifest, null, 2) + "\n");
-    const path = freeName(parent, lost.length ? `${name}-incomplete` : name);
+    const path = freeName(parent, name, lost.length ? "-incomplete" : "");
     renameSync(staging, path);
     return {
       path, createdAt: formatInstant(leased.createdAt, project.timezone), bytes: files.reduce((n, f) => n + f.bytes, 0),
@@ -253,50 +255,90 @@ export async function backupLake(project: Project, env: ProjectEnv, o: LakeBacku
   }
 }
 
-/** A file of the lake as its catalog names it, and the table it is a file of. */
+/** A file of the lake as its catalog names it (`path`: under the lake's folder), and the table it is a file of. */
 interface NamedFile { path: string; bytes: number | bigint; table: string | null }
 
-const namedFiles = (sql: Sql): Promise<NamedFile[]> => sql.all<NamedFile>(`
-  WITH tables AS (SELECT table_id, schema_id, table_name FROM ${METADATA_ALIAS}.ducklake_table
-    QUALIFY row_number() OVER (PARTITION BY table_id ORDER BY begin_snapshot DESC) = 1),
-  files AS (SELECT table_id, path, file_size_bytes AS bytes FROM ${METADATA_ALIAS}.ducklake_data_file
-    UNION ALL SELECT table_id, path, file_size_bytes AS bytes FROM ${METADATA_ALIAS}.ducklake_delete_file)
-  SELECT f.path, f.bytes, s.schema_name || '.' || t.table_name AS "table" FROM files f
-    LEFT JOIN tables t ON t.table_id = f.table_id LEFT JOIN ${METADATA_ALIAS}.ducklake_schema s ON s.schema_id = t.schema_id`);
+async function namedFiles(sql: Sql): Promise<NamedFile[]> {
+  // A file's path goes on from its table's, and a table's from its schema's, each unless it says it stands by itself.
+  const rows = await sql.all<NamedFile & { root: string | null }>(`
+    WITH schemas AS (SELECT schema_id, schema_name, path FROM ${METADATA_ALIAS}.ducklake_schema
+      QUALIFY row_number() OVER (PARTITION BY schema_id ORDER BY begin_snapshot DESC) = 1),
+    tables AS (SELECT table_id, schema_id, table_name, path, path_is_relative FROM ${METADATA_ALIAS}.ducklake_table
+      QUALIFY row_number() OVER (PARTITION BY table_id ORDER BY begin_snapshot DESC) = 1),
+    files AS (SELECT table_id, path, path_is_relative, file_size_bytes AS bytes FROM ${METADATA_ALIAS}.ducklake_data_file
+      UNION ALL SELECT table_id, path, path_is_relative, file_size_bytes AS bytes FROM ${METADATA_ALIAS}.ducklake_delete_file)
+    SELECT CASE WHEN NOT f.path_is_relative THEN f.path WHEN NOT t.path_is_relative THEN t.path || f.path
+        ELSE coalesce(s.path, '') || coalesce(t.path, '') || f.path END AS path,
+      f.bytes, s.schema_name || '.' || t.table_name AS "table",
+      (SELECT value FROM ${METADATA_ALIAS}.ducklake_metadata WHERE key = 'data_path' AND scope IS NULL) AS root
+    FROM files f LEFT JOIN tables t ON t.table_id = f.table_id LEFT JOIN schemas s ON s.schema_id = t.schema_id`);
+  return rows.map(({ root, path, bytes, table }) => ({ path: root && path.startsWith(root) ? path.slice(root.length) : path, bytes, table }));
+}
 
 /**
- * Every data and delete file the dump names must be in the copy, at its size, or the backup fails: a backup without one
- * does not restore. DuckLake names each file by a new id, so a file is found by its name.
+ * Every data and delete file the dump names must be in the copy, at its own path and size, or the backup fails: a backup
+ * without one does not restore, and a file in another folder is not found by the lake that reads it.
  */
 function notWhole(named: readonly NamedFile[], copied: readonly { path: string; bytes: number }[]): NamedFile[] {
-  const sizes = new Map(copied.filter((f) => f.path.startsWith(`${LAKE_DATA_DIR}/`)).map((f) => [basename(f.path), f.bytes]));
-  return named.filter((f) => sizes.get(basename(f.path)) !== Number(f.bytes));
+  const sizes = new Map(copied.map((f) => [f.path, f.bytes]));
+  return named.filter((f) => sizes.get(`${LAKE_DATA_DIR}/${f.path}`) !== Number(f.bytes));
+}
+
+/**
+ * Before any file is called lost and a backup kept without it, the store (or the folder) is asked for it by its own
+ * path: it has none, or has it as short as the copy does. An answer that does not agree with the listing, and a folder
+ * with none of the lake's files in it, are an outage or the wrong place, not a loss.
+ */
+async function confirmLost(named: readonly NamedFile[], missing: readonly NamedFile[], copied: readonly { path: string; bytes: number }[],
+  sizeOf: (path: string) => Promise<number | null>): Promise<void> {
+  const sizes = new Map(copied.map((f) => [f.path, f.bytes]));
+  let there = named.length - missing.length;
+  for (const f of missing) {
+    const listed = sizes.get(`${LAKE_DATA_DIR}/${f.path}`) ?? null;
+    const size = await sizeOf(f.path);
+    if (size !== listed || size === Number(f.bytes)) {
+      throw new CroftError("LAKE_BACKUP_FAILED", {
+        message: `the answers about ${f.path} do not agree: the listing of the lake's folder and the file asked for by itself differ; no backup was kept`,
+        hint: "run croft backup again; if it fails the same way, check the store (croft doctor)",
+        retryable: true, effect: "nothing was written: no partial backup is left", details: { missing: [f.path] },
+      });
+    }
+    if (size !== null) there++;
+  }
+  if (there === 0) {
+    throw new CroftError("LAKE_BACKUP_FAILED", {
+      message: `none of the ${named.length} files the lake's catalog names is in its folder: the folder is gone, or this is not the lake's store, bucket or folder; no backup was kept`,
+      hint: "check lake.bucket in croft.json (a local lake: its data folder) and croft doctor. A backup is not kept of a lake with no file left, even with --allow-missing",
+      retryable: false, effect: "nothing was written: no partial backup is left", details: { missing: missing.slice(0, 20).map((f) => f.path), lost: false },
+    });
+  }
 }
 
 const incompleteNote = (lost: readonly LakeMissingFile[]): string => `This backup is incomplete.
 
 The lake's catalog names ${lost.length} file${lost.length === 1 ? "" : "s"} that the lake had already lost, or held cut short, when it was made. What they
-held is not here: restored, a query that needs one fails. Everything else is here. A file is put back under the same
-name in the restored lake's folder, from an older backup or the bucket's versions, if a copy is ever found.
+held is not here: restored, a query that needs one fails (a count of rows may still answer as if nothing were gone).
+Everything else is here. If a copy is ever found, in an older backup or the bucket's versions, a file is put back at the
+same path under the restored lake's folder.
 
-file  table  bytes
+file (under the lake's folder)  table  bytes
 ${lost.map((f) => `${f.file}  ${f.table ?? "(a table that is gone)"}  ${f.bytes}`).join("\n")}
 `;
 
 /** Why the backup is not kept. `now`: what the catalog names after the copy, or null when it could not be asked. */
 function incomplete(missing: readonly NamedFile[], of: number, now: readonly NamedFile[] | null): CroftError {
-  const current = new Set((now ?? []).map((f) => basename(f.path)));
+  const current = new Set((now ?? []).map((f) => f.path));
   // Still named, so no maintenance removed it: the lake's folder lacks it.
-  const lost = missing.filter((f) => current.has(basename(f.path)));
-  const shown = (lost.length ? lost : missing).slice(0, 3).map((f) => `${basename(f.path)} of ${f.table ?? "a table that is gone"}`).join(", ");
+  const lost = missing.filter((f) => current.has(f.path));
+  const shown = (lost.length ? lost : missing).slice(0, 3).map((f) => `${f.path} of ${f.table ?? "a table that is gone"}`).join(", ");
   const count = lost.length || missing.length;
   const more = count > 3 ? ", ..." : "";
-  const details = { missing: missing.slice(0, 20).map((f) => basename(f.path)), tables: [...new Set(missing.flatMap((f) => (f.table ? [f.table] : [])))], named: of };
+  const details = { missing: missing.slice(0, 20).map((f) => f.path), tables: [...new Set(missing.flatMap((f) => (f.table ? [f.table] : [])))], named: of };
   const effect = "nothing was written: no partial backup is left";
   if (lost.length) {
     return new CroftError("LAKE_BACKUP_FAILED", {
       message: `the lake's folder lacks ${count} of the ${of} files its catalog names, or holds ${count === 1 ? "it" : "them"} cut short (${shown}${more}); no backup was kept`,
-      hint: "find each by name in the lake-data/ of an earlier backup, or in the bucket's own versions, put it back at the same place in the lake's folder, and run croft backup again. With no copy, what it holds is gone, and a backup of this lake fails for as long as a version croft keeps names it (30 days, and a table's 5 newest versions); meanwhile croft backup --allow-missing keeps one of everything else, marked incomplete (ask the user first)",
+      hint: "find each at that path in the lake-data/ of an earlier backup, or in the bucket's own versions, put it back at the same place in the lake's folder, and run croft backup again. With no copy, what it holds is gone, and a backup of this lake fails for as long as a version croft keeps names it (30 days, and a table's 5 newest versions); meanwhile croft backup --allow-missing keeps one of everything else, marked incomplete (ask the user first)",
       retryable: false, effect, details: { ...details, lost: true },
       fix: { kind: "manual", requiresHuman: true, description: "ask the user to restore the named files into the lake's folder from an earlier backup or the bucket's versions" },
     });
@@ -422,15 +464,29 @@ function previousMirror(parent: string, folder: string): string | null {
   return best && existsSync(best.dir) ? best.dir : null;
 }
 
+interface Mirror {
+  files: number; bytes: number; reused: number;
+  /** The size of one file, asked of the lake's folder itself; null where it has none. */
+  sizeOf: (path: string) => Promise<number | null>;
+}
+
 async function mirrorData(project: Project, mode: ModeSpec, to: string, parent: string,
-  o: { secrets: string[]; signal?: AbortSignal; cp?: readonly string[]; platform?: NodeJS.Platform }): Promise<{ files: number; bytes: number; reused: number }> {
+  o: { secrets: string[]; signal?: AbortSignal; cp?: readonly string[]; platform?: NodeJS.Platform }): Promise<Mirror> {
   const lake = project.config.lake!;
   if (lake.kind === "local" && mode.kind === "lake-local") {
     const dir = mode.lake.dataPath;
     if (existsSync(dir)) await cloneFile(dir.replace(/\/+$/, ""), to, o, true);
     else mkdirSync(to);
     const files = listFiles(to);
-    return { files: files.length, bytes: files.reduce((n, f) => n + f.bytes, 0), reused: 0 };
+    const sizeOf = async (path: string) => {
+      try {
+        return statSync(resolve(dir, path)).size;
+      } catch (e) {
+        if ((e as NodeJS.ErrnoException).code === "ENOENT") return null;
+        throw e;
+      }
+    };
+    return { files: files.length, bytes: files.reduce((n, f) => n + f.bytes, 0), reused: 0, sizeOf };
   }
   if (lake.kind !== "postgres" || mode.kind !== "lake") throw new CroftError("INTERNAL_ERROR", { message: "a lake backup's mode does not fit its lake", hint: "report this croft bug" });
   const b = mode.lake.data;
@@ -447,28 +503,39 @@ async function mirrorData(project: Project, mode: ModeSpec, to: string, parent: 
   let reused = 0;
   let bytes = 0;
   const queue = [...objects];
+  // The first failure stops the others, and all of them end before it is told: a download still running would make the
+  // folder again after it was removed.
+  const stop = new AbortController();
+  const signal = o.signal ? AbortSignal.any([o.signal, stop.signal]) : stop.signal;
+  let failure: { error: unknown } | null = null;
   const worker = async (): Promise<void> => {
-    for (let obj = queue.shift(); obj; obj = queue.shift()) {
-      if (o.signal?.aborted) throw aborted(o.signal, "copying the lake's bucket");
-      const rel = obj.key.slice(lake.bucket.folder.length);
-      // A key that climbs out of the folder, or is empty, is not the lake's.
-      if (!rel || rel.split("/").some((p) => p === ".." || p === "") ) continue;
-      const dest = join(to, ...rel.split("/"));
-      const before = earlier ? join(earlier, ...rel.split("/")) : null;
-      mkdirSync(dirname(dest), { recursive: true });
-      if (before && existsSync(before) && statSync(before).size === obj.size) {
-        try {
-          linkSync(before, dest);
-          reused++;
-          bytes += obj.size;
-          continue;
-        } catch { /* another filesystem: downloaded instead */ }
+    try {
+      for (let obj = queue.shift(); obj && !failure; obj = queue.shift()) {
+        if (o.signal?.aborted) throw aborted(o.signal, "copying the lake's bucket");
+        const rel = obj.key.slice(lake.bucket.folder.length);
+        // A key that climbs out of the folder, or is empty, is not the lake's.
+        if (!rel || rel.split("/").some((p) => p === ".." || p === "") ) continue;
+        const dest = join(to, ...rel.split("/"));
+        const before = earlier ? join(earlier, ...rel.split("/")) : null;
+        mkdirSync(dirname(dest), { recursive: true });
+        if (before && existsSync(before) && statSync(before).size === obj.size) {
+          try {
+            linkSync(before, dest);
+            reused++;
+            bytes += obj.size;
+            continue;
+          } catch { /* another filesystem: downloaded instead */ }
+        }
+        await downloadObject(access, obj.key, dest, obj.size, signal);
+        bytes += obj.size;
       }
-      await downloadObject(access, obj.key, dest, obj.size);
-      bytes += obj.size;
+    } catch (error) {
+      failure ??= { error };
+      stop.abort();
     }
   };
   await Promise.all(Array.from({ length: Math.min(6, Math.max(1, objects.length)) }, worker));
-  return { files: objects.length, bytes, reused };
+  if (failure) throw (failure as { error: unknown }).error;
+  return { files: objects.length, bytes, reused, sizeOf: (path) => objectSize(access, lake.bucket.folder + path) };
 }
 
