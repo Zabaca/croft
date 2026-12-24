@@ -16,3 +16,4 @@ ADRs 0001 to 0010 were written on 2026-12-13 from the design, its decision log a
 | [0008](0008-duckdb-extensions-are-pinned-checked-and-loaded-by-path.md) | DuckDB extensions are pinned, checked and loaded by path | 2026-11-01, files' source 2026-11-04 | D117, D118, D195 |
 | [0009](0009-a-lake-is-a-warehouse-with-one-writing-machine.md) | A lake is a warehouse with one writing machine | 2026-11-02 | D138, D141, D143, D144 |
 | [0010](0010-croft-writes-its-own-skill-and-agent-into-the-project.md) | croft writes its own skill and agent into the project | 2026-09-22, agent 2026-10-19 | Section 9, D59, D110 |
+| [0011](0011-machines-take-turns-writing-a-lake-by-a-lease-its-commits-check.md) | Machines take turns writing a lake, by a lease its commits check | 2026-12-23 | D215 |

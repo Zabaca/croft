@@ -9,8 +9,8 @@ import { lakeProject, type LakeProject, ORDERS_SQL } from "../cli/commands/lake-
 import { IN_CI } from "./extension-dir-testkit.ts";
 import { lakeRigReady, type LakeRig, READER_LOGIN, startLakeRig, WRITER_LOGIN } from "./lake-testkit.ts";
 import { findPgDump } from "./lake-backup.ts";
-import { backupRunning, markBackupRunning } from "./lake.ts";
-import { closeAllWarehouses } from "./warehouse.ts";
+import { backupRunning, lakeOption, markBackupRunning } from "./lake.ts";
+import { closeAllWarehouses, openWarehouse } from "./warehouse.ts";
 
 const ready = lakeRigReady();
 if (!ready.ready) console.warn(`[lake-backup.test] SKIPPING: ${ready.skipReason}`);
@@ -118,6 +118,42 @@ describe("croft backup of a lake", () => {
     const status = await run(l2, ["status"]);
     expect(status.exit).toBe(0);
     expect(status.json.data.assets[0]).toMatchObject({ asset: "orders", status: "ok" });
+  }, 240_000);
+
+  maybe("a file the catalog names that was not copied whole fails the backup, and nothing is kept", async () => {
+    // Large enough to be a file of the lake: DuckLake keeps a small table's rows in the catalog.
+    const l = await lakeProject("local", { extensionDir: ready.dir, files: { "assets/big.sql": "-- description: b\nselect range as i from range(100000)\n" }, build: ["big"] });
+    const { backupLake } = await import("./lake-backup.ts");
+    const { ProjectEnv } = await import("../project/env.ts");
+    const { loadProject } = await import("../project/root.ts");
+    const data = join(l.p.root, "lake", "data");
+    const file = () => join(data, readdirSync(data, { recursive: true }).map(String).find((f) => f.endsWith(".parquet"))!);
+    const whole = readFileSync(file());
+    const path = file();
+    // As another machine's maintenance, or the store, can while the copy runs.
+    for (const lose of [() => rmSync(path), () => writeFileSync(path, "cut short")]) {
+      await expect(backupLake(loadProject({ root: l.p.root }), ProjectEnv.load(l.p.root, l.env), { afterDump: lose }))
+        .rejects.toMatchObject({ code: "LAKE_BACKUP_FAILED", problem: { effect: "nothing was written: no partial backup is left" } });
+      await closeAllWarehouses();
+      expect(readdirSync(join(l.p.stateDir, "backups"))).toEqual([]);
+      writeFileSync(path, whole);
+    }
+    // Rows deleted from a file are a file of their own, and are found whole like the rest.
+    const project = loadProject({ root: l.p.root });
+    const w = openWarehouse({
+      path: project.paths.database, mode: "read_write", timezone: project.timezone, root: project.root, stateDir: project.paths.stateDir,
+      ...lakeOption(project, ProjectEnv.load(l.p.root, l.env)), isTTY: false, register: false,
+    });
+    await w.write("delete", (tx) => tx.exec("DELETE FROM main.big WHERE i % 2 = 0"), { runId: "r_delete" });
+    await w.close();
+    await closeAllWarehouses();
+    const made = await run(l, ["backup"]);
+    expect(made.exit, made.stdout).toBe(0);
+    expect(Object.keys(tree(join(made.json.data.path, "lake-data"))).some((f) => f.includes("delete"))).toBe(true);
+    // And what maintenance rewrites.
+    expect((await run(l, ["maintain"])).exit).toBe(0);
+    const after = await run(l, ["backup"]);
+    expect(after.exit, after.stdout).toBe(0);
   }, 240_000);
 
   maybePg("a Postgres lake: pg_dump of the catalog and a mirror of the bucket folder; a second backup reuses the files the first holds; it restores to a fresh catalog and a fresh bucket (acceptance 7)", async () => {

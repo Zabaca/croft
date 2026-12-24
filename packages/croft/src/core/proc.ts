@@ -11,7 +11,7 @@
 // agent's trimmed shell, a launchd job) cannot hide them. A boot id that still cannot be read is UNKNOWN_BOOT,
 // and an empty or unknown boot id on either side means "unknown", never "dead": the PID and the start time
 // decide. Reading it as dead made every writing command mark live runs crashed and take their leases.
-import { readFileSync } from "node:fs";
+import { readFileSync, readlinkSync } from "node:fs";
 import { spawnSync, type SpawnSyncReturns } from "node:child_process";
 
 export interface ProcessIdentity {
@@ -104,6 +104,16 @@ export function sameBoot(recorded: string | null | undefined, current: string = 
   // Seconds against seconds: the clock was stepped, not the machine restarted, when they are this close (the PID and start time still decide).
   if (aSeconds && bSeconds) return Math.abs(Number(a) - Number(current)) <= BOOT_SECONDS_SLACK;
   return false;
+}
+
+/** Where process ids mean something (Linux; null elsewhere), with the boot id: a second container that shares a folder has another. */
+export function pidNamespace(): string | null {
+  if (process.platform !== "linux") return null;
+  try {
+    return readlinkSync("/proc/self/ns/pid");
+  } catch {
+    return null;
+  }
 }
 
 /** Start time recorded when it could not be read even though the process exists. */

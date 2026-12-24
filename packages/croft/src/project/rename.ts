@@ -53,6 +53,8 @@ import { type StateTableName, bookkeepingOf } from "../db/bookkeeping.ts";
 import { newerStorage } from "../db/connect.ts";
 import { lakeOption } from "../db/lake.ts";
 import type { DuckWarehouse, LeaseSql } from "../db/warehouse.ts";
+import type { Lease } from "../db/lake-lease.ts";
+import { fillMirror } from "../history/lake-mirror.ts";
 import type { CatalogAsset } from "../history/catalog.ts";
 import { newRunId, RUNS_DB_FILE, RunsDb } from "../history/runs-db.ts";
 import { type DiscoveredAsset, discoverAssets, nameProblem, sqlKeywordNames } from "./discover.ts";
@@ -883,7 +885,7 @@ const HAS_STATE = `SELECT count(*)::INTEGER AS n FROM duckdb_tables() WHERE sche
  * renamed table, or null when the warehouse has none.
  */
 async function renameInWarehouse(w: DuckWarehouse, runs: RunsDb, plan: RenamePlan, runId: string, moveFile: () => void,
-  point: (at: RenamePoint) => void): Promise<{ renamed: boolean; rows: number | null }> {
+  point: (at: RenamePoint) => void, signal?: AbortSignal): Promise<{ renamed: boolean; rows: number | null }> {
   const { from, to } = plan;
   const resume = plan.mode === "resume";
   return w.write(`rename ${from} to ${to}`, async (tx) => {
@@ -920,7 +922,7 @@ async function renameInWarehouse(w: DuckWarehouse, runs: RunsDb, plan: RenamePla
     } finally {
       runs.clearLockHolder();
     }
-  }, { runId, asset: from });
+  }, { runId, asset: from, ...(signal ? { signal } : {}) });
 }
 
 /** Step 2: runs.sqlite, in one transaction. The catalog entry and every reader's record of it, schedule_state (the
@@ -968,7 +970,7 @@ function renameInRuns(runs: RunsDb, from: string, to: string): void {
 let attachSeq = 0;
 
 /** Rename the table and _croft rows inside one trash file (so restore finds main.<to> in it). Idempotent. */
-async function rewriteTrashFile(w: DuckWarehouse, path: string, from: string, to: string, runId: string): Promise<void> {
+async function rewriteTrashFile(w: DuckWarehouse, path: string, from: string, to: string, runId: string, signal?: AbortSignal): Promise<void> {
   const alias = `croft_rename_${process.pid}_${++attachSeq}`;
   await w.write(`rename ${from} in the trash`, async (sql: LeaseSql) => {
     await sql.exec(`ATTACH ${quoteLiteral(path)} AS ${quoteIdent(alias)}`).catch((e: unknown) => {
@@ -998,7 +1000,7 @@ async function rewriteTrashFile(w: DuckWarehouse, path: string, from: string, to
     } finally {
       await sql.exec(`DETACH ${quoteIdent(alias)}`).catch(() => {});
     }
-  }, { runId, asset: from, transaction: false, touchesLake: false });
+  }, { runId, asset: from, transaction: false, touchesLake: false, ...(signal ? { signal } : {}) });
 }
 
 function moveSidecar(src: string, dst: string, to: string, trashFile: string): void {
@@ -1020,7 +1022,7 @@ function moveSidecar(src: string, dst: string, to: string, trashFile: string): v
  * is there, so a second run does only what is left (renaming inside again is a no-op). A version whose table could
  * not be renamed inside stays apart all the same, in `left`: restore says it holds no such table.
  */
-async function moveEarlier(w: DuckWarehouse | null, stateDir: string, to: string, earlier: EarlierVersions, runId: string):
+async function moveEarlier(w: DuckWarehouse | null, stateDir: string, to: string, earlier: EarlierVersions, runId: string, signal?: AbortSignal):
   Promise<NonNullable<RenameResult["trash"]["earlier"]>> {
   const src = join(stateDir, "trash", to);
   const dst = join(stateDir, "trash", earlier.name);
@@ -1039,7 +1041,7 @@ async function moveEarlier(w: DuckWarehouse | null, stateDir: string, to: string
     }
     try {
       if (!w) throw new Error("no warehouse to rename it with");
-      await rewriteTrashFile(w, moved, to, earlier.name, runId);
+      await rewriteTrashFile(w, moved, to, earlier.name, runId, signal);
       out.versions++;
     } catch {
       out.left.push(moved);
@@ -1056,7 +1058,7 @@ async function moveEarlier(w: DuckWarehouse | null, stateDir: string, to: string
 /** Step 3b: trash/<from>/ to trash/<to>/, each version renamed inside its file first. `reserved`: the stamps of the
  *  earlier versions of `to` (moveEarlier), which a moved version never takes as its name. */
 async function moveTrash(w: DuckWarehouse | null, stateDir: string, from: string, to: string, runId: string,
-  reserved: ReadonlySet<string> = new Set()): Promise<{ versions: number; left: string[] }> {
+  reserved: ReadonlySet<string> = new Set(), signal?: AbortSignal): Promise<{ versions: number; left: string[] }> {
   const src = join(stateDir, "trash", from);
   const dst = join(stateDir, "trash", to);
   const out = { versions: 0, left: [] as string[] };
@@ -1066,7 +1068,7 @@ async function moveTrash(w: DuckWarehouse | null, stateDir: string, from: string
     const stamp = f.slice(0, -".duckdb".length);
     const file = join(src, f);
     try {
-      if (w) await rewriteTrashFile(w, file, from, to, runId);
+      if (w) await rewriteTrashFile(w, file, from, to, runId, signal);
     } catch {
       out.left.push(file);
       continue;
@@ -1215,6 +1217,8 @@ export async function applyRename(root: string, plan: RenamePlan, o: ApplyRename
   const { openWarehouse } = await import("../db/warehouse.ts");
   const { busyError, release, tryAcquire } = await import("../history/leases.ts");
   let warehouse: DuckWarehouse | null = null;
+  /** A lake on Postgres: held for the whole rename (D215). */
+  let lake: Lease | null = null;
   let runId: string | null = null;
   let committed = false;
   let journaled = false;
@@ -1231,6 +1235,9 @@ export async function applyRename(root: string, plan: RenamePlan, o: ApplyRename
         },
         ...(o.onWait ? { onWait: o.onWait } : {}),
       });
+      lake = await warehouse.holdLease({ what: "croft rename" });
+      // What another machine wrote while this one waited for the lake.
+      if (lake) await fillMirror(project, () => o.env ?? ProjectEnv.load(project.root), { writes: true, warehouse, required: true });
       // Every command that writes starts with reconcile() (§5 "Crash recovery"): dead runs' leases go first.
       const { reconcile } = await import("../history/reconcile.ts");
       const rec = await reconcile({ db: runs, warehouse });
@@ -1257,7 +1264,7 @@ export async function applyRename(root: string, plan: RenamePlan, o: ApplyRename
     // 1. The warehouse (and the file, inside its transaction).
     let table: RenameResult["table"] = { renamed: false, rows: null };
     try {
-      if (warehouse) table = await renameInWarehouse(warehouse, runs, plan, runId, moveFile, point);
+      if (warehouse) table = await renameInWarehouse(warehouse, runs, plan, runId, moveFile, point, lake?.signal);
       else moveFile();
     } catch (e) {
       undoFile();
@@ -1271,9 +1278,9 @@ export async function applyRename(root: string, plan: RenamePlan, o: ApplyRename
     point("rename_after_state");
 
     // 3. The trash: an earlier asset's versions of `to` apart first, then the renamed asset's own.
-    const kept = plan.earlier ? await moveEarlier(warehouse, stateDir, to, plan.earlier, runId) : null;
+    const kept = plan.earlier ? await moveEarlier(warehouse, stateDir, to, plan.earlier, runId, lake?.signal) : null;
     point("rename_after_earlier");
-    const trash = { ...await moveTrash(warehouse, stateDir, from, to, runId, new Set(plan.earlier?.versions ?? [])), earlier: kept };
+    const trash = { ...await moveTrash(warehouse, stateDir, from, to, runId, new Set(plan.earlier?.versions ?? []), lake?.signal), earlier: kept };
     point("rename_after_trash");
 
     // 4. The preview.
@@ -1313,6 +1320,7 @@ export async function applyRename(root: string, plan: RenamePlan, o: ApplyRename
   } finally {
     if (runId) release(runs, runId);
     runs.close();
+    await lake?.release();
     await warehouse?.close();
   }
 }

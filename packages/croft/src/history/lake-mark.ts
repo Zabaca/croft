@@ -6,14 +6,11 @@
 // The mark is the database and the table DuckLake keeps its snapshots in (a lake restored or made again has new ones),
 // the newest snapshot's number and time (a restored lake can reach a number again), where the lake is and croft's
 // version. Every write to a lake, `_croft`'s included, is a snapshot.
-import { readFileSync } from "node:fs";
-import { isIP } from "node:net";
 import { dirname, join } from "node:path";
 import { CroftError } from "../core/errors.ts";
-import { catalogTls } from "../db/catalog-tls.ts";
+import { catalogClient } from "../db/catalog-client.ts";
 import { CROFT_VERSION } from "../db/state.ts";
 import type { ProjectEnv } from "../project/env.ts";
-import { type CatalogSslMode, lakeSecretNames } from "../project/lake-config.ts";
 import type { Project } from "../project/root.ts";
 import type { Answer, Ask } from "./lake-ask.ts";
 
@@ -40,20 +37,11 @@ export async function probeLake(project: Project, env: ProjectEnv, access: "read
   const lake = project.config.lake;
   // A local lake is a file on this machine: there is nothing to reach, and reading it costs nothing.
   if (!lake || lake.kind !== "postgres") return { kind: "unknown" };
-  const { host, port, database, sslMode, writer, reader } = lake.catalog;
+  const { host, port, database } = lake.catalog;
   if (host.startsWith("/")) return { kind: "unknown" };
-  const login = access === "write" ? writer : reader;
-  const password = env.secret(login.passwordSecret, lakeSecretNames(lake));
-  const tls = catalogTls(lake.catalog, project.root, { stateDir: project.paths.stateDir, env: { SSL_CERT_FILE: env.lookup("SSL_CERT_FILE")?.value } });
+  const client = catalogClient(project, env, lake, access);
   const timeoutMs = probeTimeoutMs(env.lookup("PGCONNECT_TIMEOUT")?.value);
-  const address = `${isIP(host) === 6 ? `[${host}]` : host}:${port}/${encodeURIComponent(database)}`;
-  const url = (mode: CatalogSslMode) => `postgres://${encodeURIComponent(login.user)}:${encodeURIComponent(password)}@${address}?sslmode=${mode}`;
-  // Bun's client waits for ever with `prefer` on a server with no TLS, so what libpq does itself is done here.
-  const modes: CatalogSslMode[] = tls.sslMode === "prefer" ? ["require", "disable"] : [tls.sslMode];
-  const answer = await askLake({
-    urls: modes.map(url), query: QUERY, timeoutMs,
-    ...(tls.sslRootCert ? { tls: { ca: readFileSync(tls.sslRootCert, "utf8"), rejectUnauthorized: true, ...(isIP(host) ? {} : { serverName: host }) } } : {}),
-  });
+  const answer = await askLake({ ...client, query: QUERY, timeoutMs });
   if ("rows" in answer) {
     const row = (answer.rows as { db: string; tbl: string; id: string; at: string }[])[0];
     return row ? { kind: "mark", mark: JSON.stringify([CROFT_VERSION, host, port, database, row.db, row.tbl, row.id, row.at]) } : { kind: "unknown" };

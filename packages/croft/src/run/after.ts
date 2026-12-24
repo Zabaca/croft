@@ -8,10 +8,10 @@
 // a second Ctrl-C, the machine going down) is told apart from one that went well (afterRecord). From another boot or
 // pid namespace (a second container on the same state folder) its process ids mean nothing, so only time can tell.
 import { type ChildProcess, spawn } from "node:child_process";
-import { existsSync, mkdirSync, readFileSync, readlinkSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { problem } from "../core/errors.ts";
-import { bootId, currentIdentity, isAlive, type ProcessIdentity, procStart, sameBoot } from "../core/proc.ts";
+import { bootId, currentIdentity, isAlive, pidNamespace, type ProcessIdentity, procStart, sameBoot } from "../core/proc.ts";
 import { now as clockNow } from "../core/time.ts";
 import type { Problem } from "../core/types.ts";
 import { commandText } from "../project/env.ts";
@@ -53,15 +53,6 @@ interface Started {
   pidNamespace: string | null;
   croft: ProcessIdentity;
   child?: ProcessIdentity;
-}
-
-function pidNamespace(): string | null {
-  if (process.platform !== "linux") return null;
-  try {
-    return readlinkSync("/proc/self/ns/pid");
-  } catch {
-    return null;
-  }
 }
 
 /** Record, in the run's log folder, that this process starts `command` (already redacted). `child` adds the command's
