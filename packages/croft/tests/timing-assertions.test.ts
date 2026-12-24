@@ -23,7 +23,8 @@ const SLEEPS: Record<string, number> = {
   "evals/harness.ts": 1,
   // The delay under test: the source hash refuses a file written just before the build (project/source-hash.ts SLACK_MS).
   "src/project/source-hash-lake.test.ts": 1,
-  "src/project/source-hash.test.ts": 1,
+  // One in settle(), one in the child that edits between two hashes: the same delay under test.
+  "src/project/source-hash.test.ts": 2,
   "src/cli/commands/doctor.test.ts": 1,
   "src/cli/commands/logs.test.ts": 1,
   "src/cli/commands/maintain.test.ts": 2,

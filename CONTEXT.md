@@ -156,7 +156,7 @@ One instant a schedule names. Fires are instants, so a daylight-saving change ca
 The code hash of an asset the last time a person (or their agent) ran or previewed it successfully. The scheduler runs only approved code ([ADR 0004](docs/adr/0004-the-scheduler-runs-only-code-a-person-has-run.md)).
 
 **Source hash**:
-The hash of the files a TypeScript asset's **code hash** was made from. It does not depend on the Bun, so a code hash that differs only because Bun does is recognised and the stored one kept.
+The hash of the files a TypeScript asset's **code hash** was made from and of what each of their imports loaded. It does not depend on the Bun, so a code hash that differs only because Bun does is recognised and the stored one kept.
 _Avoid_: File hash (that is the scheduler's cache key)
 
 **Hold**:

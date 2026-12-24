@@ -11,10 +11,20 @@ unedited only when the file is not newer than that build: one checked out again 
 reads as edited, and the next run rebuilds it all the same.
 
 A new Bun alone is not an edit either. croft records what each TypeScript code hash was made from, and when the
-files are the same and only Bun prints them otherwise, it keeps the old hash. It can only tell with a record made
-before the Bun upgrade: upgrade croft first, run croft status once, then Bun. Where there is none (Bun moved before
-croft 0.7.0 ran here), the warning appears though nothing was edited; croft run <asset> once clears it. The same
-goes for an asset that loads code croft cannot list: a macro, or an import() or require() of a computed name.
+files and what each import loads are the same and only Bun prints them otherwise, it keeps the old hash. It can
+only tell with a record made before the Bun upgrade: upgrade croft first, run croft run once on each machine, then
+upgrade Bun. Moving both at once, or Bun first, leaves nothing to compare with: every asset the two Buns print
+differently reads as edited once, though nothing was edited, and croft run <asset> clears it.
+
+It also reads as edited after a Bun upgrade, and croft run <asset> clears it, where croft cannot tell what the
+code was made from:
+
+- a macro, or an import attribute other than the ones that say how to read a file (type "json", "jsonc", "toml",
+  "yaml", "text", "file");
+- an import() or require() of a computed name;
+- an import that nothing uses, which looks like a macro: write import type for a type;
+- an import croft cannot follow, such as a bare path that only a tsconfig baseUrl finds;
+- a tsconfig.json or package.json that changed while the croft command that ran the asset was running.
 
 What the next run does depends on the kind of asset:
 

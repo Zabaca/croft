@@ -1,7 +1,8 @@
 // The source hash (project/source-hash.ts, DESIGN.md D218): a code hash that differs only because Bun does is the
 // stored one, and an edit anywhere the build reads is still an edit. One test run has one Bun, so "another Bun" is a
 // stored hash this one does not print, recorded with the same source and another engine: what its build looks like
-// from here.
+// from here. Each hash is made in a process of its own, as each croft command is: Bun keeps what it has read of a
+// project's settings for as long as its process lives.
 import { afterAll, describe, expect, test } from "bun:test";
 import { mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -10,7 +11,6 @@ import type { Sql } from "../core/types.ts";
 import { type CatalogAsset, putCatalog } from "../history/catalog.ts";
 import { RunsDb } from "../history/runs-db.ts";
 import { adoptLakeSources, bunEngine, SOURCE_KEY, sourceHash } from "./source-hash.ts";
-import { tsFingerprint } from "./ts-asset.ts";
 
 const PKG = resolve(import.meta.dir, "../..");
 const base = realpathSync(mkdtempSync(join(tmpdir(), "croft-source-hash-")));
@@ -52,27 +52,68 @@ function history<T>(root: string, fn: (db: RunsDb) => T): T {
   }
 }
 
-/** The project as if another Bun had built the asset from the files as they are now, and a person approved it. */
-async function builtByAnotherBun(root: string, name = "a"): Promise<string> {
-  const entry = join(root, "assets", `${name}.ts`);
+/** What one process makes of an asset: the hash croft goes by (`hash`), and its source hash. With `edit`, the files
+ *  are written once it has hashed, and it hashes again: the answer is the second one, and `before` the first. */
+const HASH = join(base, "hash.ts");
+writeFileSync(HASH, `
+import { mkdirSync, writeFileSync } from "node:fs";
+import { dirname, join } from "node:path";
+import { sourceHash } from ${JSON.stringify(join(import.meta.dir, "source-hash.ts"))};
+import { tsFingerprint } from ${JSON.stringify(join(import.meta.dir, "ts-asset.ts"))};
+const [entry, root, timezone, edit] = process.argv.slice(2);
+const project = { root, timezone };
+const make = async () => ({ hash: await tsFingerprint(entry, project), source: await sourceHash(entry, project, Date.now()) });
+let before = null;
+if (edit) {
+  before = await make();
+  for (const [rel, text] of Object.entries(JSON.parse(edit))) {
+    mkdirSync(dirname(join(root, rel)), { recursive: true });
+    writeFileSync(join(root, rel), text);
+  }
+  await Bun.sleep(30);
+}
+console.log(JSON.stringify({ ...(await make()), before }));
+`);
+
+interface Made { hash: string; source: string | null }
+
+async function inAProcess(root: string, o: { name?: string; timezone?: string; edit?: Record<string, string>; env?: Record<string, string> } = {}): Promise<Made & { before: Made | null }> {
   await settle();
-  const printed = await tsFingerprint(entry, { root, timezone: TZ });
-  const source = await sourceHash(entry, { root, timezone: TZ }, Date.now());
-  expect(source).not.toBeNull();
-  history(root, (db) => {
-    db.approveCode(name, OTHER.hash);
-    db.noteCodeSource(OTHER.hash, source!, OTHER.engine);
-  });
-  return printed;
+  const p = Bun.spawn([process.execPath, HASH, join(root, "assets", `${o.name ?? "a"}.ts`), root, o.timezone ?? TZ, ...(o.edit ? [JSON.stringify(o.edit)] : [])],
+    { cwd: root, stdout: "pipe", stderr: "pipe", env: { ...process.env, ...o.env } });
+  const [out, err, code] = await Promise.all([new Response(p.stdout).text(), new Response(p.stderr).text(), p.exited]);
+  if (code !== 0) throw new Error(err || out);
+  return JSON.parse(out.trim().split("\n").at(-1)!) as Made & { before: Made | null };
 }
 
-const hashNow = (root: string, name = "a", timezone = TZ) => tsFingerprint(join(root, "assets", `${name}.ts`), { root, timezone });
+const hashNow = async (root: string, name = "a", timezone = TZ) => (await inAProcess(root, { name, timezone })).hash;
+const sourceOf = async (root: string, o: { env?: Record<string, string> } = {}) => (await inAProcess(root, o)).source;
+
+/** A person approved what another Bun printed from `source`. */
+function approvedElsewhere(root: string, source: string, name = "a"): void {
+  history(root, (db) => {
+    db.approveCode(name, OTHER.hash);
+    db.noteCodeSource(OTHER.hash, source, OTHER.engine);
+  });
+}
+
+/** The project as if another Bun had built the asset from the files as they are now, and a person approved it. */
+async function builtByAnotherBun(root: string, name = "a"): Promise<string> {
+  const { hash, source } = await inAProcess(root, { name });
+  expect(source).not.toBeNull();
+  approvedElsewhere(root, source!, name);
+  return hash;
+}
 
 interface Kind {
   files: (beside: string) => Record<string, string>;
   /** Outside the project: paths from the folder around it. */
   outside?: Record<string, string>;
   link?: [from: string, to: string];
+  /** Links inside the project: the file at the key is one to the path, which is written from that file's folder. */
+  links?: Record<string, string>;
+  /** After the edit: links made again, to these. */
+  relink?: Record<string, string>;
   edit: Record<string, string>;
   /** This Bun prints the same after the edit: only the source hash sees it (a setting, or a file the bundle leaves
    *  out, as it does a #subpath import). */
@@ -131,8 +172,6 @@ const KINDS: Record<string, Kind> = {
   "tsconfig.json itself": {
     files: () => ({ "tsconfig.json": `{ "compilerOptions": { "paths": { "@x": ["./lib/one.ts"] } } }`, "assets/a.ts": asset(`import { x } from "@x";`, "x"), "lib/one.ts": "export const x = 1;", "lib/two.ts": "export const x = 2;" }),
     edit: { "tsconfig.json": `{ "compilerOptions": { "paths": { "@x": ["./lib/two.ts"] } } }` },
-    // Bun keeps a tsconfig it has read for the life of the process.
-    samePrint: true,
   },
   "a tsconfig it extends": {
     files: () => ({ "tsconfig.json": `{ "extends": "./base.json" } // comment`, "base.json": `{ "compilerOptions": { "strict": true, }, }`, "assets/a.ts": asset("", "1") }),
@@ -150,6 +189,27 @@ const KINDS: Record<string, Kind> = {
     link: ["mine", "node_modules/mine"],
     edit: { "../mine/y.ts": "export const y = 2;" },
   },
+  "a swap of two symlinked modules": {
+    files: () => ({ "assets/a.ts": asset(`import { x } from "../lib/prod.ts";\nimport { x as y } from "../lib/test.ts";`, "[x, y]"), "conf/one.ts": "export const x = 1;", "conf/two.ts": "export const x = 2;" }),
+    links: { "lib/prod.ts": "../conf/one.ts", "lib/test.ts": "../conf/two.ts" },
+    relink: { "lib/prod.ts": "../conf/two.ts", "lib/test.ts": "../conf/one.ts" },
+    edit: {},
+  },
+  "a symlink pointed at another file the asset already reads": {
+    files: () => ({ "assets/a.ts": asset(`import { x } from "../lib/use.ts";\nimport { x as a } from "../conf/one.ts";\nimport { x as b } from "../conf/two.ts";`, "[x, a, b]"), "conf/one.ts": "export const x = 1;", "conf/two.ts": "export const x = 2;" }),
+    links: { "lib/use.ts": "../conf/one.ts" },
+    relink: { "lib/use.ts": "../conf/two.ts" },
+    edit: {},
+  },
+  "a linked package's exports, its files under a manifest of their own": {
+    files: () => ({ "assets/a.ts": asset(`import { x } from "mine/a";\nimport { x as y } from "mine/b";`, "[x, y]") }),
+    outside: {
+      "mine/package.json": `{"name":"mine","version":"1.0.0","exports":{"./a":"./dist/one.ts","./b":"./dist/two.ts"}}`,
+      "mine/dist/package.json": `{"type":"module"}`, "mine/dist/one.ts": "export const x = 1;", "mine/dist/two.ts": "export const x = 2;",
+    },
+    link: ["mine", "node_modules/mine"],
+    edit: { "../mine/package.json": `{"name":"mine","version":"1.0.0","exports":{"./a":"./dist/two.ts","./b":"./dist/one.ts"}}` },
+  },
   "a package's version": {
     files: () => ({ "assets/a.ts": asset(`import dep from "dep";`, "dep"), "node_modules/dep/package.json": `{"name":"dep","version":"1.0.0"}`, "node_modules/dep/index.js": "module.exports = 1;" }),
     edit: { "node_modules/dep/package.json": `{"name":"dep","version":"1.0.1"}` },
@@ -163,10 +223,18 @@ describe("a hash printed by another Bun", () => {
       const { root } = project(k.files(beside));
       if (k.outside) write(beside, k.outside);
       if (k.link) symlinkSync(join(beside, k.link[0]), join(root, k.link[1]));
+      const link = (links: Record<string, string>) => {
+        for (const [at, to] of Object.entries(links)) {
+          mkdirSync(dirname(join(root, at)), { recursive: true });
+          rmSync(join(root, at), { force: true });
+          symlinkSync(to, join(root, at));
+        }
+      };
+      link(k.links ?? {});
       const printed = await builtByAnotherBun(root);
       expect(await hashNow(root)).toBe(OTHER.hash);
       write(root, k.edit);
-      await settle();
+      link(k.relink ?? {});
       const after = await hashNow(root);
       expect(after).not.toBe(OTHER.hash);
       if (!k.samePrint) expect(after).not.toBe(printed);
@@ -204,18 +272,66 @@ describe("a hash printed by another Bun", () => {
   });
 });
 
+test("two machines with the project in different folders make the same source hash", async () => {
+  const made = [];
+  for (let i = 0; i < 2; i++) {
+    const beside = join(base, `p${n}`);
+    const { root } = project({ "tsconfig.json": `{ "compilerOptions": { "paths": { "@lib/*": ["./lib/*"] } } }`, "assets/a.ts": asset(`import { x } from "@lib/x";\nimport { y } from "mine";`, "[x, y]"), "lib/x.ts": "export const x = 1;" });
+    write(beside, { "mine/package.json": `{"name":"mine","version":"1.0.0","main":"index.ts"}`, "mine/index.ts": "export const y = 1;" });
+    symlinkSync(join(beside, "mine"), join(root, "node_modules", "mine"));
+    made.push(await sourceOf(root));
+  }
+  expect(made[0]).not.toBeNull();
+  expect(made[1]).toBe(made[0]!);
+});
+
+test("NODE_ENV, which Bun puts into the code it builds, is part of the source", async () => {
+  const { root } = project({ "assets/a.ts": asset("", "process.env.NODE_ENV") });
+  const one = await sourceOf(root, { env: { NODE_ENV: "production" } });
+  expect(one).not.toBeNull();
+  expect(await sourceOf(root, { env: { NODE_ENV: "development" } })).not.toBe(one!);
+});
+
 describe("what the source hash cannot see is never the same", () => {
-  test("a macro, which runs code while the bundle is built", async () => {
-    const { root } = project({ "assets/a.ts": asset(`import { x } from "../lib/x.ts" with { type: "macro" };`, "x()"), "lib/x.ts": "export function x() { return 1; }" });
-    await settle();
-    expect(await sourceHash(join(root, "assets/a.ts"), { root, timezone: TZ }, Date.now())).toBeNull();
+  const MACRO = { "lib/x.ts": "export function x() { return 1; }" };
+  for (const [how, line] of [
+    ["", `import { x } from "../lib/x.ts" with { type: "macro" };`],
+    [", its key quoted", `import { x } from "../lib/x.ts" with { "type": "macro" };`],
+    [", with comments inside", `import { x } from "../lib/x.ts" with { type /* a */ : /* b */ "macro" };`],
+    [", spelled with escapes", `import { x } from "../lib/x.ts" with { ty\\u0070e: "mac\\x72o" };`],
+    [", by its prefix", `import { x } from "macro:../lib/x.ts";`],
+  ]) {
+    test(`a macro, which runs code while the bundle is built${how}`, async () => {
+      const { root } = project({ "assets/a.ts": asset(line!, "x()"), ...MACRO });
+      expect(await sourceOf(root)).toBeNull();
+    });
+  }
+
+  test("a package used as a macro", async () => {
+    const { root } = project({
+      "assets/a.ts": asset(`import { x } from "dep" with { "type": "macro" };`, "x()"),
+      "node_modules/dep/package.json": `{"name":"dep","version":"1.0.0","main":"index.js"}`, "node_modules/dep/index.js": "export function x() { return 1; }",
+    });
+    expect(await sourceOf(root)).toBeNull();
+  });
+
+  test("an import attribute that does not only say how to read a file", async () => {
+    const { root } = project({ "assets/a.ts": asset(`import d from "../lib/d.db" with { type: "sqlite" };`, "String(d)"), "lib/d.db": "" });
+    expect(await sourceOf(root)).toBeNull();
+  });
+
+  test("an import nothing uses, which the build leaves out as it does a macro; `import type` says it is a type", async () => {
+    const files = { "lib/types.ts": "export interface Row { v: number }" };
+    const unused = project({ ...files, "assets/a.ts": asset(`import { Row } from "../lib/types.ts";`, "1 as Row['v']") });
+    expect(await sourceOf(unused.root)).toBeNull();
+    const typed = project({ ...files, "assets/a.ts": asset(`import type { Row } from "../lib/types.ts";`, "1 as Row['v']") });
+    expect(await sourceOf(typed.root)).not.toBeNull();
   });
 
   for (const [what, expr] of [["import()", "await import(name)"], ["require()", "require(`../lib/${name}`)"]]) {
     test(`a computed ${what}, which loads a file the build never read`, async () => {
       const { root } = project({ "assets/a.ts": asset(`const name = "x";`, expr!), "lib/x.ts": "export const x = 1;" });
-      await settle();
-      expect(await sourceHash(join(root, "assets/a.ts"), { root, timezone: TZ }, Date.now())).toBeNull();
+      expect(await sourceOf(root)).toBeNull();
     });
   }
 
@@ -224,8 +340,7 @@ describe("what the source hash cannot see is never the same", () => {
       "assets/a.ts": asset(`const z = { require: (n: number) => n };`, `[z.require(1), "macro", (await import( '../lib/x.ts' )).x, await import(\`../lib/x.ts\`)]`),
       "lib/x.ts": "export const x = 1;",
     });
-    await settle();
-    expect(await sourceHash(join(root, "assets/a.ts"), { root, timezone: TZ }, Date.now())).not.toBeNull();
+    expect(await sourceOf(root)).not.toBeNull();
   });
 
   test("a file written after the moment the code hash was built", async () => {
@@ -237,9 +352,29 @@ describe("what the source hash cannot see is never the same", () => {
     expect(await sourceHash(join(root, "assets/a.ts"), { root, timezone: TZ }, since)).toBeNull();
   });
 
+  const PATHS = (to: string) => ({ "tsconfig.json": `{ "compilerOptions": { "paths": { "@x": ["./lib/${to}.ts"] } } }` });
+  const TWO = { "assets/a.ts": asset(`import { x } from "@x";`, "x"), "lib/one.ts": "export const x = 1;", "lib/two.ts": "export const x = 2;" };
+
+  test("settings changed while a process lives, which Bun may still be going by", async () => {
+    const { root } = project({ ...PATHS("one"), ...TWO });
+    const made = await inAProcess(root, { edit: PATHS("two") });
+    expect(made.before!.source).not.toBeNull();
+    expect(made.source).toBeNull();
+  });
+
+  test("an edit made while a run goes is an edit to the next Bun: what the run recorded is what it had read", async () => {
+    // Both targets are read whatever the alias says: only what "@x" loaded differs.
+    const both = asset(`import { x } from "@x";\nimport { x as a } from "../lib/one.ts";\nimport { x as b } from "../lib/two.ts";`, "[x, a, b]");
+    const { root } = project({ ...PATHS("one"), ...TWO, "assets/a.ts": both });
+    history(root, () => {});
+    const run = await inAProcess(root, { edit: PATHS("two") });
+    // What the run's Bun left recorded for the hash it went by, as another Bun's approval of it.
+    approvedElsewhere(root, history(root, (db) => db.codeSource(run.hash)!.sourceHash));
+    expect(await hashNow(root)).not.toBe(OTHER.hash);
+  });
+
   test("a project with no run history is left with none", async () => {
     const { root } = project({ "assets/a.ts": asset("", "1") });
-    await settle();
     await hashNow(root);
     expect(await Bun.file(join(root, ".croft", "runs.sqlite")).exists()).toBe(false);
   });
@@ -258,11 +393,16 @@ test("an approval follows the lake's hash only when it is the approved source bu
       db.noteCodeSource(hash, "s1", "bun 0.0.1");
     }
   });
-  const sql = { all: async () => rows } as unknown as Sql;
-  await adoptLakeSources(sql, join(root, ".croft"), [{ asset: "same", codeHash: "theirs" }, { asset: "other", codeHash: "edited" }]);
+  const asked: unknown[][] = [];
+  const sql = { all: async (_text: string, params: unknown[]) => (asked.push(params), rows) } as unknown as Sql;
+  const entries = [["same", "theirs"], ["other", "edited"], ["sql", "a-query"]].map(([asset, codeHash]) => ({ asset: asset!, kind: asset === "sql" ? "sql" : "ts", codeHash: codeHash! }));
+  await adoptLakeSources(sql, join(root, ".croft"), entries);
   history(root, (db) => {
     expect(db.approvedCode("same")).toBe("theirs");
     expect(db.approvedCode("other")).toBe("mine-2");
     expect(db.codeSource("broken")).toBeNull();
   });
+  // Only about TypeScript hashes this machine had no record of, and not again once it has them.
+  await adoptLakeSources(sql, join(root, ".croft"), entries);
+  expect(asked).toEqual([[`${SOURCE_KEY}theirs`, `${SOURCE_KEY}edited`]]);
 });

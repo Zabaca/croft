@@ -2,7 +2,7 @@
 //
 // A TypeScript asset's code hash is a hash of what Bun.build prints (ts-asset.ts), and Bun versions print the same
 // code differently. So beside each code hash croft records the source hash it was made from, a hash of the bytes of
-// every file the build reads, and the Bun that made it. When the code hash of an asset is not one croft has stored
+// every file the build reads and of what each of its imports loaded, and the Bun that made it. When the code hash of an asset is not one croft has stored
 // for it (what built its table, what a person approved), and the stored hash has a record with the same source made
 // by another Bun, the code is the same code: croft goes on calling it by the stored hash. Nothing else changes, so
 // nothing is rebuilt, held or warned about, and two machines on two Buns write the same hash to their lake.
@@ -19,7 +19,7 @@ import { basename, dirname, extname, isAbsolute, join, relative, resolve, sep } 
 import type { Sql } from "../core/types.ts";
 import { RUNS_DB_FILE, RunsDb } from "../history/runs-db.ts";
 import { loadProject } from "./root.ts";
-import type { TsProject } from "./ts-asset.ts";
+import type { BundleResult, TsProject } from "./ts-asset.ts";
 
 /** The key prefix of the source records in a lake's `_croft.meta`. */
 export const SOURCE_KEY = "source.";
@@ -34,70 +34,103 @@ export interface SourceRecord {
 export const bunEngine = (): string => `bun ${Bun.version}`;
 
 const SCANNED = new Set([".ts", ".mts", ".cts", ".tsx", ".js", ".mjs", ".cjs", ".jsx"]);
-// What a file can do that the build's list of files does not cover. `with { type: "macro" }` and "macro:…" run code
-// while Bun builds, so what it prints depends on more than files. An import() or require() of anything but a literal
-// loads a file the build never read. A match in a comment or a string costs no more than a false "edited".
-const UNSEEN = [
-  /\btype\s*:\s*["'`]macro["'`]|["'`]macro:/,
-  /(?<![.\w$])(?:import|require)\s*\((?!\s*(?:"[^"\\\n]*"|'[^'\\\n]*'|`[^`$\\]*`)\s*[,)])/,
-];
+// An import() or require() of anything but a literal loads a file the build never read. A match in a comment or a
+// string costs no more than a false "edited".
+const COMPUTED = /(?<![.\w$])(?:import|require)\s*\((?!\s*(?:"[^"\\\n]*"|'[^'\\\n]*'|`[^`$\\]*`)\s*[,)])/;
+/** The `with { type }` values that only say how to read a file. Any other attribute is one croft cannot judge. */
+const READ_AS = new Set(["json", "jsonc", "toml", "yaml", "text", "file"]);
+/** What Bun puts into the code it builds besides the files: these two as the process started with them. */
+const INLINED = [process.env.BUN_ENV ?? null, process.env.NODE_ENV ?? null];
+/** Bun keeps the tsconfig.json and package.json it has read for as long as the process lives. */
+const STARTED = performance.timeOrigin;
 /** File times are coarse on some systems: a file touched this close before the build may have changed during it. */
 const SLACK_MS = 10;
 
 /**
- * The hash of everything Bun.build reads to make `entry`'s code: its files (the build's own list, and every file the
- * import scan reaches), the tsconfig and package.json settings that decide what an import means, the installed
- * versions of its packages and the project time zone. It does not depend on the Bun that computes it. null when
- * something cannot be seen, or a file changed since `since` (the moment before the code hash was built): the two
- * would not be of one source.
+ * The hash of everything Bun.build reads and resolves to make `entry`'s code: its files (the build's own list, and
+ * every file the import scan reaches), what each import loaded, the tsconfig and package.json settings, the installed
+ * versions of its packages, BUN_ENV and NODE_ENV and the project time zone. It does not depend on the Bun that
+ * computes it. `bundle` is the build the code hash was made from, and `since` the moment before it: null when
+ * something cannot be seen, or a file changed since then (the two would not be of one source), or a setting changed
+ * while this process lived (Bun may still go by the old one).
  */
-export async function sourceHash(entry: string, project: TsProject, since: number): Promise<string | null> {
+export async function sourceHash(entry: string, project: TsProject, since: number, bundle?: BundleResult): Promise<string | null> {
   try {
-    const { bundleTs, packageName, packageVersions, scanImportGraph } = await import("./ts-asset.ts");
-    const bundle = await bundleTs(entry, { inputs: true });
-    if (!bundle.ok || !bundle.inputs) return null;
+    const ts = await import("./ts-asset.ts");
+    const built = bundle ?? await ts.bundleTs(entry);
+    if (!built.ok) return null;
+    // A package imported both as a macro and not is left in the output, so only a build with macros off tells. That
+    // is one more build, made only for an asset that imports a package besides croft.
+    const packaged = built.edges.some((e) => e.external && e.kind === "import-statement" && !ts.isBuiltin(e.specifier) && e.specifier !== "@zabaca/croft");
+    if (packaged && !(await ts.bundlesWithoutMacros(entry))) return null;
     const root = realpathSync(project.root);
     const first = realpathSync(entry);
+    // The asset's own name is not its code: a renamed file is matched by its hashes (ASSET_RENAMED).
+    const name = (file: string) => file === first ? "entry" : label(root, file);
     const files = new Set<string>([first]);
-    const imported = new Set(bundle.imports);
-    const importedFrom: Record<string, string> = { ...bundle.importedFrom };
-    for (const input of [first, ...bundle.inputs]) {
-      if (!existsSync(input)) return null;
+    const imported = new Set(built.imports);
+    const importedFrom: Record<string, string> = { ...built.importedFrom };
+    for (const input of [first, ...built.inputs]) {
       const file = realpathSync(input);
       files.add(file);
       if (!SCANNED.has(extname(file))) continue;
-      const graph = scanImportGraph(file, root);
+      const graph = ts.scanImportGraph(file, root);
       if (graph.unscanned.length) return null;
       for (const f of graph.files) files.add(realpathSync(f));
       for (const ref of graph.packages) {
         // A "#subpath" import the scan could not follow to a file.
         if (ref.specifier.startsWith("#")) return null;
         imported.add(ref.specifier);
-        importedFrom[packageName(ref.specifier)] ??= dirname(ref.from);
+        importedFrom[ts.packageName(ref.specifier)] ??= dirname(ref.from);
       }
+    }
+
+    const kept = new Set(built.imports);
+    const loads = new Set<string>();
+    for (const e of built.edges) {
+      if (Object.entries(e.attributes ?? {}).some(([k, v]) => k !== "type" || !READ_AS.has(v))) return null;
+      const from = realpathSync(e.importer);
+      let to: string;
+      if (!e.external) {
+        // Where Bun did not say what was loaded, its resolver is asked, and the answer must be a file the build read.
+        const file = realpathSync(e.path ?? Bun.resolveSync(e.specifier, dirname(from)));
+        if (!files.has(file)) return null;
+        to = name(file);
+      }
+      else if (ts.isBuiltin(e.specifier)) to = "builtin";
+      else {
+        // Left for the run to load. An import the output no longer has is a macro or one nothing uses, and the two
+        // look alike here; so is any relative one, which a build never leaves to the run.
+        if (e.kind === "import-statement" && !kept.has(e.specifier)) return null;
+        if (e.specifier.startsWith("#")) to = name(realpathSync(Bun.resolveSync(e.specifier, dirname(from))));
+        else if (/^[./]|:/.test(e.specifier) || !ts.isInstalled(ts.packageName(e.specifier), dirname(from))) return null;
+        else to = "package";
+      }
+      // Not the attributes: they are in the file's bytes, and Bun versions differ in which they name.
+      loads.add(JSON.stringify([name(from), e.specifier, e.kind, to]));
     }
 
     const configs = configFiles(files);
     if (!configs) return null;
-    for (const path of [...files, ...configs.keys()]) {
-      const s = statSync(path);
-      if (Math.max(s.mtimeMs, s.ctimeMs) > since - SLACK_MS) return null;
-    }
-
+    const bunfig = join(root, "bunfig.toml");
+    if (existsSync(bunfig)) configs.set(bunfig, readFileSync(bunfig, "utf8"));
     const parts: [string, string][] = [];
     for (const file of files) {
       const bytes = readFileSync(file);
-      if (SCANNED.has(extname(file)) && UNSEEN.some((r) => r.test(bytes.toString("utf8")))) return null;
-      // The asset's own name is not its code: a renamed file is matched by its hashes (ASSET_RENAMED).
-      parts.push([file === first ? "entry" : label(root, file), sha(bytes)]);
+      if (SCANNED.has(extname(file)) && COMPUTED.test(bytes.toString("utf8"))) return null;
+      parts.push([name(file), sha(bytes)]);
     }
     for (const [path, content] of configs) parts.push([label(root, path), sha(content)]);
-    const bunfig = join(root, "bunfig.toml");
-    if (existsSync(bunfig)) parts.push(["bunfig", sha(readFileSync(bunfig))]);
     parts.sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0));
+    // Asked after the reading, so that a change made during it is seen too.
+    const changed = (path: string, after: number) => {
+      const s = statSync(path);
+      return Math.max(s.mtimeMs, s.ctimeMs) > after - SLACK_MS;
+    };
+    if ([...files].some((f) => changed(f, since)) || [...configs.keys()].some((f) => changed(f, Math.min(since, STARTED)))) return null;
 
-    const packages = Object.entries(packageVersions([...imported], first, importedFrom)).sort();
-    return sha(JSON.stringify({ v: 1, timezone: project.timezone, packages, files: parts }));
+    const packages = Object.entries(ts.packageVersions([...imported], first, importedFrom)).sort();
+    return sha(JSON.stringify({ v: 1, timezone: project.timezone, env: INLINED, packages, files: parts, loads: [...loads].sort() }));
   } catch {
     return null;
   }
@@ -170,16 +203,18 @@ function configFiles(files: ReadonlySet<string>): Map<string, string> | null {
 // ---------------------------------------------------------------------------------------------------
 // The code hash a command goes by
 
-/** The records this process has made, for the next commit in a lake to share (shareSources). */
-const made = new Map<string, SourceRecord>();
+/** The records this process has made, by the project's state folder, for its next commit in a lake to share. */
+const made = new Map<string, Map<string, SourceRecord>>();
 
 /**
  * The code hash of the asset at `entry`, whose build printed `native`: `native` itself, or the stored hash of the
  * same source built by another Bun (what built the asset's table, else what a person approved; for a name the
  * catalog does not know, any built one, so that a rename is still found). A `native` hash is recorded with its
- * source. A project with no run history has nothing stored and nothing to record.
+ * source. A project with no run history has nothing stored and nothing to record. `reading` is the build `native`
+ * was printed by and the moment before it.
  */
-export async function recordedCodeHash(native: string, entry: string, project: TsProject, since: number): Promise<string> {
+export async function recordedCodeHash(native: string, entry: string, project: TsProject,
+  reading: { since: number; bundle: BundleResult }): Promise<string> {
   try {
     const stateDir = loadProject({ root: project.root }).paths.stateDir;
     if (!existsSync(join(stateDir, RUNS_DB_FILE))) return native;
@@ -191,7 +226,7 @@ export async function recordedCodeHash(native: string, entry: string, project: T
       if (!stored.some(Boolean)) stored = allCatalog(db).map((c) => c.codeHash);
       const engine = bunEngine();
       let computed: Promise<string | null> | undefined;
-      const source = () => (computed ??= sourceHash(entry, project, since));
+      const source = () => (computed ??= sourceHash(entry, project, reading.since, reading.bundle));
       for (const was of stored) {
         if (!was) continue;
         if (was === native) break;
@@ -199,10 +234,15 @@ export async function recordedCodeHash(native: string, entry: string, project: T
         if (record && record.engine !== engine && (await source()) === record.sourceHash) return was;
       }
       const now = await source();
+      const record = db.codeSource(native);
       if (now !== null) {
-        const record = db.codeSource(native);
         if (record?.sourceHash !== now || record.engine !== engine) db.noteCodeSource(native, now, engine);
-        made.set(native, { sourceHash: now, engine });
+        // Kept under the folder's real path, as a warehouse names it (db/connect.ts canonicalPath).
+        const folder = realpathSync(stateDir);
+        made.set(folder, (made.get(folder) ?? new Map<string, SourceRecord>()).set(native, { sourceHash: now, engine }));
+      } else if (!record) {
+        // No source to compare, but this Bun printed it: a lake need not be asked what it was made from.
+        db.noteCodeSource(native, "", engine);
       }
       return native;
     } finally {
@@ -218,13 +258,11 @@ export async function recordedCodeHash(native: string, entry: string, project: T
 export function sameSource(db: Pick<RunsDb, "codeSource">, a: string, b: string): boolean {
   const x = db.codeSource(a);
   const y = db.codeSource(b);
-  return !!x && !!y && x.engine !== y.engine && x.sourceHash === y.sourceHash;
+  return !!x && !!y && x.engine !== y.engine && x.sourceHash !== "" && x.sourceHash === y.sourceHash;
 }
 
 // ---------------------------------------------------------------------------------------------------
 // Sharing the records through a lake
-
-const RECORDS_SQL = `SELECT key, value FROM _croft.meta WHERE starts_with(key, '${SOURCE_KEY}')`;
 
 function parse(value: string | null): SourceRecord | null {
   try {
@@ -235,43 +273,40 @@ function parse(value: string | null): SourceRecord | null {
   }
 }
 
+/** Whether this process has a record of the project's for a commit to share, so that its read of `_croft.meta` asks
+ *  for those there too. */
+export const hasSourcesToShare = (stateDir: string): boolean => made.has(stateDir);
+
 /**
- * In a commit's transaction on a lake: write the records this process has made that the lake lacks. A row that says
- * the same source is left as it is, whichever Bun wrote it, so two machines do not rewrite it by turns. A file
- * warehouse gets none: it has one machine, whose runs.sqlite has them.
+ * The rows of `_croft.meta` for a commit on the project's lake to write: the records this process has made that
+ * `rows`, what it read there, lack. A row that says the same source is left as it is, whichever Bun wrote it, so two machines do not
+ * rewrite it by turns. A file warehouse gets none: it has one machine, whose runs.sqlite has them.
  */
-export async function shareSources(tx: Sql): Promise<void> {
-  if (made.size === 0) return;
-  const { bookkeepingOf, inLake } = await import("../db/bookkeeping.ts");
-  if (!(await inLake(tx))) return;
-  const there = new Map((await tx.all<{ key: string; value: string | null }>(RECORDS_SQL)).map((r) => [r.key, parse(r.value)]));
-  const bk = await bookkeepingOf(tx);
-  for (const [hash, record] of made) {
+export function sourcesToShare(stateDir: string, rows: readonly { key: string; value: string | null }[]): [key: string, value: string][] {
+  const there = new Map(rows.map((r) => [r.key, r.value]));
+  return [...made.get(stateDir) ?? []].flatMap(([hash, record]) => {
     const key = `${SOURCE_KEY}${hash}`;
-    if (there.get(key)?.sourceHash === record.sourceHash) continue;
-    await bk.upsert("meta", { key: "$1", value: "$2" }, [key, JSON.stringify(record)]);
-  }
+    return parse(there.get(key) ?? null)?.sourceHash === record.sourceHash ? [] : [[key, JSON.stringify(record)] as [string, string]];
+  });
 }
 
 /**
  * While the mirror is filled from the lake: keep the lake's records, and move a person's approval to the hash the
- * lake now records for the asset when it is the approved source built by another Bun.
+ * lake now records for the asset when it is the approved source built by another Bun. `_croft.meta` costs round
+ * trips to read, so it is asked only about a TypeScript hash this machine has no record of: one another machine built.
  */
 export async function adoptLakeSources(sql: Sql, stateDir: string,
-  entries: readonly { asset: string; codeHash: string | null }[]): Promise<void> {
+  entries: readonly { asset: string; kind: string; codeHash: string | null }[]): Promise<void> {
   if (entries.length === 0) return;
-  const rows = await sql.all<{ key: string; value: string | null }>(RECORDS_SQL);
-  if (rows.length === 0) return;
   const db = RunsDb.open(stateDir);
   try {
+    const unknown = [...new Set(entries.flatMap((e) => e.kind !== "sql" && e.codeHash && !db.codeSource(e.codeHash) ? [e.codeHash] : []))];
+    const rows = unknown.length === 0 ? [] : await sql.all<{ key: string; value: string | null }>(
+      `SELECT key, value FROM _croft.meta WHERE key IN (${unknown.map((_, i) => `$${i + 1}`).join(", ")})`, unknown.map((h) => `${SOURCE_KEY}${h}`));
     db.transaction(() => {
       for (const row of rows) {
-        const hash = row.key.slice(SOURCE_KEY.length);
         const record = parse(row.value);
-        const known = db.codeSource(hash);
-        if (record && (known?.sourceHash !== record.sourceHash || known.engine !== record.engine)) {
-          db.noteCodeSource(hash, record.sourceHash, record.engine);
-        }
+        if (record) db.noteCodeSource(row.key.slice(SOURCE_KEY.length), record.sourceHash, record.engine);
       }
       for (const { asset, codeHash } of entries) {
         const approved = db.approvedCode(asset);
