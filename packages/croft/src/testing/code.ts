@@ -24,8 +24,8 @@ export interface ProjectCode {
   plan: RunPlan;
   /** The secrets the project's code declares, and those croft.json's settings name. */
   declared: string[];
-  /** Every string the sources spell that could name a variable. */
-  spelled: string[];
+  /** A secret may be declared through something other than a string, so what files spell is hidden where they run. */
+  indirect: boolean;
   /** The files of the project that are never run here, for a top-level await in them or in what they import: each
    *  with the file that has it, root-relative. */
   awaits: ReadonlyMap<string, string>;
@@ -131,6 +131,13 @@ function requireAll(store: Requests, files: readonly string[], awaits: ReadonlyM
 
 /** Every string a source spells that could name a variable, as `const KEY = "SHOP_TOKEN"` does. */
 const SPELLED = /(["'`])([A-Za-z_][\w.-]*)\1/g;
+export const spelledIn = (files: readonly string[]): string[] =>
+  [...new Set(files.flatMap((f) => [...readFileSync(f, "utf8").matchAll(SPELLED)].map((m) => m[2]!)))];
+
+/** A `secrets` list of plain strings, whose names are read off the text. */
+const PLAIN_SECRETS = /\bsecrets\s*:\s*\[\s*(?:(["'`])[A-Za-z_][\w.-]*\1\s*,?\s*)*\](?=\s*[,}])/g;
+/** Any other place a spec's `secrets` could be set from: `secrets: KEYS`, `[KEY]`, `{ secrets }`, `.secrets =`. */
+const OTHER_SECRETS = /\bsecrets\b\s*[:,}=]/;
 
 /** Those of `names` that the environment has a value under. */
 export const inEnvironment = (names: readonly string[]): string[] => names.filter((name) => process.env[name] !== undefined);
@@ -167,10 +174,12 @@ async function load(project: Project): Promise<{ code: ProjectCode; beyond: stri
   const modules = [...new Set(assets.flatMap((a) => scanImportGraph(a.path, project.root).files))].map(real);
   const found = await topLevelAwaits(modules);
   // A name declared through a constant is known only once the top level has run, which is too late for that run. So
-  // whatever the sources spell, and the environment has under that name, is hidden while they load.
-  const spelled = [...new Set([...new Set([...sources.map(real), ...modules])].flatMap((f) => [...readFileSync(f, "utf8").matchAll(SPELLED)].map((m) => m[2]!)))];
+  // where one may be, whatever the sources spell, and the environment has under that name, is hidden while they load.
+  // Where every list is of plain strings, nothing else of the environment is touched.
+  const files = [...new Set([...sources.map(real), ...modules])];
+  const indirect = files.some((f) => OTHER_SECRETS.test(readFileSync(f, "utf8").replace(PLAIN_SECRETS, "")));
   const settings = settingsSecrets(project.root);
-  const early = [...dotenvNames(project), ...settings, ...named, ...inEnvironment(spelled)];
+  const early = [...dotenvNames(project), ...settings, ...named, ...(indirect ? inEnvironment(spelledIn(files)) : [])];
   // A package's await is waited out before anything require()s a file that imports it.
   await Promise.allSettled(found.packages.map((file) => import(file)));
   const awaits = new Map([...found.own].map(([file, at]) => [file, relative(real(project.root), at)]));
@@ -197,7 +206,7 @@ async function load(project: Project): Promise<{ code: ProjectCode; beyond: stri
     code: {
       plan,
       declared: [...new Set([...named, ...settings, ...plan.steps.flatMap((s) => s.spec?.secrets ?? [])])],
-      spelled,
+      indirect,
       awaits,
       unimportable,
       bound: () => bound ??= unanswered(async () => {

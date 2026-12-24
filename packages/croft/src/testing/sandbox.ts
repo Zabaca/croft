@@ -103,18 +103,17 @@ function guard(target: object, name: string, what: What): void {
 }
 
 /**
- * Guard what is assigned to `name` on an object that inherits from `target`, too. Bun 1.3.14 gives each ClientRequest a
- * write, an end and a flushHeaders of its own as it is made, over the prototype's, and those are what send. An accessor
- * on the prototype is handed each as the constructor assigns it, and puts a guarded one on the request.
+ * Bun 1.3.14 gives each ClientRequest a write, an end and a flushHeaders of its own as it is made, over the
+ * prototype's and over a subclass's, and those are what send. The constructor assigns it `_ensureTls` after them: an
+ * accessor for that, on the prototype, guards what the request then has of the three.
  */
-function guardAssigned(target: object, name: string, what: What): void {
-  if (Object.getOwnPropertyDescriptor(target, name)?.set) return;
-  const inherited = (target as Record<string, Method>)[name]!;
-  Object.defineProperty(target, name, {
+function guardOwnSenders(): void {
+  if (Object.getOwnPropertyDescriptor(ClientRequest.prototype, "_ensureTls")?.set) return;
+  Object.defineProperty(ClientRequest.prototype, "_ensureTls", {
     configurable: true,
-    get: () => inherited,
-    set(this: object, assigned: Method) {
-      Object.defineProperty(this, name, { configurable: true, enumerable: true, writable: true, value: refusing(assigned, what) });
+    set(this: object, assigned: unknown) {
+      Object.defineProperty(this, "_ensureTls", { configurable: true, enumerable: true, writable: true, value: assigned });
+      for (const name of SENDERS) if (Object.hasOwn(this, name)) guard(this, name, httpRequest);
     },
   });
 }
@@ -132,6 +131,9 @@ function guardFetch(): void {
   ours.add(guarded);
   globalThis.fetch = guarded;
 }
+
+/** The methods of a ClientRequest that send. */
+const SENDERS = ["write", "end", "flushHeaders"];
 
 const httpRequest = (self: unknown): string => {
   const r = self as { method?: string; protocol?: string; host?: string; path?: string };
@@ -152,10 +154,8 @@ function socketTarget(_self: unknown, args: unknown[]): string | null {
 
 function guardNetwork(): void {
   guardFetch();
-  for (const name of ["write", "end", "flushHeaders"]) {
-    guard(ClientRequest.prototype, name, httpRequest);
-    guardAssigned(ClientRequest.prototype, name, httpRequest);
-  }
+  for (const name of SENDERS) guard(ClientRequest.prototype, name, httpRequest);
+  guardOwnSenders();
   // Bun 1.4 builds node:http on sockets, as Node does: refused here, before a socket is given to the request, or an
   // agent with kept-alive sockets (the global one) is left holding it and fails what is asked of it outside a build.
   guard(Agent.prototype, "addRequest", (_self, args) => httpRequest(args[0]));

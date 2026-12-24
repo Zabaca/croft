@@ -134,10 +134,15 @@ runs. Once a build has ended, what its code left running (a worker still paging,
 Asset code also gets no real key from the environment, although `bun test` loads .env itself: the secrets the
 project's assets declare (through a constant too), those croft.json's own settings name, and every name in the .env
 files of the project and of the folder bun was started in, read as unset in `process.env` and `Bun.env` unless the
-test passes them in `secrets`. (TZ, NODE_ENV, PATH and HOME are left as they are.) While the project is loaded, a
-variable of yours whose name the code spells as a string reads as a stand-in. A secret whose name the code puts
-together as it runs, or takes from a package, is not known in time: the build fails and says to write the name out.
-Your test's own code, outside build(), reads and requests as it always does.
+test passes them in `secrets`. (TZ, NODE_ENV, PATH and HOME are left as they are.) Your test's own code, outside
+build(), reads and requests as it always does.
+
+A `secrets` list of plain strings is all the kit needs. Where one holds anything else (`secrets: [KEY]`), the names
+are looked for in what the code spells, and an ordinary variable whose name it spells is touched too: it reads as a
+stand-in while the project loads, and as unset at the top of a file that did not load with the stand-in, and in the
+other assets of that build. Pass it like a secret, `build("a", { secrets: { REGION: "eu" } })`, or write the lists as
+plain strings. A name the code puts together as it runs, or takes from a package, is not known in time: the build
+fails and says to write it out.
 
 On Bun 1.4 a hidden name is not one of the environment object's own keys. Reading it by name is right everywhere,
 but through `Bun.env`, `import.meta.env` or a `process.env` you kept in a variable:

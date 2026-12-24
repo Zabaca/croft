@@ -220,6 +220,9 @@ describe("code over a stubbed http, secrets, since and clock", () => {
       // what it writes, which is what would send, is looked at here.
       piped: `const x = r(); x.end = () => x; Readable.from(["key"]).pipe(x)`, "made directly": `const x = new http.ClientRequest(url); x.on("error", () => {}); x.write("key")`,
       https: `const x = https.request(url.replace("http:", "https:")); x.on("error", () => {}); x.write("key")`,
+      // Bun 1.3.14 puts a request's own methods over a subclass's too, so the subclass's are never what is called.
+      "a subclass that overrides write": `class Mine extends http.ClientRequest { write(chunk: any) { return super.write(chunk); } }; const x = new Mine(url); x.on("error", () => {}); x.write("key")`,
+      "a subclass that overrides all three": `class Mine extends http.ClientRequest { write() { return true; } end() { return this; } flushHeaders() {} }; const x = new Mine(url); x.on("error", () => {}); x.write("key"); x.flushHeaders(); x.end()`,
       "the rest": `const x = r(); x.setNoDelay(); x.setSocketKeepAlive(); x.on("response", () => {}); x.on("socket", () => {}); x.abort(); x.destroy()`,
     };
     try {
@@ -683,6 +686,46 @@ export default ingest({ secrets: [KEY], async *rows() { yield [{ id: 1, v: proce
       await expect(run(files, { CROFT_KIT_MADE: "test" })).rejects.toThrow(/ASSET_INVALID.*a declares the secret CROFT_KIT_MADE.*write its name/s);
     });
     expect((await run(files, { CROFT_KIT_MADE: "test" })).v).toBe("test");
+  });
+
+  const REGION = `import { ingest } from "@zabaca/croft";
+const region = process.env["CROFT_KIT_REGION"];
+if (region !== "eu") throw new Error("bad region " + region);
+export default ingest({ async *rows() { yield [{ id: 1, v: region }]; } });
+`;
+  const BY_CONSTANT = `import { ingest } from "@zabaca/croft";
+const KEY = "CROFT_KIT_OTHER";
+export default ingest({ secrets: [KEY], async *rows() { yield [{ id: 1 }]; } });
+`;
+  const value = async (root: string, secrets?: Record<string, string>) => ((await build("a", { root, ...(secrets ? { secrets } : {}) })).rows("a")[0] as Record<string, string>).v;
+
+  test("where every secret is written as a string, an ordinary variable reads as it did, at the top of a file too", async () => {
+    await withReal("CROFT_KIT_REGION", async () => {
+      process.env.CROFT_KIT_REGION = "eu";
+      const root = makeProject({ "assets/a.ts": REGION, "assets/c.ts": `import { ingest } from "@zabaca/croft";\nexport default ingest({ secrets: ["CROFT_KIT_OTHER", "CROFT_KIT_MORE"], async *rows() { yield [{ id: 1 }]; } });\n` });
+      expect(await value(root)).toBe("eu");
+    });
+  });
+
+  test("where one is not, such a variable is unset while its file loads: the error names it, and passing it works", async () => {
+    await withReal("CROFT_KIT_REGION", async () => {
+      process.env.CROFT_KIT_REGION = "eu";
+      const root = makeProject({ "assets/a.ts": REGION, "assets/c.ts": BY_CONSTANT });
+      await expect(value(root)).rejects.toThrow(/bad region undefined.*CROFT_KIT_REGION.*secrets: \{ CROFT_KIT_REGION/s);
+      expect(await value(root, { CROFT_KIT_REGION: "eu" })).toBe("eu");
+    });
+  });
+
+  test("a file that does not load changes nothing for a build that does not need it", async () => {
+    await withReal("CROFT_KIT_REGION", async () => {
+      process.env.CROFT_KIT_REGION = "eu";
+      const root = makeProject({
+        "assets/a.ts": `import { ingest } from "@zabaca/croft";\nexport default ingest({ async *rows() { yield [{ id: 1, v: process.env["CROFT_KIT_REGION"] ?? "unset" }]; } });\n`,
+        "assets/broken.ts": `import { ingest } from "@zabaca/croft";\nconst at = "CROFT_KIT_REGION";\nthrow new Error("broken " + at);\nexport default ingest({ async *rows() {} });\n`,
+        "assets/c.ts": BY_CONSTANT,
+      });
+      expect(await value(root)).toBe("eu");
+    });
   });
 
   test("a secret croft.json's own settings name is not read either", async () => {
