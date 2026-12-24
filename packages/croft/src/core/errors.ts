@@ -132,6 +132,7 @@ export const CODES = {
   QUACK_LISTEN_FAILED: { category: "environment", severity: "error", exit: 2 },
   QUACK_PLAINTEXT_NOT_ACCEPTED: { category: "environment", severity: "error", exit: 2 },
   SERVE_KEYS_UNREADABLE: { category: "environment", severity: "error", exit: 2 },
+  LAKE_BACKUP_INCOMPLETE: { category: "environment", severity: "warning", exit: 0 },
   CLAUDE_FILES_OUTDATED: { category: "environment", severity: "warning", exit: 0 },
   SCHEDULER_STALE: { category: "environment", severity: "warning", exit: 0 },
   SCHEDULE_OTHER_SETTINGS: { category: "environment", severity: "warning", exit: 0 },

@@ -57,11 +57,22 @@ export interface LakeBackupInfo {
   catalog: { file: string; bytes: number; tool: string };
   /** The mirror of the lake's folder: where, how many files and bytes, and how many came from an earlier backup as hard links. */
   data: { dir: string; files: number; bytes: number; reused: number };
+  /** Only of one asked for by name (--allow-missing): files the catalog names that the lake has lost, which it therefore
+   *  does not hold. */
+  incomplete?: { missing: LakeMissingFile[] };
 }
+
+export interface LakeMissingFile { file: string; table: string | null; bytes: number }
+
+/** Beside backup.json in an incomplete backup, for whoever restores it. */
+export const INCOMPLETE_NOTE = "INCOMPLETE.txt";
 
 export interface LakeBackupOptions extends Pick<ProjectBackupOptions, "dir" | "now" | "isTTY" | "waits" | "onWait" | "lookupHolder" | "signal" | "platform" | "cp"> {
   /** The environment the child tools run with and `$CROFT_PG_DUMP` is read from (default: the process's). */
   processEnv?: Record<string, string | undefined>;
+  /** Keep the backup although the lake has lost files its catalog names, marked incomplete. Files that a maintenance
+   *  removed while the copy ran are not lost: it fails for those all the same. */
+  allowMissing?: boolean;
   /** Tests: a pg_dump to use, in place of the one found. */
   pgDump?: string;
   /** Tests: runs as soon as the catalog is dumped, where a maintenance that takes no turns (an older croft's) can delete
@@ -182,6 +193,7 @@ export async function backupLake(project: Project, env: ProjectEnv, o: LakeBacku
     const data = await mirrorData(project, readMode, join(staging, LAKE_DATA_DIR), parent, { secrets, ...(o.signal ? { signal: o.signal } : {}), ...(o.cp ? { cp: o.cp } : {}), ...(o.platform ? { platform: o.platform } : {}) });
     const files = listFiles(staging);
     const missing = notWhole(leased.named, files);
+    let lost: LakeMissingFile[] = [];
     if (missing.length) {
       // What the catalog names now tells a file removed while the copy ran from one the lake has lost.
       let now: NamedFile[] | null = null;
@@ -193,7 +205,9 @@ export async function backupLake(project: Project, env: ProjectEnv, o: LakeBacku
       } finally {
         await again.close();
       }
-      throw incomplete(missing, leased.named.length, now);
+      const current = new Set((now ?? []).map((f) => basename(f.path)));
+      if (!(o.allowMissing && missing.every((f) => current.has(basename(f.path))))) throw incomplete(missing, leased.named.length, now);
+      lost = missing.map((f) => ({ file: basename(f.path), table: f.table, bytes: Number(f.bytes) }));
     }
     const size = (rel: string) => files.filter((f) => f.path === rel || f.path.startsWith(`${rel}/`)).reduce((n, f) => n + f.bytes, 0);
     const catalogFile = shared ? CATALOG_DUMP : CATALOG_SQLITE;
@@ -201,16 +215,18 @@ export async function backupLake(project: Project, env: ProjectEnv, o: LakeBacku
       kind: lake.kind === "postgres" ? "postgres" : "local", source: project.databaseLabel, snapshot: leased.snapshot,
       catalog: { file: catalogFile, bytes: size(catalogFile), tool: leased.catalogTool },
       data: { dir: LAKE_DATA_DIR, files: data.files, bytes: data.bytes, reused: data.reused },
+      ...(lost.length ? { incomplete: { missing: lost } } : {}),
     };
     const { version } = await import("@duckdb/node-api");
     const manifest: BackupManifest & { lake: LakeBackupInfo & { folder: string } } = {
-      croftBackup: 1, createdAt: leased.createdAt.toISOString(), croftVersion: CROFT_VERSION, duckdb: version(), formatVersion: leased.formatVersion,
+      croftBackup: lost.length ? 2 : 1, createdAt: leased.createdAt.toISOString(), croftVersion: CROFT_VERSION, duckdb: version(), formatVersion: leased.formatVersion,
       project: { root: project.root, database: project.databaseLabel, stateDir, timezone: project.timezone }, files,
-      restore: "croft docs backup: restore the catalog into a new database, copy lake-data/ into the new bucket folder, and point the project at them",
+      restore: `${lost.length ? `INCOMPLETE: it lacks ${lost.length} file${lost.length === 1 ? "" : "s"} of the lake (${INCOMPLETE_NOTE}), and what they held is not here. ` : ""}croft docs backup: restore the catalog into a new database, copy lake-data/ into the new bucket folder, and point the project at them`,
       lake: { ...info, folder: shared ? `s3://${lake.bucket.name}/${lake.bucket.folder}` : localLakePaths(lake as never, project.root).data },
     };
+    if (lost.length) writeFileSync(join(staging, INCOMPLETE_NOTE), incompleteNote(lost));
     writeFileSync(join(staging, BACKUP_MANIFEST), JSON.stringify(manifest, null, 2) + "\n");
-    const path = freeName(parent, name);
+    const path = freeName(parent, lost.length ? `${name}-incomplete` : name);
     renameSync(staging, path);
     return {
       path, createdAt: formatInstant(leased.createdAt, project.timezone), bytes: files.reduce((n, f) => n + f.bytes, 0),
@@ -257,6 +273,16 @@ function notWhole(named: readonly NamedFile[], copied: readonly { path: string; 
   return named.filter((f) => sizes.get(basename(f.path)) !== Number(f.bytes));
 }
 
+const incompleteNote = (lost: readonly LakeMissingFile[]): string => `This backup is incomplete.
+
+The lake's catalog names ${lost.length} file${lost.length === 1 ? "" : "s"} that the lake had already lost, or held cut short, when it was made. What they
+held is not here: restored, a query that needs one fails. Everything else is here. A file is put back under the same
+name in the restored lake's folder, from an older backup or the bucket's versions, if a copy is ever found.
+
+file  table  bytes
+${lost.map((f) => `${f.file}  ${f.table ?? "(a table that is gone)"}  ${f.bytes}`).join("\n")}
+`;
+
 /** Why the backup is not kept. `now`: what the catalog names after the copy, or null when it could not be asked. */
 function incomplete(missing: readonly NamedFile[], of: number, now: readonly NamedFile[] | null): CroftError {
   const current = new Set((now ?? []).map((f) => basename(f.path)));
@@ -270,7 +296,7 @@ function incomplete(missing: readonly NamedFile[], of: number, now: readonly Nam
   if (lost.length) {
     return new CroftError("LAKE_BACKUP_FAILED", {
       message: `the lake's folder lacks ${count} of the ${of} files its catalog names, or holds ${count === 1 ? "it" : "them"} cut short (${shown}${more}); no backup was kept`,
-      hint: "find each by name in the lake-data/ of an earlier backup, or in the bucket's own versions, put it back at the same place in the lake's folder, and run croft backup again. With no copy, what it holds is gone, and a backup of this lake fails for as long as a version croft keeps names it (30 days, and a table's 5 newest versions)",
+      hint: "find each by name in the lake-data/ of an earlier backup, or in the bucket's own versions, put it back at the same place in the lake's folder, and run croft backup again. With no copy, what it holds is gone, and a backup of this lake fails for as long as a version croft keeps names it (30 days, and a table's 5 newest versions); meanwhile croft backup --allow-missing keeps one of everything else, marked incomplete (ask the user first)",
       retryable: false, effect, details: { ...details, lost: true },
       fix: { kind: "manual", requiresHuman: true, description: "ask the user to restore the named files into the lake's folder from an earlier backup or the bucket's versions" },
     });

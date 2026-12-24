@@ -72,6 +72,11 @@ restored they are files the lake does not own, which `croft maintain --orphans` 
 
 A local lake (croft's own tests) has catalog.sqlite in place of catalog.dump.
 
+Where the lake has lost a file for good, every backup fails until no version croft keeps names it. croft backup
+--allow-missing, asked for by hand, keeps one of everything else: its folder ends in -incomplete, and backup.json and
+INCOMPLETE.txt in it name each missing file and its table (croft docs LAKE_BACKUP_INCOMPLETE). It is not counted as a
+backup by croft doctor, and it replaces no earlier one.
+
 ## Putting a lake backup back
 
 Ask the user first: restoring needs a new database and a new bucket folder, made by whoever runs them (the setup in

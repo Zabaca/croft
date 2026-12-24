@@ -161,6 +161,46 @@ describe("croft backup of a lake", () => {
     expect(after.exit, after.stdout).toBe(0);
   }, 240_000);
 
+  // One lost file must not leave everything else without a backup; asked for by name, and never taken for a whole one.
+  maybe("asked for by name, a backup of a lake that has lost a file is kept, marked incomplete everywhere it is read", async () => {
+    const l = await lakeProject("local", { extensionDir: ready.dir, files: { "assets/big.sql": "-- description: b\nselect range as i from range(100000)\n" }, build: ["big"] });
+    const data = join(l.p.root, "lake", "data");
+    const file = join(data, readdirSync(data, { recursive: true }).map(String).find((f) => f.endsWith(".parquet"))!);
+    const held = readFileSync(file);
+    rmSync(file);
+    const refused = await run(l, ["backup"]);
+    expect(refused.json.problems[0], refused.stdout).toMatchObject({ code: "LAKE_BACKUP_FAILED", hint: expect.stringContaining("croft backup --allow-missing") });
+    expect(readdirSync(join(l.p.stateDir, "backups"))).toEqual([]);
+
+    const made = await run(l, ["backup", "--allow-missing"]);
+    expect(made.exit, made.stdout).toBe(0);
+    const missing = [{ file: basename(file), table: "main.big", bytes: held.length }];
+    expect(made.json.data.lake.incomplete).toEqual({ missing });
+    expect(made.json.problems).toMatchObject([{ code: "LAKE_BACKUP_INCOMPLETE", severity: "warning", details: { missing } }]);
+    const path = made.json.data.path as string;
+    expect(path).toEndWith("-incomplete");
+    const manifest = JSON.parse(readFileSync(join(path, "backup.json"), "utf8"));
+    expect(manifest).toMatchObject({ croftBackup: 2, restore: expect.stringContaining("INCOMPLETE"), lake: { incomplete: { missing } } });
+    expect(readFileSync(join(path, "INCOMPLETE.txt"), "utf8")).toContain(`${basename(file)}  main.big`);
+    const human = await cli(["backup", "--allow-missing"], { cwd: l.p.root, env: l.env });
+    await closeAllWarehouses();
+    expect(human.stdout).toContain("INCOMPLETE");
+    expect(human.stdout).toContain(`${basename(file)} of main.big`);
+
+    // Doctor counts them apart, and the newest backup it names is a whole one.
+    const only = (await run(l, ["doctor"])).json.data.checks.find((c: { id: string }) => c.id === "backups");
+    expect(only.text).toContain("no whole backup");
+    expect(only.text).toContain("2 incomplete");
+    writeFileSync(file, held);
+    const whole = await run(l, ["backup", "--allow-missing"]);
+    expect([whole.exit, whole.json.problems], whole.stdout).toEqual([0, []]);
+    expect(whole.json.data.path).not.toEndWith("-incomplete");
+    expect(whole.json.data.lake.incomplete).toBeUndefined();
+    expect(JSON.parse(readFileSync(join(whole.json.data.path, "backup.json"), "utf8")).croftBackup).toBe(1);
+    const both = (await run(l, ["doctor"])).json.data.checks.find((c: { id: string }) => c.id === "backups");
+    expect(both.text).toMatch(/1 by croft backup, .*newest .* · 2 incomplete/);
+  }, 240_000);
+
   maybe("files that an older croft's maintenance removes between the dump and the copy fail the backup", async () => {
     const l = await lakeProject("local", { extensionDir: ready.dir, files: { "assets/big.sql": "-- description: b\nselect range as i from range(100000)\n" }, build: ["big"] });
     const { backupLake } = await import("./lake-backup.ts");
@@ -176,7 +216,8 @@ describe("croft backup of a lake", () => {
       db.close();
       rmSync(join(data, file));
     };
-    await expect(backupLake(loadProject({ root: l.p.root }), ProjectEnv.load(l.p.root, l.env), { afterCatalog }))
+    // Asked to keep one without lost files too: these are not lost, and running it again gets them.
+    await expect(backupLake(loadProject({ root: l.p.root }), ProjectEnv.load(l.p.root, l.env), { afterCatalog, allowMissing: true }))
       .rejects.toMatchObject({ code: "LAKE_BACKUP_FAILED", problem: {
         retryable: true, message: expect.stringContaining(`${basename(file)} of main.big`), hint: expect.stringContaining("run croft backup again"),
         details: { tables: ["main.big"], missing: [basename(file)] },

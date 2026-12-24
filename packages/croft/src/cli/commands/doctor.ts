@@ -1452,9 +1452,14 @@ function checkBackups(r: Report, d: DoctorDeps, project: Project, probe: DuckdbP
     parts.push(`backups: ${count}, ${formatBytes(bytes)} in ${shownDir} (newest ${agoText(newest.at, at)}: ${newest.from} → ${newest.to}; the ${BACKUPS_KEPT} newest are kept)`);
   }
   if (made.length) {
-    const bytes = made.reduce((sum, b) => sum + b.bytes, 0);
-    const what = `${formatCount(made.length)} by croft backup, ${formatBytes(bytes)}${list.length ? "" : ` in ${shownDir}`} (newest ${agoText(made[0]!.createdAt, at)})`;
+    // An incomplete one (a lake's, --allow-missing) is never the newest backup named here.
+    const whole = made.filter((b) => !b.incomplete);
+    const bytes = whole.reduce((sum, b) => sum + b.bytes, 0);
+    const what = whole.length ? `${formatCount(whole.length)} by croft backup, ${formatBytes(bytes)}${list.length ? "" : ` in ${shownDir}`} (newest ${agoText(whole[0]!.createdAt, at)})`
+      : `no whole backup by croft backup${list.length ? "" : ` in ${shownDir}`}`;
     parts.push(list.length ? what : `backups: ${what}`);
+    const partial = made.length - whole.length;
+    if (partial) parts.push(`${formatCount(partial)} incomplete (files of the lake were lost: INCOMPLETE.txt in each)`);
   }
   if (!list.length && !made.length) parts.push("backups: none yet");
   if (pending) parts.push(`the next croft command that writes backs the warehouse up first (DuckDB ${bare(rec!.version)} → ${bare(running!)})`);
@@ -1465,7 +1470,7 @@ function checkBackups(r: Report, d: DoctorDeps, project: Project, probe: DuckdbP
     ? `croft 0.3.x cannot open this project once croft ≥ 0.4 has; the warehouse as DuckDB ${across.from} left it is ${inside(project.root, across.path) ? relative(project.root, across.path) : across.path}`
     : null;
   if (rollback) parts.push(rollback);
-  r.add("project", "backups", pending ? "info" : "ok", parts.join(" · "), undefined, {
+  r.add("project", "backups", pending || made[0]?.incomplete ? "info" : "ok", parts.join(" · "), undefined, {
     backups: list.map((b) => ({ path: b.path, at: b.at, from: b.from, to: b.to, bytes: b.bytes, wal: b.wal !== null })),
     projectBackups: made, recorded: rec?.version ?? null, running, pending, rollback: across?.path ?? null,
   });

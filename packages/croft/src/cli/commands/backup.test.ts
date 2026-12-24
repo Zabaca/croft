@@ -70,6 +70,8 @@ describe("croft backup", () => {
     expect(none.json.data).toBeNull();
     expect(none.json.problems[0]).toMatchObject({ code: "DB_NOT_FOUND", effect: "nothing was written" });
     await seed(p.database, [...STATE, "CREATE TABLE orders AS SELECT 1 AS id"]);
+    const file = await cli(["backup", "--allow-missing", "--json"], { cwd: p.root, env });
+    expect([file.exit, file.json.problems[0].code], file.stdout).toEqual([2, "USAGE_ERROR"]);
     const inside = await cli(["backup", ".croft/trash", "--json"], { cwd: p.root, env });
     expect(inside.exit).toBe(2);
     expect(inside.json.problems[0]).toMatchObject({ code: "USAGE_ERROR", fix: { command: "croft backup" } });

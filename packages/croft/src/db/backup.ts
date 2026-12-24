@@ -450,7 +450,8 @@ export interface BackupFile { path: string; bytes: number }
 
 /** backup.json: what the folder holds, and what wrote it. */
 export interface BackupManifest {
-  croftBackup: 1;
+  /** 2: incomplete (a lake's, with files lost, asked for by name): a croft that reads only 1 does not count it. */
+  croftBackup: 1 | 2;
   /** The moment the backup holds: its checkpoint (UTC ISO). */
   createdAt: string;
   croftVersion: string;
@@ -685,21 +686,21 @@ export function removePartials(dir: string): void {
 }
 
 /** The project backups in a folder (folders with a backup.json), newest first. Reads the folder only (doctor). */
-export function listProjectBackups(dir: string): { path: string; createdAt: string; bytes: number }[] {
+export function listProjectBackups(dir: string): { path: string; createdAt: string; bytes: number; incomplete?: true }[] {
   let names: string[];
   try {
     names = readdirSync(dir);
   } catch {
     return [];
   }
-  const out: { path: string; createdAt: string; bytes: number }[] = [];
+  const out: { path: string; createdAt: string; bytes: number; incomplete?: true }[] = [];
   for (const name of names) {
     if (name.startsWith(".")) continue;
     const path = join(dir, name);
     try {
       const m = JSON.parse(readFileSync(join(path, BACKUP_MANIFEST), "utf8")) as Partial<BackupManifest>;
-      if (m.croftBackup !== 1 || typeof m.createdAt !== "string") continue;
-      out.push({ path, createdAt: m.createdAt, bytes: (m.files ?? []).reduce((n, f) => n + (Number(f.bytes) || 0), 0) });
+      if ((m.croftBackup !== 1 && m.croftBackup !== 2) || typeof m.createdAt !== "string") continue;
+      out.push({ path, createdAt: m.createdAt, bytes: (m.files ?? []).reduce((n, f) => n + (Number(f.bytes) || 0), 0), ...(m.croftBackup === 2 ? { incomplete: true as const } : {}) });
     } catch { /* not a project backup */ }
   }
   return out.sort((a, b) => (a.createdAt < b.createdAt ? 1 : a.createdAt > b.createdAt ? -1 : 0));

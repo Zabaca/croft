@@ -8,6 +8,7 @@
 // is the trash's. Spec in commands/index.ts.
 import { existsSync } from "node:fs";
 import { join, relative, resolve, sep } from "node:path";
+import { CroftError, problem } from "../../core/errors.ts";
 import type { LockHolder } from "../../core/types.ts";
 import { backupProject, type ProjectBackup } from "../../db/backup.ts";
 import { RUNS_DB_FILE, RunsDb } from "../../history/runs-db.ts";
@@ -23,6 +24,10 @@ export const backup: CommandImpl<BackupData> = {
     const project = ctx.project;
     const stateDir = project.paths.stateDir;
     const dir = ctx.positionals[0];
+    const allowMissing = ctx.values["allow-missing"] === true;
+    if (allowMissing && !project.config.lake) {
+      throw new CroftError("USAGE_ERROR", { message: "--allow-missing is for a lake's backup: this project's warehouse is one file", hint: "run croft backup without it" });
+    }
     // A writer that sees registered waiters yields between its steps (§5 "Fairness"); runs.sqlite is not created here.
     const waiting: { runs: RunsDb | null } = { runs: null };
     try {
@@ -39,9 +44,15 @@ export const backup: CommandImpl<BackupData> = {
       };
       // A lake is a catalog and a bucket folder, not one file to clone: a dump of the one and a mirror of the other (D151).
       const data = project.config.lake
-        ? await (await import("../../db/lake-backup.ts")).backupLake(project, ctx.env, { ...options, processEnv: ctx.processEnv })
+        ? await (await import("../../db/lake-backup.ts")).backupLake(project, ctx.env, { ...options, processEnv: ctx.processEnv, allowMissing })
         : await backupProject(project, options);
-      return { data, problems: [], next: [{ command: "croft docs backup", reason: "how to put a backup back, and what it holds" }] };
+      const lost = (data as BackupData).lake?.incomplete?.missing ?? [];
+      const problems = lost.length ? [problem("LAKE_BACKUP_INCOMPLETE", {
+        message: `this backup is incomplete: the lake has lost ${lost.length} file${lost.length === 1 ? "" : "s"} its catalog names (${lost.slice(0, 3).map((f) => `${f.file} of ${f.table ?? "a table that is gone"}`).join(", ")}${lost.length > 3 ? ", ..." : ""}), and it does not hold them`,
+        hint: "keep the whole backups made before; put the files back into the lake's folder (from one of them, or the bucket's versions) and run croft backup again",
+        details: { missing: lost.slice(0, 20), count: lost.length },
+      })] : [];
+      return { data, problems, next: [{ command: "croft docs backup", reason: "how to put a backup back, and what it holds" }] };
     } finally {
       try {
         waiting.runs?.unregisterWaiter();
@@ -68,6 +79,12 @@ function formatLakeBackup(d: BackupData, l: NonNullable<BackupData["lake"]>, roo
   const lines = [`Backed up ${l.source} to ${shown(d.path)} (${formatBytes(d.bytes)})`];
   for (const r of rows) lines.push(`  ${r[0].padEnd(w[0]!)}  ${r[1].padStart(w[1]!)}  ${r[2]}`);
   lines.push(`Writes to the lake waited ${formatDuration(d.heldMs)} for the catalog; the folder was copied with runs going on.`);
+  if (l.incomplete) {
+    const lost = l.incomplete.missing;
+    lines.push(`INCOMPLETE: the lake has lost ${lost.length} file${lost.length === 1 ? "" : "s"} its catalog names, which this backup does not hold:`);
+    for (const f of lost.slice(0, 20)) lines.push(`  ${f.file} of ${f.table ?? "a table that is gone"}`);
+    if (lost.length > 20) lines.push(`  and ${lost.length - 20} more, all named in INCOMPLETE.txt in the backup`);
+  }
   if (d.sameDisk) lines.push("This copy is on the project's disk, which also holds the trash and the run history: it does not survive that disk. croft backup <folder> puts one on another.");
   return lines.join("\n");
 }
