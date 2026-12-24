@@ -175,9 +175,12 @@ maybe("journey 37 (postgres lake): the catalog restarts mid-command", () => {
   test("c. a run that waits on a slow API while Postgres restarts, and its connections are ended, completes with one write", async () => {
     const { p, state, path } = await shop("postgres", [1, 2, 3].map(order));
     state.orders.push(order(4), order(5), order(6));
-    state.delayMs = 2500;
+    // Longer than the restart takes on a busy machine: Postgres is back before the answer is.
+    state.delayMs = 6000;
+    // The setup's own run asked the same path a moment ago: the request to wait for is this run's.
+    const before = api.log.length;
     const running = p.start(["run", "orders", "--foreground", "--json"], { env: { ...EXT } });
-    await until(() => api.log.some((r) => r.path === path && Date.now() - r.at < 1500), 20_000);
+    await until(() => api.log.slice(before).some((r) => r.path === path), 20_000);
     expect(await rig!.pg.terminateConnections()).toBeGreaterThanOrEqual(0);
     await rig!.pg.restart(300);
     state.delayMs = 0;

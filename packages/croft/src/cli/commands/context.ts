@@ -22,6 +22,7 @@
 //
 // The payload is capped at 20 KB (§9.6). Past that it sheds detail in order: JSON keys, then column lists,
 // then whole assets from the end (listed in data.omitted), and says truncated: true. --asset narrows it.
+import { fillMirror } from "../../history/lake-mirror.ts";
 import { existsSync } from "node:fs";
 import { CroftError, problem } from "../../core/errors.ts";
 import type { AssetKind, Problem, Reason } from "../../core/types.ts";
@@ -204,9 +205,12 @@ export async function runContext(ctx: Ctx, deps: StatusDeps = {}): Promise<Comma
   const tz = project.timezone;
   const now = ctx.now();
   const since = new Date(now.getTime() - 7 * DAY_MS);
+  // A lake project: what the lake records, read by the same warehouse that reads the recent schema changes below.
+  const memory = await fillMirror(project, () => ctx.env, project.config.lake ? { warehouse: readOnlyWarehouse(ctx, project) } : {});
   const state = await collectStatus(project, now, {
-    home: deps.home ?? croftHome(ctx.processEnv), ...(deps.scheduleView ? { scheduleView: deps.scheduleView } : {}),
+    home: deps.home ?? croftHome(ctx.processEnv), filled: memory.filled, never: memory.never === true, ...(deps.scheduleView ? { scheduleView: deps.scheduleView } : {}),
   });
+  if (memory.problem) state.problems.unshift(memory.problem);
   const configs = await declareProjectSecrets(ctx, project, state.resolved
     ? state.resolved.assets.map(configOf)
     : await loadConfigs(project, state.discovered, { importTimeoutMs: INSPECT_IMPORT_TIMEOUT_MS }));
@@ -246,7 +250,8 @@ export async function runContext(ctx: Ctx, deps: StatusDeps = {}): Promise<Comma
     }));
 
   const warehouseProblems: Problem[] = [];
-  let recentSchemaChanges = await warehouseChanges(ctx, since, (p) => warehouseProblems.push(p));
+  // A lake that could not be read is not tried again: one attach, or none, for the command.
+  let recentSchemaChanges = project.config.lake && !memory.filled ? null : await warehouseChanges(ctx, since, (p) => warehouseProblems.push(p));
   let schemaChangesFrom: ContextData["schemaChangesFrom"] = "warehouse";
   if (recentSchemaChanges === null) {
     schemaChangesFrom = "runs";

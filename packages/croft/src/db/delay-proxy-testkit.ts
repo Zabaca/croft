@@ -21,9 +21,9 @@ export interface DelayProxy {
 interface Side { write(d: Uint8Array): number; end(): void; data: Link }
 interface Link { peer?: Side; pending: Uint8Array | null; ending: boolean; early: Uint8Array[] }
 
-/** Proxy 127.0.0.1:<port> to 127.0.0.1:`targetPort`, holding each chunk back `oneWayMs` in each direction. A socket that takes only part of a write
+/** Proxy 127.0.0.1:<port> (`listen`, else a free one) to 127.0.0.1:`targetPort`, holding each chunk back `oneWayMs` in each direction. A socket that takes only part of a write
  *  keeps the rest and sends it when it drains (a Parquet file is more than a socket buffer). */
-export function delayProxy(targetPort: number, oneWayMs = 0): DelayProxy {
+export function delayProxy(targetPort: number, oneWayMs = 0, listen = 0): DelayProxy {
   let trips = 0;
   let requests = 0;
   let serverSpoke = false;
@@ -53,7 +53,7 @@ export function delayProxy(targetPort: number, oneWayMs = 0): DelayProxy {
     else to.end();
   });
   const server = Bun.listen<Link>({
-    hostname: "127.0.0.1", port: 0,
+    hostname: "127.0.0.1", port: listen,
     socket: {
       async open(client) {
         client.data = { pending: null, ending: false, early: [] };

@@ -36,6 +36,7 @@ import { lakeOption } from "../../db/lake.ts";
 import { refreshReadCopy } from "../../db/readcopy.ts";
 import { type DuckWarehouse, openWarehouse } from "../../db/warehouse.ts";
 import { baseFrom, type CatalogAsset, getCatalog, putCatalog, readCatalogEntry } from "../../history/catalog.ts";
+import { fillMirror } from "../../history/lake-mirror.ts";
 import { acquire, release } from "../../history/leases.ts";
 import { logPath, openLog } from "../../history/logs.ts";
 import { reconcile } from "../../history/reconcile.ts";
@@ -172,6 +173,8 @@ export async function openSession(ctx: Ctx, label: string): Promise<Session> {
     });
     const rec = await reconcile({ db: runs, warehouse });
     for (const dir of rec.stagingDirs) rmSync(dir, { recursive: true, force: true });
+    // A lake project: the entry a delete or restore starts from is the lake's, whichever machine wrote it.
+    await fillMirror(project, () => ctx.env, { writes: true, warehouse, required: true });
     return { project, runs, warehouse, ask: tty && !ctx.json, token: dispatchOf(ctx)?.confirmToken, problems: rec.problems };
   } catch (e) {
     runs.close();

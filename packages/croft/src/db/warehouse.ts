@@ -81,6 +81,8 @@ export interface WarehouseOptions {
   /** The project's lake (db/lake.ts lakeConnection): the warehouse is a DuckLake, and `path` only names it (nothing is opened there).
    *  `mode: "read_write"` attaches with the writer's login and key, `"read_only"` with the read-only ones, read-only. */
   lake?: LakeConnection;
+  /** A lake only: how many times a failed attach is tried again. Default LAKE_RETRY.connection; history/lake-mirror.ts gives none. */
+  connectRetries?: number;
   /** Tests only: runs right after a lake write's COMMIT returned, and may throw what a connection that dropped at that moment would
    *  (the commit landed and its answer did not), which is the one case of an unknown outcome a test cannot otherwise make happen. */
   afterLakeCommit?: () => void | Promise<void>;
@@ -583,7 +585,7 @@ export class DuckWarehouse implements Warehouse {
             details: { database: this.lake!.label, notCreated: true },
           });
         }
-        if (details && typeof details.duckdb === "string" && isConnectionError(details.duckdb) && attempt < LAKE_RETRY.connection) {
+        if (details && typeof details.duckdb === "string" && isConnectionError(details.duckdb) && attempt < (this.o.connectRetries ?? LAKE_RETRY.connection)) {
           await sleep(lakeBackoffMs(attempt));
           if (signal?.aborted) throw waitAborted(signal);
           // The instance another lease opened since, or a new one (one open at a time).

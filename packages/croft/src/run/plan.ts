@@ -66,7 +66,7 @@ import { existsSync, readFileSync } from "node:fs";
 import { dirname, isAbsolute, join, resolve } from "node:path";
 import { CroftError, problem } from "../core/errors.ts";
 import type { Check, CursorType, Fix, Hold, Incremental, Problem, Reason, WriteMode } from "../core/types.ts";
-import { allCatalog, type CatalogAsset } from "../history/catalog.ts";
+import { allCatalog, type CatalogAsset, cursorState } from "../history/catalog.ts";
 import { RUNS_DB_FILE, RunsDb } from "../history/runs-db.ts";
 import { behaviorChange, type BehaviorChange } from "../load/config-change.ts";
 import { isReservedColumn, safeType } from "../load/evolve.ts";
@@ -318,7 +318,10 @@ function mirrorOf(root: string): CatalogAsset[] {
 /** Saved cursor types by asset (CURSOR_TYPE_MISMATCH at load time). */
 export function cursorTypesOf(catalog: readonly CatalogAsset[]): Record<string, CursorType> {
   const out: Record<string, CursorType> = {};
-  for (const c of catalog) if (c.cursor?.type) out[c.asset] = c.cursor.type;
+  for (const c of catalog) {
+    const type = cursorState(c)?.type;
+    if (type) out[c.asset] = type;
+  }
   return out;
 }
 
@@ -958,7 +961,8 @@ export function pendingBehavior(a: BehaviorSide, entry: CatalogAsset | null): Pe
   const stored: Incremental = entry.cursor ? { kind: "cursor", field: entry.cursor.field, lookbackMs: 0 }
     : a.kind === "file" && a.incremental.kind !== "cursor" ? a.incremental : { kind: "none" };
   const change = behaviorChange(
-    { kind: entry.kind, write: entry.write, key: entry.key, behaviorHash: behaviorHash(entry.write, entry.key, stored) },
+    // The lake's own hash, where the entry was filled from it: it covers the cursor field, which such an entry may lack.
+    { kind: entry.kind, write: entry.write, key: entry.key, behaviorHash: entry.lake?.behaviorHash ?? behaviorHash(entry.write, entry.key, stored) },
     { write: a.write, key: a.key, behaviorHash: a.behaviorHash, hashWith: (w, k) => behaviorHash(w, k, a.incremental) },
   );
   if (!change) return null;

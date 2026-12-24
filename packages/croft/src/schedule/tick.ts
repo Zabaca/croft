@@ -30,12 +30,16 @@ import { currentIdentity, type ProcessIdentity, recordAlive } from "../core/proc
 import type { Problem, Warehouse } from "../core/types.ts";
 import { intentDir } from "../db/intent.ts";
 import type { DuckWarehouse } from "../db/warehouse.ts";
+import { fillMirror, readWithin, type MirrorFill } from "../history/lake-mirror.ts";
 import { newRunId, RunsDb } from "../history/runs-db.ts";
+import { ProjectEnv } from "../project/env.ts";
+import { lakeSecretNames } from "../project/lake-config.ts";
 import { type Project, warehouseExists } from "../project/root.ts";
 import { CONFIRM_GRANT_ENV } from "../safety/confirm.ts";
 import {
   type Alive, clockWords, dueWork, type FactsResolver, FAILED_STARTS_SETTING, type FailedStart, type FireTimes, RETRY_BACKOFF_MS,
   SPAWNED_SETTING, type SpawnedRun,
+  secretsCommandUnapproved,
 } from "./due.ts";
 import { notifyScheduledFailure, type ScheduledFailure } from "./notify.ts";
 import type { TickResult } from "./os.ts";
@@ -100,6 +104,9 @@ export interface TickOutcome {
   problems: Problem[];
 }
 
+/** How old a lake project's copy may get before a tick with nothing to start reads the lake anyway. */
+export const LAKE_TICK_EVERY_MS = 60 * 60_000;
+
 /** One project tick (see the top of this file). Throws only for problems before it could start (runs.sqlite). */
 export async function projectTick(i: TickInput): Promise<TickOutcome> {
   const t0 = performance.now();
@@ -123,9 +130,19 @@ export async function projectTick(i: TickInput): Promise<TickOutcome> {
       runs.heartbeat(heartbeatAt);
       const notify = i.notify ?? notifyScheduledFailure;
       const problems: Problem[] = [...await reconcileTick(project, runs, notify)];
-      const work = await dueWork({
+      const look = () => dueWork({
         project, runs, now, store: true, alive, ...(i.resolve ? { resolve: i.resolve } : {}), ...(i.fires ? { fires: i.fires } : {}),
       });
+      let work = await look();
+      // A lake project: what another machine loaded makes a transform stale here too, and what it built need not be
+      // built again. The lake is asked when there is something to start, and otherwise once an hour where there is a
+      // transform that could have become stale: not at every tick, so a catalog that sleeps while idle can.
+      if (project.config.lake
+        && (work.groups.length > 0 || (work.views.some((v) => v.kind !== "ingest") && !readWithin(stateDir, LAKE_TICK_EVERY_MS)))) {
+        const memory = await fillUnattended(project, runs, i.env);
+        if (memory.problem) problems.push(memory.problem);
+        if (memory.filled) work = await look();
+      }
       problems.push(...work.problems);
       // The runs earlier ticks started that ended: the fires they did not attempt stay due, and a run whose child
       // never recorded it is notified here (nothing else knows of it).
@@ -219,6 +236,23 @@ async function startLakeMaintenance(project: Project, runs: RunsDb, now: Date, s
     }).problem);
     return false;
   }
+}
+
+/**
+ * A lake project's mirror filled for what runs with nobody at the command: the tick, and croft serve's GET /status
+ * (D212). The same rule holds as for a scheduled asset (due.ts secretsCommandUnapproved): croft.json's secretsFrom
+ * command is not run for it until a person has run an asset with it, so without the secrets the mirror stays as it is.
+ */
+export async function fillUnattended(project: Project, runs: Pick<RunsDb, "approvedSecretsCommand"> | null,
+  processEnv: Record<string, string | undefined>): Promise<MirrorFill> {
+  const lake = project.config.lake;
+  if (!lake) return { filled: false };
+  const env = () => ProjectEnv.load(project.root, processEnv, { settings: processEnv });
+  if (secretsCommandUnapproved(project, runs)) {
+    const set = env();
+    if (!lakeSecretNames(lake).every((name) => set.lookup(name))) return { filled: false };
+  }
+  return fillMirror(project, env, { writes: true });
 }
 
 /** A scheduled run that never recorded itself failed as a crashed one does: the notification says which assets it

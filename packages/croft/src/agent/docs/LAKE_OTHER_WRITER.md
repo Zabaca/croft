@@ -5,8 +5,9 @@ lake, and `croft doctor` found that another machine has written since this machi
 machine's last write, found that one had written in between): details.machine and details.host name it, details.at
 says when it wrote by its own clock, details.run the run. The order is the lake's own (a counter in each record), not
 the machines' clocks, so a machine whose clock is behind is still seen. Two machines writing the same lake are not
-supported: they would not know of each other's runs, and the second one's history, schedule and crash recovery are
-its own.
+supported: each takes its lock and its leases on itself alone, so neither sees a run the other has in progress, and
+run history, schedule and crash recovery are each machine's own. (What is already built they do share: every machine
+reads it from the lake.)
 
 This is a warning, not an error. Reading is not affected, and nothing was changed.
 

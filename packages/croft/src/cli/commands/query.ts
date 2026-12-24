@@ -36,6 +36,7 @@ import { openWarehouse } from "../../db/warehouse.ts";
 import type { ColumnInfo } from "../../db/values.ts";
 import { renderValue, resultColumns } from "../../db/values.ts";
 import { allCatalog, type CatalogAsset } from "../../history/catalog.ts";
+import { fillMirror } from "../../history/lake-mirror.ts";
 import { type Project, warehouseExists } from "../../project/root.ts";
 import { didYouMean } from "../../project/suggest.ts";
 import { mapQueryError } from "../../read/select.ts";
@@ -379,6 +380,8 @@ async function notInWarehouse(e: unknown, o: { ctx: Ctx; project: Project; confi
   const label = project.databaseLabel;
   const names = o.configs.map((c) => c.name);
   const asset = names.find((n) => n === table.toLowerCase());
+  // A lake project: whether croft built it, on whichever machine, is in the lake's record.
+  await fillMirror(project, () => o.ctx.env);
   const db = openRunsDb(project.paths.stateDir);
   try {
     const catalog = db ? allCatalog(db) : [];

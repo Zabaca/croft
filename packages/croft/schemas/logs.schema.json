@@ -68,6 +68,9 @@
             "after": {
               "$ref": "#/$defs/AfterLog"
             },
+            "note": {
+              "type": "string"
+            },
             "redactedValues": {
               "const": true
             }
@@ -117,6 +120,9 @@
             },
             "limit": {
               "type": "number"
+            },
+            "note": {
+              "type": "string"
             },
             "redactedValues": {
               "const": true

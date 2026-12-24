@@ -2,7 +2,7 @@
 // §8 "Backfills"): what a run would do and why, without running anything.
 //
 // It plans exactly as the run does (run/plan.ts, the runner's checkRunFlags), then adds what the run line
-// shows, from runs.sqlite alone. It never opens the warehouse, so it never waits on a run that is writing:
+// shows, from runs.sqlite alone. It takes no warehouse lock, so it never waits on a run that is writing:
 //
 //   windows         a cursor ingest's `since`: the saved cursor in the catalog mirror minus the lookback, or
 //                   --from converted to the cursor's type, echoed as an instant with the project offset
@@ -36,12 +36,17 @@
 //
 // Nothing is created: without runs.sqlite the project has never run, and everything is "never built". A dry
 // run never issues a confirmation token.
+//
+// A lake project reads what the lake records first (history/lake-mirror.ts, D212), and a dry run that cannot says
+// it cannot tell (LAKE_UNREAD).
 import { existsSync } from "node:fs";
 import { join } from "node:path";
 import { CroftError } from "../core/errors.ts";
 import { formatInstant, now as clockNow, parseInstant } from "../core/time.ts";
 import type { CursorType, DryRunConfirmation, DryRunData, DryRunStep, DryRunWindow, Impact, Problem } from "../core/types.ts";
-import { allCatalog, type CatalogAsset } from "../history/catalog.ts";
+import { allCatalog, type CatalogAsset, cursorState } from "../history/catalog.ts";
+import { fillMirror } from "../history/lake-mirror.ts";
+import { ProjectEnv } from "../project/env.ts";
 import { listLeases } from "../history/leases.ts";
 import { RUNS_DB_FILE, RunsDb } from "../history/runs-db.ts";
 import { changeCommand } from "../load/config-change.ts";
@@ -73,6 +78,8 @@ export interface DryRunInput {
   /** The clock --from's relative values and `today` are read with (CROFT_NOW). */
   now?: Date;
   importTimeoutMs?: number;
+  /** The project's secrets, for a lake's login. Default: loaded from the project. */
+  env?: ProjectEnv;
 }
 
 export interface Next { command: string; reason: string }
@@ -123,11 +130,23 @@ function readHistory(project: Project, now: Date): History {
   }
 }
 
+/** LAKE_UNREAD for a dry run: an empty or old mirror would answer "nothing to do", or "build everything", and be
+ *  wrong. */
+function cannotTell(why: Problem): CroftError {
+  return new CroftError("LAKE_UNREAD", {
+    message: `croft cannot tell what a run would do: ${why.message}`, hint: why.hint ?? "fix what stops the lake being read, then run this again",
+    ...(why.fix ? { fix: why.fix } : {}), retryable: why.retryable === true, details: { cause: why.code },
+  });
+}
+
 /** Plan the run as `croft run` would, and describe it. Throws what the run would refuse with before it starts
  *  (USAGE_ERROR, BACKFILL_UNSUPPORTED, BACKFILL_WOULD_DUPLICATE, CURSOR_TYPE_MISMATCH for an asset named exactly). */
 export async function dryRun(i: DryRunInput): Promise<DryRunOutcome> {
   const { project } = i;
   const now = i.now ?? clockNow();
+  // A lake project: what any machine built, before the mirror is read. Without it, what a run would do cannot be told.
+  const memory = await fillMirror(project, () => i.env ?? ProjectEnv.load(project.root));
+  if (project.config.lake && !memory.filled) throw cannotTell(memory.problem!);
   const history = readHistory(project, now);
   const entries = new Map(history.catalog.map((c) => [c.asset, c]));
   const planned = await planRun({
@@ -262,8 +281,8 @@ export async function dryRun(i: DryRunInput): Promise<DryRunOutcome> {
 export function windowOf(step: PlannedStep, entry: CatalogAsset | null, o: { timezone: string; now: Date; from?: string }): DryRunWindow | null {
   const inc = step.incremental;
   if (inc.kind !== "cursor") return null;
-  const saved = entry?.cursor?.value ?? null;
-  const savedType = entry?.cursor?.type ?? null;
+  const saved = cursorState(entry)?.value ?? null;
+  const savedType = cursorState(entry)?.type ?? null;
   if (o.from !== undefined) {
     const since = fromSince(step, o.from, { value: saved, type: savedType }, { timezone: o.timezone, now: o.now });
     if (since.value === undefined) return null;
@@ -431,7 +450,9 @@ export function pendingEstimate(step: PlannedStep, entry: CatalogAsset | null,
       continue;
     }
     if (!e.lastLoadedAt || !later(e.lastLoadedAt, seen.seenLoadedAt)) continue;
-    const written = (c.history.writes.get(input) ?? []).filter((w) => later(w.finishedAt, seen.seenLoadedAt!)).reduce((n, w) => n + w.rows, 0);
+    // The lake's own record of the writes not yet processed, whichever machine made them; else this machine's history.
+    const writes = e.lake?.writes?.map((w) => ({ finishedAt: w.at, rows: w.rows })) ?? c.history.writes.get(input) ?? [];
+    const written = writes.filter((w) => later(w.finishedAt, seen.seenLoadedAt!)).reduce((n, w) => n + w.rows, 0);
     total += Math.min(e.rows, Math.max(1, written));
   }
   return { rows: total, unknown };

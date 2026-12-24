@@ -18,6 +18,7 @@
 // read it, the last heartbeat and whether it is stale (SCHEDULER_STALE, with the diagnosis), holds that need a
 // human (SCHEDULE_HELD), and fire times in words. doctor imports it, so it must never import DuckDB or asset code:
 // the scheduler's view of the assets is imported only when it is asked for.
+import { fillMirror } from "../../history/lake-mirror.ts";
 import { spawnSync } from "node:child_process";
 import { existsSync, realpathSync } from "node:fs";
 import { userInfo } from "node:os";
@@ -908,9 +909,11 @@ async function status(e: Invocation): Promise<CommandResult<ScheduleData>> {
   const rec = readScheduling(stateDir, now);
   const serve = serveOf(stateDir);
   const job = rec.state !== "off" && rec.via === "os-job" ? inspected(e) : null;
+  // A lake project: which transforms are stale is what the lake records, whichever machine wrote it.
+  const memory = await fillMirror(project, () => e.ctx.env);
   const views = await (e.deps.scheduleView ?? defaultScheduleView)({ root: project.root, now });
   const assets = views.map((v) => assetOf(v, tz));
-  const problems: Problem[] = [];
+  const problems: Problem[] = memory.problem ? [memory.problem] : [];
   const next: Next[] = [];
   if (rec.stale) {
     problems.push(staleProblem(rec, {

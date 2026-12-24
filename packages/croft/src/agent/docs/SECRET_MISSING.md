@@ -5,8 +5,8 @@ takes the values from the shell environment, then the project's .env, then, when
 secretsFrom command prints (croft docs secrets). SECRET_MISSING means one of two things:
 - the name is declared, but no value is set: croft validate and croft doctor warn; a run of the asset fails when
   its code asks for the value, and nothing is written for it. With a secretsFrom command, croft validate and
-  croft doctor do not run it and do not warn; a run, or croft secrets, runs it, and the message says it did not
-  print the name;
+  croft doctor do not run it for an asset's secret and do not warn (a lake project's own logins and keys are read with
+  it, croft docs secrets); a run, or croft secrets, runs it, and the message says it did not print the name;
 - the code called ctx.secret("NAME") for a name its secrets list does not declare: only declared names can be read.
 
 What to do:

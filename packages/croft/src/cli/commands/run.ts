@@ -30,16 +30,15 @@ import { CroftError, isCode } from "../../core/errors.ts";
 import type { DryRunData, Problem, StepResult } from "../../core/types.ts";
 import { logDir } from "../../history/logs.ts";
 import { allCatalog } from "../../history/catalog.ts";
+import type { ProjectEnv } from "../../project/env.ts";
 import { isRunId, RunsDb } from "../../history/runs-db.ts";
 import { discoverAssets } from "../../project/discover.ts";
 import type { Project } from "../../project/root.ts";
 import { CONFIRM_GRANT_ENV, Confirmations, grantDetached, redeemGrant } from "../../safety/confirm.ts";
-import { DEFAULT_FOLLOW_MS, followRun, parseWait, pickRunId, spawnDetachedRun, writeNotStarted } from "../../run/detach.ts";
+import { DEFAULT_FOLLOW_MS, followRun, parseWait, pickRunId, spawnDetachedRun } from "../../run/detach.ts";
 import { dryRun, formatDryRun, refuseToken } from "../../run/dry-run.ts";
-import { croftError } from "../../run/ingest.ts";
 import { cursorTypesOf, loadErrors, type PlannedStep, planRun, readMirror, type RunPlan } from "../../run/plan.ts";
-import { redactValue } from "../../run/redact.ts";
-import { checkRunFlags, executeRun, jsonSafe, lockWaitText, type RunData, type RunEvent, type RunSummary } from "../../run/runner.ts";
+import { checkRunFlags, executeRun, lockWaitText, type RunData, type RunEvent, type RunSummary } from "../../run/runner.ts";
 import { type AssetFacts, duePlanning, dueWork, FACTS_SETTING, readPlanWaits } from "../../schedule/due.ts";
 import type { CommandImpl, CommandResult, Ctx } from "../command.ts";
 import { dispatchOf } from "../main.ts";
@@ -97,7 +96,7 @@ export function toResult(s: RunSummary): CommandResult<RunData> {
 interface PlanFlags { selectors: readonly string[]; only: boolean; upstream: boolean; from?: string; rebuild?: boolean; due?: { now: Date } }
 
 /** The run's plan, from the catalog mirror in runs.sqlite (never the warehouse). A run by hand holds what is inside
- *  a known wait (D105). */
+ *  a known wait (D105). In a lake project the mirror must have been filled first (runner.ts, D212). */
 async function planFor(project: Project, f: PlanFlags, now: Date): Promise<RunPlan> {
   if (f.due) return duePlan(project, f.selectors, f.due.now);
   const catalog = readMirror(project.paths.stateDir);
@@ -235,7 +234,7 @@ export const run: CommandImpl<RunData | DryRunData> = {
     if (v["dry-run"] === true) {
       // Always in this process: it reads runs.sqlite and the asset files, and never waits.
       if (dispatchOf(ctx)?.confirmToken !== undefined) refuseToken();
-      const out = await dryRun({ project, ...flags, allowShrink, now: ctx.now() });
+      const out = await dryRun({ project, ...flags, allowShrink, now: ctx.now(), env: ctx.env });
       return { data: out.data, problems: out.problems, next: out.next, exit: out.exit, ok: out.exit === 0 };
     }
     const runIdFlag = str(v["run-id"]);
@@ -275,10 +274,14 @@ export const run: CommandImpl<RunData | DryRunData> = {
 
     let planned: RunPlan | undefined;
     if (!foreground) {
-      // Report usage problems here, at once, rather than from a child nobody is watching.
-      const plan = planned = await planFor(project, flags, ctx.now());
-      checkRunFlags(plan, { selectors, ...(from !== undefined ? { from } : {}), allowShrink, rebuild, ...(confirmToken !== undefined ? { confirmToken } : {}) });
-      const willRun = plan.steps.some((s) => s.action !== "skip" && !s.hold && loadErrors(s).length === 0);
+      // Report usage problems here, at once, rather than from a child nobody is watching. A lake project's plan
+      // needs the lake read first, which only the run does (D212): its child is always started, and says both.
+      let willRun = true;
+      if (!project.config.lake) {
+        const plan = planned = await planFor(project, flags, ctx.now());
+        checkRunFlags(plan, { selectors, ...(from !== undefined ? { from } : {}), allowShrink, rebuild, ...(confirmToken !== undefined ? { confirmToken } : {}) });
+        willRun = plan.steps.some((s) => s.action !== "skip" && !s.hold && loadErrors(s).length === 0);
+      }
       if (willRun) {
         const runId = pickRunId(project.timezone, ctx.now());
         const childArgs = args.filter((a) => a !== "--events");
@@ -299,20 +302,14 @@ export const run: CommandImpl<RunData | DryRunData> = {
       }
     }
 
-    // Nothing to detach for: the plan above runs here. A detached child plans again (the files may have changed
-    // meanwhile); its refusal before the run exists is recorded for the parent and `croft wait`, as the engine
-    // records its own.
-    let plan: RunPlan;
-    try {
-      plan = planned ?? await planFor(project, flags, ctx.now());
-    } catch (e) {
-      if (detachedChild && runIdFlag !== undefined) {
-        const err = croftError(e) ?? new CroftError("INTERNAL_ERROR", { message: String(e), hint: "report this croft bug" });
-        writeNotStarted(project.paths.stateDir, runIdFlag, redactValue(jsonSafe(err.problem), ctx.env));
-      }
-      throw e;
-    }
-    const kinds = new Map(plan.steps.map((s) => [s.asset, s.kind]));
+    // Nothing to detach for: the run happens here. A detached child plans again (the files may have changed
+    // meanwhile); its refusal before the run exists is recorded for the parent and `croft wait` by the engine.
+    const kinds = new Map<string, PlannedStep["kind"]>();
+    const planner = async (): Promise<RunPlan> => {
+      const plan = planned ?? await planFor(project, flags, ctx.now());
+      for (const s of plan.steps) kinds.set(s.asset, s.kind);
+      return plan;
+    };
 
     const ac = new AbortController();
     let signals = 0;
@@ -331,7 +328,7 @@ export const run: CommandImpl<RunData | DryRunData> = {
       const delays = retryDelays(ctx.processEnv);
       const out = await executeRun({
         project, env: ctx.env, selectors, argv, trigger: due ? "schedule" : unattended ? "unattended" : confirmToken !== undefined ? "confirm" : "manual",
-        human: !due && !unattended, interactive, plan, ...(unattended ? { unattended: true } : {}),
+        human: !due && !unattended, interactive, planner, ...(unattended ? { unattended: true } : {}),
         ...(runIdFlag ? { runId: runIdFlag } : {}), ...(from !== undefined ? { from } : {}), allowShrink, ...(rebuild ? { rebuild } : {}),
         ...(confirmToken !== undefined ? { confirmToken } : {}),
         ...(interactive && !ctx.json ? { prompt: askYesNo } : {}),

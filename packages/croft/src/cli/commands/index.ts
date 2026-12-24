@@ -42,7 +42,7 @@ const run = lazyCommand({
   summary: "update assets and the stale transforms downstream (off a terminal the run detaches; croft wait follows it)",
   usage: "croft run [selector…] [--dry-run] [--only] [--upstream] [--rebuild] [--from <date|ISO|-90d>] [--allow-shrink] [--foreground] [--follow 100s] [--no-wait] [--events] [--unattended [--job <name>] [--no-after]]",
   options: {
-    "dry-run": { type: "boolean", description: "show what would run and why (windows, confirmations) without running; reads only runs.sqlite and never waits" },
+    "dry-run": { type: "boolean", description: "show what would run and why (windows, confirmations) without running; reads runs.sqlite (after the lake, in a lake project) and never waits on a run" },
     rebuild: { type: "boolean", description: "build the named assets from scratch (an ingest refetches; its table goes to the trash first, after confirmation)" },
     only: { type: "boolean", description: "run only the named assets, not the stale assets downstream of them" },
     upstream: { type: "boolean", description: "also refresh the stale assets the named ones read, first" },

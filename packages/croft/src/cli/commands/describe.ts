@@ -34,7 +34,8 @@ import type { AssetKind, CursorType, Incremental, LockHolder, OnceColumn, Proble
 import { lakeOption } from "../../db/lake.ts";
 import { hasState } from "../../db/state.ts";
 import { type DuckWarehouse, type LeaseSql, openWarehouse } from "../../db/warehouse.ts";
-import { type CatalogAsset, readInputsSeen } from "../../history/catalog.ts";
+import { type CatalogAsset, cursorState, readInputsSeen } from "../../history/catalog.ts";
+import { fillMirror } from "../../history/lake-mirror.ts";
 import type { StepRecord } from "../../history/runs-db.ts";
 import { RESERVED } from "../../load/contract.ts";
 import { quoteIdent } from "../../load/evolve.ts";
@@ -259,13 +260,14 @@ export function behaviorOf(c: AssetConfig | null, cat: CatalogAsset | null): Beh
   const key = c?.key.length ? c.key : cat?.key ?? [];
   const write = cat?.write ?? (c ? inferWrite(c) : null);
   const inc = c?.incremental ?? (cat?.cursor ? { kind: "cursor" as const, field: cat.cursor.field, lookbackMs: 0, ...(cat.cursor.unit ? { unit: cat.cursor.unit } : {}) } : { kind: "none" as const });
+  const saved = cursorState(cat);
   const lookback = inc.kind === "cursor" && inc.lookbackMs > 0 ? durationWords(inc.lookbackMs) : null;
   const incremental: Behavior["incremental"] = inc.kind === "none" ? null : {
     kind: inc.kind,
     field: inc.kind === "cursor" ? inc.field : null,
-    cursorValue: cat?.cursor?.value ?? null,
-    cursorType: cat?.cursor?.type ?? null,
-    unit: inc.kind === "cursor" ? inc.unit ?? cat?.cursor?.unit ?? null : null,
+    cursorValue: saved?.value ?? null,
+    cursorType: saved?.type ?? null,
+    unit: inc.kind === "cursor" ? inc.unit ?? saved?.unit ?? null : null,
     lookback,
   };
   if (cat?.behavior) return { words: cat.behavior, write, key, incremental };
@@ -667,6 +669,8 @@ export const describe: CommandImpl<DescribeData> = {
     const tz = project.timezone;
     const discovery = await discoverAssets(project.root, { assetsDir: project.paths.assetsDir });
     const found = discovery.assets.find((a) => a.name === name) ?? null;
+    // A lake project: the mirror says what any machine built, for what is shown from it and for renamed files.
+    const memory = await fillMirror(project, () => ctx.env, project.config.lake ? { warehouse: readOnlyWarehouse(ctx, project) } : {});
     const runs = openRunsDb(project.paths.stateDir);
     let catalog: CatalogAsset | null = null;
     let catalogAll: CatalogAsset[] = [];
@@ -714,7 +718,7 @@ export const describe: CommandImpl<DescribeData> = {
     const configs = await declareProjectSecrets(ctx, project,
       resolved ? resolved.assets.map(configOf) : await loadConfigs(project, discovery.assets, { importTimeoutMs: 5000 }));
     const config = configs.find((c) => c.name === name) ?? null;
-    const problems = [...(config ? config.problems : []), ...resolution.problems];
+    const problems = [...(memory.problem ? [memory.problem] : []), ...(config ? config.problems : []), ...resolution.problems];
     const reads = readsOf(resolved, catalogAll);
     const inputs = config?.loaded ? config.inputs : catalog?.reads ?? [];
     const lookups = new Set(lookupsOf(resolved?.assets.find((a) => a.name === name)));
@@ -722,18 +726,22 @@ export const describe: CommandImpl<DescribeData> = {
     let wh: WarehouseAsset | null = null;
     let source: DescribeData["source"] = "none";
     const next: { command: string; reason: string }[] = [];
-    try {
-      const once = onceColumnsOf(resolved?.assets.find((a) => a.name === name));
-      wh = await readOnlyWarehouse(ctx, project).read((db) => readWarehouseAsset(db, name, { samples: 3, inputs, lookups: [...lookups], ...(once ? { once } : {}) }),
-        { purpose: `describe ${name}`, waitMs: DESCRIBE_TIMING.busyWaitMs });
-      source = "warehouse";
-    } catch (e) {
-      if (isBusy(e)) {
-        const holder = e.problem.details?.holder as LockHolder | undefined;
-        ctx.render.progress(`the warehouse is busy${holder ? ` (${holderText(holder)})` : ""}; showing the catalog copy without samples`);
-        next.push({ command: `croft describe ${name}`, reason: "again when the run has finished, for samples and recent writes" });
-        source = catalog ? "catalog" : "none";
-      } else if (!(e instanceof CroftError && e.code === "DB_NOT_FOUND")) throw e;
+    // A lake that could not be read is not tried again: the mirror is what there is.
+    if (project.config.lake && !memory.filled) source = catalog ? "catalog" : "none";
+    else {
+      try {
+        const once = onceColumnsOf(resolved?.assets.find((a) => a.name === name));
+        wh = await readOnlyWarehouse(ctx, project).read((db) => readWarehouseAsset(db, name, { samples: 3, inputs, lookups: [...lookups], ...(once ? { once } : {}) }),
+          { purpose: `describe ${name}`, waitMs: DESCRIBE_TIMING.busyWaitMs });
+        source = "warehouse";
+      } catch (e) {
+        if (isBusy(e)) {
+          const holder = e.problem.details?.holder as LockHolder | undefined;
+          ctx.render.progress(`the warehouse is busy${holder ? ` (${holderText(holder)})` : ""}; showing the catalog copy without samples`);
+          next.push({ command: `croft describe ${name}`, reason: "again when the run has finished, for samples and recent writes" });
+          source = catalog ? "catalog" : "none";
+        } else if (!(e instanceof CroftError && e.code === "DB_NOT_FOUND")) throw e;
+      }
     }
     // Known from the file, the mirror, or (with neither, e.g. runs.sqlite deleted) the warehouse's own state.
     if (!found && !catalog && !wh?.state && !wh?.tableExists) throw unknown();
@@ -814,7 +822,8 @@ export const describe: CommandImpl<DescribeData> = {
     return { data, problems, next };
   },
   human(result, ctx) {
-    return formatDescribe(result.data, ctx.project.timezone, ctx.render.style.bold, ctx.now());
+    const unread = result.problems.some((p) => p.details?.unread === true);
+    return formatDescribe(result.data, ctx.project.timezone, ctx.render.style.bold, ctx.now(), unread);
   },
 };
 
@@ -913,7 +922,7 @@ function scheduleText(s: DescribeSchedule, tz: string, now: Date): string {
   return parts.join(" · ");
 }
 
-export function formatDescribe(d: DescribeData, tz: string, bold: (s: string) => string = (s) => s, now: Date = new Date()): string {
+export function formatDescribe(d: DescribeData, tz: string, bold: (s: string) => string = (s) => s, now: Date = new Date(), unread = false): string {
   const label = (s: string) => bold(s.padEnd(10));
   const lines = [[d.asset, d.kind ?? "unknown kind", d.file ?? "(no asset file)", nextWords(d.next, tz, now)].join(" · ")];
   if (d.description) lines.push(`${label("About")} ${d.description}`);
@@ -924,11 +933,11 @@ export function formatDescribe(d: DescribeData, tz: string, bold: (s: string) =>
   if (d.reads.length) lines.push(`${label("Reads")} ${d.reads.join(", ")}`);
   if (d.readBy.length) lines.push(`${label("Read by")} ${d.readBy.join(", ")}`);
   if (d.rows === null && d.columns.length === 0) {
-    lines.push(`${label("Table")} not built yet`);
+    lines.push(`${label("Table")} ${unread ? "unknown: the lake was not read" : "not built yet"}`);
   } else {
     const w = d.recentWrites[0];
     const last = w ? ` · last write ${w.at} (+${formatCount(w.added ?? 0)} added, ${formatCount(w.updated ?? 0)} updated)` : "";
-    const from = d.source === "catalog" ? ` · from the catalog${d.catalogRefreshedAt ? ` of ${d.catalogRefreshedAt}` : ""} (warehouse busy)` : "";
+    const from = d.source === "catalog" ? ` · from the catalog${d.catalogRefreshedAt ? ` of ${d.catalogRefreshedAt}` : ""} (${unread ? "the lake was not read" : "warehouse busy"})` : "";
     lines.push(`${label("Table")} ${d.rows === null ? "?" : formatCount(d.rows)} rows · ${d.columns.filter((c) => c.name !== "_loaded_at").length} columns${last}${from}`);
     if (d.columns.length) lines.push(`${label("Columns")} ${columnsText(d.columns)}`);
   }

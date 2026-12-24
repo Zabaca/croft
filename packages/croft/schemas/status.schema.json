@@ -585,7 +585,10 @@
       "type": "object",
       "properties": {
         "runId": {
-          "type": "string"
+          "type": [
+            "null",
+            "string"
+          ]
         },
         "at": {
           "type": "string"
@@ -598,6 +601,9 @@
             "null",
             "string"
           ]
+        },
+        "elsewhere": {
+          "const": true
         }
       },
       "required": [
@@ -1157,6 +1163,9 @@
             ],
             "additionalProperties": false
           }
+        },
+        "unread": {
+          "type": "boolean"
         }
       },
       "required": [
