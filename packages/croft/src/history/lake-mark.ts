@@ -8,7 +8,7 @@
 // version. Every write to a lake, `_croft`'s included, is a snapshot.
 import { readFileSync } from "node:fs";
 import { isIP } from "node:net";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { CroftError } from "../core/errors.ts";
 import { catalogTls } from "../db/catalog-tls.ts";
 import { CROFT_VERSION } from "../db/state.ts";
@@ -50,7 +50,7 @@ export async function probeLake(project: Project, env: ProjectEnv, access: "read
   const url = (mode: CatalogSslMode) => `postgres://${encodeURIComponent(login.user)}:${encodeURIComponent(password)}@${address}?sslmode=${mode}`;
   // Bun's client waits for ever with `prefer` on a server with no TLS, so what libpq does itself is done here.
   const modes: CatalogSslMode[] = tls.sslMode === "prefer" ? ["require", "disable"] : [tls.sslMode];
-  const answer = await ask({
+  const answer = await askLake({
     urls: modes.map(url), query: QUERY, timeoutMs,
     ...(tls.sslRootCert ? { tls: { ca: readFileSync(tls.sslRootCert, "utf8"), rejectUnauthorized: true, ...(isIP(host) ? {} : { serverName: host }) } } : {}),
   });
@@ -70,22 +70,31 @@ export async function probeLake(project: Project, env: ProjectEnv, access: "read
   };
 }
 
-/** Ask in a process of its own (lake-ask.ts says why). One that says nothing in time is killed: nothing answered. */
-async function ask(question: Ask): Promise<Answer> {
-  // In croft's own folder, so that no bunfig.toml of the project is read.
-  const child = Bun.spawn([process.execPath, "--no-env-file", join(import.meta.dir, "lake-ask.ts")], {
-    cwd: import.meta.dir, stdin: Buffer.from(JSON.stringify(question)), stdout: "pipe", stderr: "ignore",
-  });
+/**
+ * Ask in a process of its own (lake-ask.ts says why). One that says nothing in time is killed: nothing answered. One
+ * that cannot be started (Bun's binary or croft moved under a server that has run for days) or that says anything else
+ * gave no answer either, so the attach that follows reads the lake or says what is wrong.
+ */
+export async function askLake(question: Ask, bun = process.execPath, script = join(import.meta.dir, "lake-ask.ts")): Promise<Answer> {
+  // BUN_OPTIONS can preload a module that prints into what is read back here.
+  const { BUN_OPTIONS: _, ...env } = process.env;
   let killed = false;
-  const timer = setTimeout(() => {
-    killed = true;
-    child.kill("SIGKILL");
-  }, question.timeoutMs + START_MS);
+  let timer: ReturnType<typeof setTimeout> | undefined;
   try {
+    // In the script's own folder, so that no bunfig.toml of the project is read.
+    const child = Bun.spawn([bun, "--no-env-file", script], {
+      cwd: dirname(script), env, stdin: Buffer.from(JSON.stringify(question)), stdout: "pipe", stderr: "ignore",
+    });
+    timer = setTimeout(() => {
+      killed = true;
+      child.kill("SIGKILL");
+    }, question.timeoutMs + START_MS);
     const said = await new Response(child.stdout).text();
     await child.exited;
     if (said) return JSON.parse(said) as Answer;
     return { code: killed ? "ERR_POSTGRES_CONNECTION_TIMEOUT" : null };
+  } catch {
+    return { code: null };
   } finally {
     clearTimeout(timer);
   }
