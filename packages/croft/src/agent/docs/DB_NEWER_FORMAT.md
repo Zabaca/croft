@@ -17,3 +17,10 @@ the user to upgrade it there (bun add @zabaca/croft@latest in the project), then
 before a newer DuckDB first writes a warehouse (.croft/backups/), so going forward is safe; going back is not. To
 go back anyway, ask the user: croft doctor names the backup, and croft 0.3 also refuses runs.sqlite once croft 0.4
 has opened the project.
+
+croft 0.6 also refuses runs.sqlite once croft 0.7 has opened the project. That change only added columns, so going
+back to 0.6 needs one command, run in the project folder with nothing running croft there (ask the user first):
+
+  bun -e 'new (require("bun:sqlite").Database)(".croft/runs.sqlite").run("PRAGMA user_version = 4")'
+
+Name the runs.sqlite of the state folder croft.json sets, if it sets one.

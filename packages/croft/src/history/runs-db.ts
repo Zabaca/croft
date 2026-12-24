@@ -16,8 +16,8 @@ export const SECRETS_COMMAND_SETTING = "secrets.approvedCommand";
 export const BUSY_TIMEOUT_MS = 5000;
 
 // The v1 schema, exactly as in DESIGN.md §5. Later versions append a migration; never edit one
-// that has shipped. Each is idempotent (IF NOT EXISTS) so a half-applied upgrade can rerun.
-const MIGRATIONS: readonly string[] = [
+// that has shipped. Each is idempotent (IF NOT EXISTS, or it looks first) so a half-applied upgrade can rerun.
+const MIGRATIONS: readonly (string | ((db: Database) => void))[] = [
   `CREATE TABLE IF NOT EXISTS runs (id TEXT PRIMARY KEY, trigger TEXT, human INTEGER, argv TEXT, pid INTEGER,
      proc_start TEXT, boot_id TEXT, started_at TEXT, finished_at TEXT, status TEXT, summary TEXT);
    CREATE TABLE IF NOT EXISTS steps (run_id TEXT, asset TEXT, attempt INTEGER, status TEXT, reason TEXT,
@@ -45,22 +45,37 @@ const MIGRATIONS: readonly string[] = [
   // 4: the source each SQL code hash was made from, and by which DuckDB (run/engine-change.ts): an engine upgrade
   // changes every SQL code hash, and the source proves the asset itself did not change.
   `CREATE TABLE IF NOT EXISTS code_sources (code_hash TEXT PRIMARY KEY, source_hash TEXT, engine TEXT, recorded_at TEXT);`,
+  // 5: a lake's history (D216). `job`: the --job of an unattended run. `lake`: which revision of the run's record in the
+  // lake this row is; NULL, the lake does not have it as it stands; 'local', from before, left out. A confirmation's
+  // `lake` is 1 once the lake has it as it stands.
+  (db) => {
+    if ((db.query("PRAGMA table_info(runs)").all() as { name: string }[]).some((c) => c.name === "lake")) return;
+    db.exec(`ALTER TABLE runs ADD COLUMN job TEXT;
+      ALTER TABLE runs ADD COLUMN lake TEXT;
+      ALTER TABLE confirmations ADD COLUMN lake INTEGER;
+      UPDATE runs SET lake = 'local';
+      UPDATE confirmations SET lake = 1;`);
+  },
 ];
 export const SCHEMA_VERSION = MIGRATIONS.length;
 
-export type RunStatus = "running" | "succeeded" | "failed" | "crashed" | "interrupted";
+/** `after_pending` and `unrecorded` are what a lake's history says of a run whose end it was not told (D216): the after
+ *  command had not ended, or the machine stopped holding the lake without recording one. Neither is a good run. */
+export type RunStatus = "running" | "succeeded" | "failed" | "crashed" | "interrupted" | "after_pending" | "unrecorded";
 export type RunTrigger = "manual" | "schedule" | "confirm" | (string & {});
 /** StepResult statuses, plus the states a step passes through or ends in outside a normal finish. */
 export type StepStatus = "running" | "ok" | "failed" | "skipped" | "unchanged" | "interrupted" | "crashed";
 export type CatalogSource = "run" | "preview" | "pins";
 
 /** Step and run statuses that mean "look here with `logs --failed`". */
-export const FAILED_STATUSES = ["failed", "crashed", "interrupted"] as const;
+export const FAILED_STATUSES = ["failed", "crashed", "interrupted", "after_pending", "unrecorded"] as const;
 
 export interface RunRecord {
   id: string; trigger: RunTrigger; human: boolean; argv: string[];
   pid: number | null; procStart: string | null; bootId: string | null;
   startedAt: string; finishedAt: string | null; status: RunStatus; summary: unknown;
+  /** The --job of an unattended run. */
+  job?: string | null;
 }
 export interface StepRecord {
   runId: string; asset: string; attempt: number; status: StepStatus; reason: string | null;
@@ -72,6 +87,7 @@ export interface NewRun {
   id?: string;                       // a detached parent may pick the id and pass it to the child
   identity?: ProcessIdentity;        // defaults to this process: the one that will do the work
   timeZone?: string;                 // project zone, for the MMDD_HHMM part of a generated id
+  job?: string | null;
 }
 export interface NewStep { runId: string; asset: string; attempt: number; reason: string; codeHash?: string; logPath?: string }
 /** StepResult satisfies this, so the runner can pass its result straight through. */
@@ -105,7 +121,7 @@ export interface RunsDbOptions { now?: () => Date }
 
 interface RunRow { id: string; trigger: string; human: number; argv: string | null; pid: number | null;
   proc_start: string | null; boot_id: string | null; started_at: string; finished_at: string | null;
-  status: string; summary: string | null }
+  status: string; summary: string | null; job: string | null }
 interface StepRow { run_id: string; asset: string; attempt: number; status: string; reason: string | null;
   started_at: string; finished_at: string | null; rows_in: number | null; added: number | null;
   updated: number | null; error: string | null; code_hash: string | null; log_path: string | null }
@@ -169,6 +185,7 @@ function toRun(r: RunRow): RunRecord {
     id: r.id, trigger: r.trigger, human: r.human === 1, argv: (parseJson(r.argv) as string[] | null) ?? [],
     pid: r.pid, procStart: r.proc_start, bootId: r.boot_id, startedAt: r.started_at,
     finishedAt: r.finished_at, status: r.status as RunStatus, summary: parseJson(r.summary),
+    ...(r.job ? { job: r.job } : {}),
   };
 }
 
@@ -264,7 +281,11 @@ export class RunsDb {
           file: this.path,
         });
       }
-      for (let v = from; v < SCHEMA_VERSION; v++) this.sqlite.exec(MIGRATIONS[v]!);
+      for (let v = from; v < SCHEMA_VERSION; v++) {
+        const migration = MIGRATIONS[v]!;
+        if (typeof migration === "string") this.sqlite.exec(migration);
+        else migration(this.sqlite);
+      }
       this.sqlite.exec(`PRAGMA user_version = ${SCHEMA_VERSION}`);
     });
   }
@@ -274,8 +295,8 @@ export class RunsDb {
   createRun(r: NewRun): RunRecord {
     const who = r.identity ?? currentIdentity();
     const insert = this.sqlite.query(
-      `INSERT INTO runs (id, trigger, human, argv, pid, proc_start, boot_id, started_at, status)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'running')`,
+      `INSERT INTO runs (id, trigger, human, argv, pid, proc_start, boot_id, started_at, status, job)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'running', ?)`,
     );
     const startedAt = this.nowIso();
     // A generated id collides only if two runs start in the same minute with the same 4 random
@@ -283,7 +304,7 @@ export class RunsDb {
     for (let tries = 0; ; tries++) {
       const id = r.id ?? newRunId(this.now(), r.timeZone);
       try {
-        insert.run(id, r.trigger, r.human ? 1 : 0, JSON.stringify(r.argv), who.pid, who.procStart, who.bootId, startedAt);
+        insert.run(id, r.trigger, r.human ? 1 : 0, JSON.stringify(r.argv), who.pid, who.procStart, who.bootId, startedAt, r.job ?? null);
         return this.getRun(id)!;
       } catch (e) {
         if (!isConstraint(e)) throw e;
@@ -309,7 +330,8 @@ export class RunsDb {
 
   /** An ended run's status and result again: what followed it belongs to it (an unattended run's after command, D213). */
   amendRun(id: string, status: Exclude<RunStatus, "running">, summary: unknown): void {
-    this.sqlite.query("UPDATE runs SET status = ?, summary = ? WHERE id = ? AND status <> 'running'").run(status, JSON.stringify(summary), id);
+    this.sqlite.query("UPDATE runs SET status = ?, summary = ?, lake = CASE WHEN lake = 'local' THEN lake END WHERE id = ? AND status <> 'running'")
+      .run(status, JSON.stringify(summary), id);
   }
 
   /** A running run's latest progress as its summary ({progress}), for status and context; finishRun replaces
@@ -428,8 +450,10 @@ export class RunsDb {
   /** Records what reconcile() found for a dangling step (danglingSteps). Only a step still dangling changes, so
    *  two reconciles cannot both settle it, and a late finishStep cannot overwrite what it found. */
   settleStep(runId: string, asset: string, attempt: number, f: StepFinish): boolean {
-    return this.endStep(`${dangling("")} AND EXISTS (SELECT 1 FROM runs r WHERE r.id = steps.run_id AND r.status <> 'running')`,
+    const settled = this.endStep(`${dangling("")} AND EXISTS (SELECT 1 FROM runs r WHERE r.id = steps.run_id AND r.status <> 'running')`,
       runId, asset, attempt, f);
+    if (settled) this.sqlite.query("UPDATE runs SET lake = NULL WHERE id = ? AND lake <> 'local'").run(runId);
+    return settled;
   }
 
   private endStep(when: string, runId: string, asset: string, attempt: number, f: StepFinish): boolean {
@@ -721,6 +745,73 @@ export class RunsDb {
   recordRequest(host: string, who: { runId: string; asset: string }, forget: string): void {
     this.sqlite.query("DELETE FROM http_requests WHERE host = ? AND at <= ?").run(host, forget);
     this.sqlite.query("INSERT INTO http_requests (host, at, run_id, asset) VALUES (?, ?, ?, ?)").run(host, this.nowIso(), who.runId, who.asset);
+  }
+
+  // ---- what goes to a lake, and what comes from it (history/lake-history.ts) ----
+
+  /** Ended runs the lake does not have as they stand, oldest first. */
+  unsentRuns(limit = 200): RunRecord[] {
+    return (this.sqlite.query("SELECT * FROM runs WHERE lake IS NULL AND status <> 'running' ORDER BY started_at LIMIT ?").all(limit) as RunRow[]).map(toRun);
+  }
+
+  /** A sent run is to be sent again: what the lake has of it no longer says it all. */
+  unsend(id: string): void {
+    this.sqlite.query("UPDATE runs SET lake = CASE WHEN lake = 'local' THEN lake END WHERE id = ?").run(id);
+  }
+
+  markSent(id: string, rev: string): void {
+    this.sqlite.query("UPDATE runs SET lake = ? WHERE id = ?").run(rev, id);
+  }
+
+  /** Every run's revision in the lake (see the column), by id. */
+  lakeRevisions(): Map<string, string | null> {
+    return new Map((this.sqlite.query("SELECT id, lake FROM runs").all() as { id: string; lake: string | null }[]).map((r) => [r.id, r.lake]));
+  }
+
+  /** A run as the lake records it, in place of what this machine had of it; where this machine wrote a step's log stays. */
+  putLakeRun(run: RunRecord, steps: readonly StepRecord[], rev: string): void {
+    const logs = new Map(this.stepsFor(run.id).map((s) => [`${s.asset}\0${s.attempt}`, s.logPath]));
+    this.sqlite.query(
+      `INSERT OR REPLACE INTO runs (id, trigger, human, argv, pid, proc_start, boot_id, started_at, finished_at, status, summary, job, lake)
+       VALUES (?, ?, ?, ?, NULL, NULL, NULL, ?, ?, ?, ?, ?, ?)`,
+    ).run(run.id, run.trigger, run.human ? 1 : 0, JSON.stringify(run.argv), run.startedAt, run.finishedAt, run.status,
+      run.summary === null ? null : JSON.stringify(run.summary), run.job ?? null, rev);
+    this.sqlite.query("DELETE FROM steps WHERE run_id = ?").run(run.id);
+    const insert = this.sqlite.query(
+      `INSERT OR REPLACE INTO steps (run_id, asset, attempt, status, reason, started_at, finished_at, rows_in, added, updated, error, code_hash, log_path)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    );
+    for (const s of steps) {
+      insert.run(run.id, s.asset, s.attempt, s.status, s.reason, s.startedAt, s.finishedAt ?? run.finishedAt ?? run.startedAt, s.rowsIn, s.added,
+        s.updated, s.error ? JSON.stringify(s.error) : null, s.codeHash, logs.get(`${s.asset}\0${s.attempt}`) ?? null);
+    }
+  }
+
+  /** When a job last ran to a good end, and when it first ran at all; null for a job with no ended run. */
+  jobTimes(job: string): { lastGood: string | null; first: string } | null {
+    const row = this.sqlite.query(
+      `SELECT max(CASE WHEN status = 'succeeded' THEN coalesce(finished_at, started_at) END) AS good, min(started_at) AS first
+       FROM runs WHERE job = ? AND status <> 'running'`,
+    ).get(job) as { good: string | null; first: string | null };
+    return row.first === null ? null : { lastGood: row.good, first: row.first };
+  }
+
+  /** The requests a run sent to budgeted hosts, counted by host and minute. */
+  runRequests(runId: string): [host: string, minute: string, n: number][] {
+    return (this.sqlite.query("SELECT host, substr(at, 1, 16) AS minute, count(*) AS n FROM http_requests WHERE run_id = ? GROUP BY 1, 2 ORDER BY 1, 2")
+      .all(runId) as { host: string; minute: string; n: number }[]).map((r) => [r.host, r.minute, r.n]);
+  }
+
+  /** Another machine's requests, in place of what was here of that run. Each counts from the end of its minute, so that a
+   *  budget is never spent sooner than the host would allow. */
+  putRunRequests(runId: string, requests: readonly [host: string, minute: string, n: number][], after: string): void {
+    this.sqlite.query("DELETE FROM http_requests WHERE run_id = ?").run(runId);
+    const insert = this.sqlite.query("INSERT INTO http_requests (host, at, run_id, asset) VALUES (?, ?, ?, '')");
+    for (const [host, minute, n] of requests) {
+      const at = `${minute}:59.999Z`;
+      if (at <= after) continue;
+      for (let i = 0; i < n; i++) insert.run(host, at, runId);
+    }
   }
 
   // ---- catalog mirror of _croft.* (DuckDB wins on disagreement) ----

@@ -133,6 +133,7 @@ describe("a lake project on a machine that starts empty", () => {
     const shown = await assets(a);
     const again = await run(a);
     expect(ran(again)).toMatchObject([["item_labels", "skipped"], ["item_totals", "skipped"], ["items", expect.any(String)]]);
+    const kept = await assets(a);
 
     forget(a);
     expect(await plan(a)).toEqual(planned);
@@ -141,12 +142,15 @@ describe("a lake project on a machine that starts empty", () => {
     for (const [name, was] of shown) {
       const now = fresh.get(name)!;
       expect([name, now.status, now.rows, now.stale]).toEqual([name, was.status, was.rows, false]);
-      // Its log stayed with the run that made it: the time is the lake's, and it says so.
-      expect(now.lastRun).toMatchObject({ runId: null, elsewhere: true, status: "ok" });
+      // The lake has the run's record (D216): a machine that starts empty names it.
+      expect(now.lastRun).toMatchObject({ runId: kept.get(name)!.lastRun.runId, status: "ok" });
+      expect(now.lastRun.elsewhere).toBeUndefined();
     }
     forget(a);
+    // The step is there; a good step's log stayed on the machine that wrote it, and it says so.
     const logs = await croft(a, "logs", "items");
-    expect([logs.json.data.note, logs.json.next[0].command]).toEqual(["a run's log, and how long it took, stay on the machine that ran it", "croft status"]);
+    expect([logs.json.data.steps.map((s: any) => [s.status, s.log]), logs.json.data.note]).toEqual(
+      [[["ok", null]], "of another machine's run only a failed step's last log lines are kept in the lake; the rest of its logs stay there"]);
     forget(a);
     const rerun = await run(a);
     expect(ran(rerun)).toEqual(ran(again));
@@ -173,10 +177,10 @@ describe("a lake project on a machine that starts empty", () => {
     expect([await pending(a), await pending(b)]).toEqual([8, 8]);
 
     // B builds what is behind; A, which has an older copy, sees that and does nothing again.
-    await run(b, "item_totals");
+    const byB = await run(b, "item_totals");
     const after = await assets(a);
     expect(after.get("item_totals")!.stale).toBe(false);
-    expect(after.get("item_totals")!.lastRun).toMatchObject({ elsewhere: true, runId: null });
+    expect(after.get("item_totals")!.lastRun).toMatchObject({ runId: byB.json.data.runId, status: "ok" });
 
     // A changed transform and a new asset are found by a machine that never ran them.
     writeFiles(b.root, {

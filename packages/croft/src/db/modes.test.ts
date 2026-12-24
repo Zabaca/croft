@@ -17,7 +17,7 @@ import { extensionPath, hostPlatform, verifyExtension } from "./extension-files.
 import { repoPath, type StandInRepo, startStandInRepo } from "./extension-repo-testkit.ts";
 import { DUCKDB_VERSION, type ExtensionName } from "./extension-names.ts";
 import { MODE_FILES } from "./extension-status.ts";
-import { LAKE_ALIAS, type LakeSpec, lakeReadersMode, MODE_EXTENSIONS, modeCredentialDigest, modeIdentity, type ModeSpec, READ_COPY_ALIAS, scrub, scrubError, scrubThrown, startQuackListener } from "./modes.ts";
+import { attachLake, LAKE_ALIAS, type LakeSpec, lakeReadersMode, libpqLimits, MODE_EXTENSIONS, modeCredentialDigest, modeIdentity, type ModeSpec, READ_COPY_ALIAS, scrub, scrubError, scrubThrown, startQuackListener } from "./modes.ts";
 import { freePort, postgresBin, readListening, startPostgres, startS3, track, type TestPostgres, type TestS3 } from "./mode-testkit.ts";
 
 const ALL: ExtensionName[] = ["quack", "httpfs", "ducklake", "postgres", "sqlite"];
@@ -165,6 +165,20 @@ async function expectLocked(c: DuckDBConnection, have: readonly ExtensionName[])
   expect(await error(c, `LOAD ${absent}`)).toMatch(/disabled (by|through) configuration|Loading external extensions is disabled/);
   expect(await error(c, `LOAD '${extensionPath(ext.dir, absent, hostPlatform()!)}'`)).toContain("Loading external extensions is disabled");
 }
+
+describe("connecting to a lake's catalog", () => {
+  test("is bounded: the attach gives libpq croft's limits, and $PGCONNECT_TIMEOUT in place of the 15 s", async () => {
+    expect(libpqLimits({})).toBe("connect_timeout=15 keepalives_idle=30 keepalives_interval=10 keepalives_count=3");
+    expect(libpqLimits({ PGCONNECT_TIMEOUT: "2" })).toStartWith("connect_timeout=2 ");
+    const said: string[] = [];
+    const conn = { run: async (sql: string) => { said.push(sql); } } as unknown as DuckDBConnection;
+    await attachLake(conn, {
+      catalog: { kind: "postgres", host: "db.example.com", port: 5432, database: "lake", user: "u", password: "p" },
+      data: { path: "s3://bucket/x/", keyId: "k", secretKey: "s" }, access: "read",
+    }, []);
+    expect(said.at(-1)).toStartWith(`ATTACH 'ducklake:postgres:${libpqLimits()}' AS ${LAKE_ALIAS} (`);
+  });
+});
 
 describe("the pinned list", () => {
   test("every mode loads only what it needs, in a fixed order, and no mode loads sqlite but the test lake", () => {

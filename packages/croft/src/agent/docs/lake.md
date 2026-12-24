@@ -120,9 +120,34 @@ The scheduler does not ask at every tick, so that a catalog that sleeps while id
 something, and otherwise once an hour in a project with a transform. What another machine loaded reaches it at its next
 start or within the hour. `croft serve` asks when `/status` is requested, at most once a minute.
 
-Run history stays on the machine that ran: `croft logs`, a run's duration, the scheduler's approvals and state, and the
-trash. So `croft status` shows a write this machine's run history does not have (another machine made it, or `.croft/`
-is new) as `2 h ago, elsewhere`, with no run id.
+Each run is recorded in the lake as it ends, so every machine has it: `croft logs --runs`, `croft logs <asset>` and
+`croft wait` show another machine's runs, a failed step with its error and the last 200 lines of its log (64 KB, secrets
+redacted). That is all of a log that leaves its machine, and it is rows of the catalog, not files in the bucket. A
+confirmation asked for on one machine is confirmed on another, once. A `restore` is confirmed where the trash is: each
+machine keeps its own, the asking names the machine, and confirming elsewhere is refused with that name. Request budgets
+(`croft docs HTTP_BUDGET_SPENT`) count what every machine sent, to the minute; a run that was killed leaves its count on
+its own machine. Maintenance has one clock.
+
+The lake is read by others, so beyond the .env values croft redacts everywhere, what goes to it loses the user and
+password of every URL and the value of every signature or token parameter. A confirmation whose command holds a secret
+(a `delete --where` with a .env value in it) is not sent at all: the asking says so, and only that machine can confirm
+it (`confirmation.onThisMachineOnly` in --json).
+
+Two statuses say that the lake was never told a run's end, and neither counts as a good run (`croft docs
+RUN_OUTCOME_UNKNOWN`): `after_pending`, an unattended run whose after command had not ended, and `unrecorded`, a run
+whose machine stopped holding the lake without saying how it ended, noted by the next machine that takes the lake.
+
+A run that could not send its record says nothing and tries again at the machine's next command that writes the lake.
+So does a confirmation asked for while another machine holds the lake (croft waits 5 s for it): until then only the
+machine that asked can confirm it.
+The lake keeps 90 days of history and always the last 20 runs of each job; the maintenance pass removes the rest.
+
+A job may say how long it can go without a good run, with `"jobs": {"nightly": {"overdueAfterHours": 26}}` in
+croft.json (`croft docs JOB_OVERDUE`).
+
+What stays on its machine: the whole logs, the scheduler's approvals and state, and the trash. A run made before this
+croft stays on the machine that ran it, so `croft status` shows a write no history has as `2 h ago, elsewhere`, with no
+run id.
 
 With the catalog unreachable:
 
@@ -170,7 +195,7 @@ never run the project's pipeline at once and never ask an API for the same page 
   and agree to what it shows then. A request it had in flight may still have reached the API, and the next holder asks
   again. A command stuck on a database that answers nothing is ended by croft 60 s after it lost the lake.
 - **Poolers.** croft asks for the lease with single statements, so a pooler in transaction mode serves it.
-- **Limits.** Run history, schedules and crash recovery stay each machine's own. Maintenance waits while a backup
+- **Limits.** Schedules stay each machine's own, and so does the recovery of a killed run's own files. Maintenance waits while a backup
   copies, on any machine that has the writer's login. A lake with a SQLite catalog (one machine's folder) has no lease:
   one machine writes it.
 - **Upgrade every machine together.** A croft older than the lease ignores it: it writes while another machine holds the
@@ -249,8 +274,9 @@ those figures. The catalog's size on disk is Postgres's to give back (VACUUM FUL
 
 ## Backups of a lake
 
-`croft backup` of a lake copies the catalog with pg_dump (as the read-only login) and mirrors the bucket folder (with
-the read-only key), taken as one moment, with run history and the trash (croft docs backup). It needs the Postgres client
+`croft backup` of a lake runs on a machine that writes it (a machine with the reader's secrets alone is
+SECRET_MISSING). It copies the catalog with pg_dump (as the read-only login) and mirrors the bucket folder (with the
+read-only key), taken as one moment, with run history and the trash (croft docs backup). It needs the Postgres client
 tools on the machine (LAKE_BACKUP_TOOL_MISSING says how to get them). Writes wait for the catalog's dump, which takes
 seconds, and carry on while the folder is copied; a backup that is copying keeps this machine's maintenance from running.
 

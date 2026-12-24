@@ -45,7 +45,8 @@ for (const kind of ["local", "postgres"] as const) {
       return ok(["confirm", asked.json.confirmation.token]);
     };
     const rows = async (sql: string) => (await ok(["query", sql, "--limit", "100000", "--full-values"])).json.data.rows as Record<string, unknown>[];
-    const views = async () => Object.fromEntries(await Promise.all(["meta", ...TABLES].map(async (t) => [t, (await rows(`select * from _croft.${t}`)).filter((r) => r.key !== "lease.fence").map((r) => JSON.stringify(r)).sort()] as const)));
+    // Not the lease's number (D215) or the maintenance clock (D216): a pass moves both.
+    const views = async () => Object.fromEntries(await Promise.all(["meta", ...TABLES].map(async (t) => [t, (await rows(`select * from _croft.${t}`)).filter((r) => r.key !== "lease.fence" && r.key !== "maintenance.clock").map((r) => JSON.stringify(r)).sort()] as const)));
     const logCount = async (t: string) => Number((await rows(`select count(*)::INT as n from _croft.${t}_log`))[0]!.n);
     const orders = (m: number) => writeFileSync(join(l.p.root, "assets", "orders.sql"), ORDERS_SQL.replace("range % 7", `range % ${m}`));
 

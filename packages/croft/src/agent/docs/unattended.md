@@ -61,6 +61,10 @@ from another container on the same state folder, croft cannot look for the proce
 after.timeout and 5 more minutes have passed. status also drops the failure of a command you have since taken out of the
 settings; croft logs <runId> still shows it.
 
+In a lake project other machines do not take such a run for a good one: until the after command has ended and the lake
+has been told, it is `after_pending` there, and it stays so if nothing follows. At its end the run waits up to 10
+minutes for a lake that another machine holds, after the alert is sent, and says on stderr when it could not.
+
 ## The ping
 
 "pingSecret" names a secret holding an address that croft requests (an empty POST) after each good run. Point it at a
@@ -111,6 +115,8 @@ Its output is on stderr and in .croft/logs/<runId>/_after.log, never in the aler
 steps, and croft status says when the last one failed. Past 10,000 lines or 1 MB only the last lines are kept.
 
 --job <name> takes the "after" of jobs.<name> in place of the top-level one; a job without "after" uses that one.
+jobs.<name>.overdueAfterHours says how long that job can go without a good run before every run and croft status
+call it overdue (croft docs JOB_OVERDUE).
 "after": false runs nothing, at the top or for a job. --no-after runs none, for a run you start by hand.
 
 ## A cron line

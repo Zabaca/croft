@@ -132,8 +132,13 @@ describe("croft backup of a lake", () => {
     const path = file();
     // As another machine's maintenance, or the store, can while the copy runs.
     for (const lose of [() => rmSync(path), () => writeFileSync(path, "cut short")]) {
+      // The catalog still names it: the lake has lost it, which the person is told with the file, the table and what to do.
       await expect(backupLake(loadProject({ root: l.p.root }), ProjectEnv.load(l.p.root, l.env), { afterDump: lose }))
-        .rejects.toMatchObject({ code: "LAKE_BACKUP_FAILED", problem: { effect: "nothing was written: no partial backup is left" } });
+        .rejects.toMatchObject({ code: "LAKE_BACKUP_FAILED", problem: {
+          effect: "nothing was written: no partial backup is left", retryable: false,
+          message: expect.stringContaining(`${basename(path)} of main.big`), hint: expect.stringContaining("lake-data/ of an earlier backup"),
+          details: { lost: true, tables: ["main.big"], missing: [basename(path)] },
+        } });
       await closeAllWarehouses();
       expect(readdirSync(join(l.p.stateDir, "backups"))).toEqual([]);
       writeFileSync(path, whole);
@@ -156,6 +161,30 @@ describe("croft backup of a lake", () => {
     expect(after.exit, after.stdout).toBe(0);
   }, 240_000);
 
+  maybe("files that an older croft's maintenance removes between the dump and the copy fail the backup", async () => {
+    const l = await lakeProject("local", { extensionDir: ready.dir, files: { "assets/big.sql": "-- description: b\nselect range as i from range(100000)\n" }, build: ["big"] });
+    const { backupLake } = await import("./lake-backup.ts");
+    const { ProjectEnv } = await import("../project/env.ts");
+    const { loadProject } = await import("../project/root.ts");
+    const data = join(l.p.root, "lake", "data");
+    const file = readdirSync(data, { recursive: true }).map(String).find((f) => f.endsWith(".parquet"))!;
+    // As 0.6.0 does, which takes no turns with a backup: the catalog stops naming the file and the file goes.
+    const afterCatalog = async () => {
+      const { Database } = await import("bun:sqlite");
+      const db = new Database(join(l.p.root, "lake", "catalog.sqlite"));
+      db.run("DELETE FROM ducklake_data_file WHERE path LIKE ?", [`%${basename(file)}`]);
+      db.close();
+      rmSync(join(data, file));
+    };
+    await expect(backupLake(loadProject({ root: l.p.root }), ProjectEnv.load(l.p.root, l.env), { afterCatalog }))
+      .rejects.toMatchObject({ code: "LAKE_BACKUP_FAILED", problem: {
+        retryable: true, message: expect.stringContaining(`${basename(file)} of main.big`), hint: expect.stringContaining("run croft backup again"),
+        details: { tables: ["main.big"], missing: [basename(file)] },
+      } });
+    await closeAllWarehouses();
+    expect(readdirSync(join(l.p.stateDir, "backups"))).toEqual([]);
+  }, 240_000);
+
   maybePg("a Postgres lake: pg_dump of the catalog and a mirror of the bucket folder; a second backup reuses the files the first holds; it restores to a fresh catalog and a fresh bucket (acceptance 7)", async () => {
     const l = await lakeProject("postgres", { extensionDir: ready.dir, rig });
     const before = await snapshotOf(l);
@@ -172,6 +201,14 @@ describe("croft backup of a lake", () => {
     expect(existsSync(join(a.path, "catalog.dump"))).toBe(true);
     // No credential in the manifest, the output, or the dump's tool line.
     for (const secret of [WRITER_LOGIN.password, READER_LOGIN.password]) expect(first.stdout + readFileSync(join(a.path, "backup.json"), "utf8")).not.toContain(secret);
+    // A file the bucket has lost, which the catalog still names: said as that, with the file and the table.
+    const lost = join(rig.s3.root, l.shared!.bucket, l.shared!.folder, Object.keys(stored).find((f) => f.endsWith(".parquet"))!);
+    const held = readFileSync(lost);
+    rmSync(lost);
+    const failed = await run(l, ["backup"], { CROFT_PG_DUMP: pgDump! });
+    expect(failed.json.problems[0], failed.stdout.slice(0, 1500)).toMatchObject({ code: "LAKE_BACKUP_FAILED", retryable: false, details: { lost: true, missing: [basename(lost)] } });
+    expect(failed.json.problems[0].message).toMatch(new RegExp(`${basename(lost)} of (main|_croft)\\.\\w+`));
+    writeFileSync(lost, held);
     // A change, then a second backup: the files that were there are linked, not downloaded again.
     writeFileSync(join(l.p.root, "assets", "orders.sql"), ORDERS_SQL.replace("range % 7", "range % 5"));
     expect((await run(l, ["run", "orders", "--foreground"])).exit).toBe(0);
@@ -227,6 +264,20 @@ describe("croft backup of a lake", () => {
     expect(names).toEqual([...written].sort());
     rmSync(l2.p.root, { recursive: true, force: true });
   }, 420_000);
+
+  maybePg("a machine with the reader's secrets alone is told that a backup is the writer's job, and nothing is written", async () => {
+    const l = await lakeProject("postgres", { extensionDir: ready.dir, rig });
+    expect((await run(l, ["run"])).exit).toBe(0);
+    const envFile = join(l.p.root, ".env");
+    writeFileSync(envFile, readFileSync(envFile, "utf8").split("\n").filter((line) => !line.startsWith("LAKE_WRITER_")).join("\n"));
+    const env = Object.fromEntries(Object.entries(l.env).filter(([k]) => !k.startsWith("LAKE_WRITER_")));
+    const r = await run({ ...l, env }, ["backup"]);
+    expect(r.exit).toBe(2);
+    expect(r.json.problems[0]).toMatchObject({ code: "SECRET_MISSING", effect: "nothing was written" });
+    expect(r.json.problems[0].message).toContain("a backup of a lake is taken by a machine that writes it");
+    const backups = join(l.p.stateDir, "backups");
+    expect(existsSync(backups) ? readdirSync(backups) : []).toEqual([]);
+  }, 240_000);
 
   maybePg("a project with no pg_dump is told before anything is written; a lake nobody has written has nothing to back up; a backup copying keeps passes away", async () => {
     const l = await lakeProject("postgres", { extensionDir: ready.dir, rig });

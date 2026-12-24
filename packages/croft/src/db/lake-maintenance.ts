@@ -25,16 +25,15 @@
 // snapshot a trashed version was taken from), or is the newest snapshot. Everything else is expired.
 import type { Sql } from "../core/types.ts";
 import { TRASH_RETENTION } from "../safety/trash.ts";
+import { pruneHistory } from "../history/lake-history.ts";
 import { ASSET_TABLES, INLINE_MAX_ROWS, inliningLimit, kindOfObjects, STATE_SPECS, stateObjects } from "./bookkeeping.ts";
 import { isConnectionError } from "./lake.ts";
+import { METADATA_ALIAS } from "./lake-alias.ts";
 import { LAKE_ALIAS } from "./modes.ts";
 import { isStoreTls } from "./store-tls.ts";
 
 /** The schema the assets' tables are in; croft's bookkeeping is in `_croft`. */
 export const ASSET_SCHEMA = "main";
-
-/** The name DuckLake gives the catalog's own tables once the lake is attached (`__ducklake_metadata_<alias>`). */
-export const METADATA_ALIAS = `__ducklake_metadata_${LAKE_ALIAS}`;
 
 const DAY_MS = 86_400_000;
 /** The margin on the edge of the 30 days: croft's clock and the catalog's (a Postgres on another machine stamps the snapshots) may differ, and
@@ -44,12 +43,18 @@ export const WINDOW_SKEW_MS = 3_600_000;
 // ---- The plan: which snapshots the promise lets go ---------------------------------------------------------------
 
 /** A snapshot of the lake: its id, its time (epoch milliseconds), and what it changed (`ducklake_snapshots()`'s `changes`, as JSON). */
-export interface SnapshotInfo { id: number; ms: number; changes: string }
+export interface SnapshotInfo { id: number; ms: number; changes: string; tag?: string | null }
 /** A table of the lake, as the catalog names it (including tables dropped since). */
 export interface LakeTable { id: number; schema: string; name: string }
 
 /** The kinds of change that leave a table as it was. They are not versions of it (and not worth a place among its 5 newest). */
 const NOT_A_VERSION = /^(?:schemas_|views_|tables_dropped$|flushed_inlined$|merge_adjacent$|compacted|rewrite|partial_)/;
+
+/**
+ * The commit message of a pass's flush. A flush of rows deleted from a file is recorded as a delete from the table, which
+ * leaves it as it was: only the message tells the two apart.
+ */
+export const FLUSH_TAG = "croft:flush";
 
 /** `ducklake_snapshots()`'s `changes` as it comes from `to_json`: an object of change kinds, each with the ids or names it touched. */
 export function parseChanges(json: string | null | undefined): Record<string, string[]> {
@@ -140,6 +145,7 @@ export function planExpiry(snapshots: readonly SnapshotInfo[], tables: readonly 
   if (before) mark(before.id, "windowStart");
   const versionsOf = new Map<string, number[]>();
   for (const s of sorted) {
+    if (s.tag === FLUSH_TAG) continue;
     for (const a of assetsChanged(parseChanges(s.changes), byId)) versionsOf.set(a, [...(versionsOf.get(a) ?? []), s.id]);
   }
   const assets: Record<string, number> = {};
@@ -230,13 +236,13 @@ export function tablesByLatestName(rows: readonly (LakeTable & { begin: number }
 
 /** The lake's snapshots and tables, as planExpiry reads them. */
 export async function readPlanInput(sql: Sql): Promise<{ snapshots: SnapshotInfo[]; tables: LakeTable[] }> {
-  const snaps = await sql.all<{ id: unknown; ms: unknown; changes: unknown }>(
-    `SELECT snapshot_id AS id, epoch_ms(snapshot_time::TIMESTAMPTZ) AS ms, to_json(changes)::VARCHAR AS changes FROM ducklake_snapshots('${LAKE_ALIAS}') ORDER BY snapshot_id`);
+  const snaps = await sql.all<{ id: unknown; ms: unknown; changes: unknown; tag: string | null }>(
+    `SELECT snapshot_id AS id, epoch_ms(snapshot_time::TIMESTAMPTZ) AS ms, to_json(changes)::VARCHAR AS changes, commit_message AS tag FROM ducklake_snapshots('${LAKE_ALIAS}') ORDER BY snapshot_id`);
   const tables = await sql.all<{ id: unknown; name: unknown; schema: unknown; begin: unknown }>(
     `SELECT t.table_id AS id, t.table_name AS name, s.schema_name AS schema, t.begin_snapshot AS begin
      FROM ${M}.ducklake_table t JOIN ${M}.ducklake_schema s ON s.schema_id = t.schema_id`);
   return {
-    snapshots: snaps.map((s) => ({ id: num(s.id), ms: num(s.ms), changes: typeof s.changes === "string" ? s.changes : "" })),
+    snapshots: snaps.map((s) => ({ id: num(s.id), ms: num(s.ms), changes: typeof s.changes === "string" ? s.changes : "", tag: s.tag })),
     tables: tablesByLatestName(tables.map((t) => ({ id: num(t.id), name: String(t.name), schema: String(t.schema), begin: num(t.begin) }))),
   };
 }
@@ -465,6 +471,8 @@ export interface PassReport {
 
 export interface PassOptions {
   now: Date;
+  /** The catalog is a Postgres, whose clock is every machine's. */
+  postgres?: boolean;
   pins?: readonly number[];
   retry?: RetryPolicy;
   /** Called as each step starts (progress for a person waiting). */
@@ -507,11 +515,24 @@ export async function runPass(sql: Sql, o: PassOptions): Promise<PassReport> {
       });
     }
   };
-  await step("prune", async () => pruneBookkeeping(sql, { filesInStore: (before.bookkeepingFiles ?? 0) > 0, ...(o.reinlineMaxRows !== undefined ? { maxRows: o.reinlineMaxRows } : {}) }));
+  await step("prune", async () => {
+    // The run history past what is kept (D216) first: its rows are in the catalog, with the rest of croft's bookkeeping.
+    await pruneHistory(sql, o.now, o.postgres);
+    return pruneBookkeeping(sql, { filesInStore: (before.bookkeepingFiles ?? 0) > 0, ...(o.reinlineMaxRows !== undefined ? { maxRows: o.reinlineMaxRows } : {}) });
+  });
   await step("flush", async () => {
     // The assets' schema alone (D162): the rows of `_croft` are a few at a time, and read on every run, so they are kept where a read of them is
     // one round trip to the catalog, not a list and a range read of a Parquet file for each table in the store.
-    const rows = await sql.all<{ rows_flushed: unknown }>(`CALL ducklake_flush_inlined_data('${LAKE_ALIAS}', schema_name => '${ASSET_SCHEMA}')`);
+    let rows: { rows_flushed: unknown }[];
+    await sql.exec("BEGIN");
+    try {
+      await sql.exec(`CALL ${LAKE_ALIAS}.set_commit_message('croft', '${FLUSH_TAG}')`);
+      rows = await sql.all<{ rows_flushed: unknown }>(`CALL ducklake_flush_inlined_data('${LAKE_ALIAS}', schema_name => '${ASSET_SCHEMA}')`);
+      await sql.exec("COMMIT");
+    } catch (e) {
+      await sql.exec("ROLLBACK").catch(() => {});
+      throw e;
+    }
     return { tables: rows.length, rows: rows.reduce((n, r) => n + num(r.rows_flushed), 0) };
   });
   await step("expire", async () => {

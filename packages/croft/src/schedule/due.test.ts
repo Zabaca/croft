@@ -10,7 +10,7 @@ import { problem } from "../core/errors.ts";
 import { currentIdentity } from "../core/proc.ts";
 import { tryAcquire } from "../history/leases.ts";
 import { tsFingerprint } from "../project/ts-asset.ts";
-import { writeChildRecord } from "../run/detach.ts";
+import { writeChildRecord } from "../history/logs.ts";
 import { cleanupProjects } from "../run/testkit.ts";
 import {
   type DueWork, duePlanning, dueWork, type FactsResolver, FACTS_SETTING, keyOf, LOAD_RETRY_MS, resolveAssets, RETRY_BACKOFF_MS, scheduleView,

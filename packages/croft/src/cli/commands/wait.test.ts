@@ -4,7 +4,7 @@ import { afterAll, describe, expect, test } from "bun:test";
 import { join } from "node:path";
 import { closeAllWarehouses } from "../../db/warehouse.ts";
 import { RunsDb } from "../../history/runs-db.ts";
-import { readChildRecord } from "../../run/detach.ts";
+import { readChildRecord } from "../../history/logs.ts";
 import { cleanupProjects, cli, makeProject, until } from "../../run/testkit.ts";
 
 afterAll(async () => {

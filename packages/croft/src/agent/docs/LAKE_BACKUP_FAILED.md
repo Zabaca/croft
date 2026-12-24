@@ -13,9 +13,15 @@ The usual causes, and what the hint says for them:
 - The store refused the read-only key, or could not be reached (details name the HTTP status and the store's error
   code): the key must list and read the lake's folder.
 - A listed file came to a different size than the listing said, which a store that is changing underneath shows.
-- Files the dumped catalog names were not in the copy, or not whole (details.missing): another machine's maintenance
-  deleted them while the folder was copied. Run croft backup again. If it fails the same way, the lake's folder lacks
-  files its catalog names.
+- Files the catalog named were removed while they were copied, by another machine's maintenance (details.missing
+  and details.tables name them; retryable). Run croft backup again.
+- The lake's folder lacks a file its catalog names, or holds it cut short (details.lost is true, not retryable; the
+  message names each file and its table). Something other than croft removed or changed it, and every backup of this
+  lake fails until it is back. Tell the user which files and tables, and ask them to restore each: find it by name in
+  the lake-data/ of an earlier backup, or in the bucket's own versions, put it back at the same place in the lake's
+  folder, and run croft backup again. With no copy, what the file holds is gone, and backups go on failing for as
+  long as a version croft keeps names it (30 days, and each table's 5 newest versions). Do not delete rows of the
+  catalog by hand.
 
 What to do:
 - Check that the catalog and the bucket are reachable (croft doctor), fix what the message names, and run

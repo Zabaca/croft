@@ -10,7 +10,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { currentIdentity, type ProcessIdentity } from "../core/proc.ts";
 import { closeAllWarehouses } from "../db/warehouse.ts";
-import { writeChildRecord } from "../run/detach.ts";
+import { writeChildRecord } from "../history/logs.ts";
 import { cleanupProjects, cli, cliEnv, keysetIssues, mockApi, runIn, until } from "../run/testkit.ts";
 import { tryAcquire } from "../history/leases.ts";
 import { FAILED_STARTS_SETTING, RETRY_BACKOFF_MS, SPAWNED_SETTING } from "./due.ts";

@@ -21,6 +21,7 @@ import { spawn } from "node:child_process";
 import { existsSync, linkSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { basename, dirname, join } from "node:path";
+import type { Sql } from "../core/types.ts";
 import { CroftError } from "../core/errors.ts";
 import { formatInstant, now as clockNow } from "../core/time.ts";
 import { RUNS_DB_FILE } from "../history/runs-db.ts";
@@ -31,9 +32,9 @@ import {
   aborted, BACKUP_MANIFEST, type BackupManifest, backupsDir, cloneFile, destination, ensureDir, freeName, hasVersions, listFiles, nameSafe,
   notWritten, PARTIAL_PREFIX, type ProjectBackup, type ProjectBackupOptions, removePartials, TRASH_FOLDER, vacuumInto,
 } from "./backup.ts";
-import { lakeOption, markBackupRunning } from "./lake.ts";
+import { type LakeConnection, lakeOption, markBackupRunning } from "./lake.ts";
 import { holdBackupRow } from "./lake-lease.ts";
-import { METADATA_ALIAS } from "./lake-maintenance.ts";
+import { METADATA_ALIAS } from "./lake-alias.ts";
 import { lakeExists } from "./lake-pass.ts";
 import { type ModeSpec, scrub, TLS_REFUSED } from "./modes.ts";
 import { downloadObject, listObjects, type S3Access, S3Failure } from "./s3-mirror.ts";
@@ -63,8 +64,30 @@ export interface LakeBackupOptions extends Pick<ProjectBackupOptions, "dir" | "n
   processEnv?: Record<string, string | undefined>;
   /** Tests: a pg_dump to use, in place of the one found. */
   pgDump?: string;
+  /** Tests: runs as soon as the catalog is dumped, where a maintenance that takes no turns (an older croft's) can delete
+   *  what the dump names. */
+  afterCatalog?: () => void | Promise<void>;
   /** Tests: runs after the catalog is dumped and the lock is released, before the bucket is copied. */
   afterDump?: (e: { staging: string }) => void | Promise<void>;
+}
+
+/**
+ * A backup holds the lake's writes while it takes the dump, and keeps other machines' maintenance off while it copies
+ * (D215), and both need the writer's secrets. A machine without them is told so before anything is written.
+ */
+function requireWriter(connection: LakeConnection): void {
+  try {
+    connection.mode("write");
+    connection.lease?.();
+  } catch (e) {
+    if (!(e instanceof CroftError) || e.code !== "SECRET_MISSING") throw e;
+    throw new CroftError("SECRET_MISSING", {
+      ...e.problem,
+      message: `${e.problem.message}: a backup of a lake is taken by a machine that writes it, since it holds the lake's writes while it copies the catalog`,
+      hint: "run croft backup on a machine that writes this lake, or give this one the writer's secrets; croft docs backup",
+      effect: "nothing was written",
+    });
+  }
 }
 
 export async function backupLake(project: Project, env: ProjectEnv, o: LakeBackupOptions = {}): Promise<ProjectBackup & { lake: LakeBackupInfo }> {
@@ -90,7 +113,8 @@ export async function backupLake(project: Project, env: ProjectEnv, o: LakeBacku
   const name = `${nameSafe(basename(project.root))}-${at().toISOString().replace(/\.\d+Z$/, "Z").replace(/[-:]/g, "")}`;
   const staging = join(parent, `${PARTIAL_PREFIX}${process.pid}-${name}`);
   const connection = lakeOption(project, env).lake!;
-  // The read-only login and key: a backup reads.
+  requireWriter(connection);
+  // The read-only login and key: the dump and the copy only read.
   const readMode = connection.mode("read");
   const secrets = readMode.kind === "lake" ? [readMode.lake.catalog.password, readMode.lake.data.keyId, readMode.lake.data.secretKey, ...(readMode.lake.data.sessionToken ? [readMode.lake.data.sessionToken] : [])] : [];
   let unmark: (() => void) | null = null;
@@ -98,14 +122,16 @@ export async function backupLake(project: Project, env: ProjectEnv, o: LakeBacku
   let row: (() => Promise<void>) | null = null;
   try {
     mkdirSync(staging);
-    const warehouse = (await import("./warehouse.ts")).openWarehouse({
+    const { openWarehouse } = await import("./warehouse.ts");
+    const open = () => openWarehouse({
       path: database, mode: "read_write", timezone: project.timezone, root: project.root, stateDir, lake: connection,
       ...(o.isTTY !== undefined ? { isTTY: o.isTTY } : {}), ...(o.waits ? { waits: o.waits } : {}), ...(o.onWait ? { onWait: o.onWait } : {}),
       ...(o.lookupHolder ? { lookupHolder: o.lookupHolder } : {}), register: false,
     });
+    const warehouse = open();
     let leased: { createdAt: Date; heldMs: number; snapshot: number; formatVersion: string | null; catalogTool: string; runs: boolean; trash: boolean; named: NamedFile[] };
     try {
-      // The row needs the writer's login: a backup on a machine that has the reader's alone goes on without it.
+      // Where the row cannot be made, what is wrong with the catalog is said by the lock below.
       if (connection.lease) row = await (async () => holdBackupRow(connection.lease!()))().catch(() => null);
       // The lease is the dump, run history and the trash: one moment. The bucket is copied after it.
       leased = await warehouse.write("lake backup", async (sql) => {
@@ -118,6 +144,9 @@ export async function backupLake(project: Project, env: ProjectEnv, o: LakeBacku
           const row = (await sql.all<{ value: string }>("SELECT value FROM _croft.meta WHERE key = 'format_version'"))[0];
           formatVersion = row ? String(row.value) : null;
         } catch { /* a lake croft never wrote its state into */ }
+        // Read on both sides of the dump: a maintenance that takes no turns may delete a file the dump names before
+        // the dump has been looked at.
+        const before = await namedFiles(sql);
         let catalogTool: string;
         if (readMode.kind === "lake") {
           catalogTool = await pgDumpTo(pgDump!, readMode.lake.catalog, join(staging, CATALOG_DUMP), { processEnv, secrets, ...(o.signal ? { signal: o.signal } : {}) });
@@ -133,9 +162,9 @@ export async function backupLake(project: Project, env: ProjectEnv, o: LakeBacku
         } else {
           throw new CroftError("INTERNAL_ERROR", { message: `a ${readMode.kind} mode is no lake backup's`, hint: "report this croft bug" });
         }
+        await o.afterCatalog?.();
         // What the dump names, to be found whole in the copy at the end.
-        const named = await sql.all<NamedFile>(`SELECT path, file_size_bytes AS bytes FROM ${METADATA_ALIAS}.ducklake_data_file
-          UNION ALL SELECT path, file_size_bytes AS bytes FROM ${METADATA_ALIAS}.ducklake_delete_file`);
+        const named = [...new Map([...before, ...await namedFiles(sql)].map((f) => [basename(f.path), f])).values()];
         const runsFile = join(stateDir, RUNS_DB_FILE);
         const runs = existsSync(runsFile);
         if (runs) vacuumInto(stateDir, join(staging, RUNS_DB_FILE));
@@ -152,7 +181,20 @@ export async function backupLake(project: Project, env: ProjectEnv, o: LakeBacku
     // The bucket (or the data folder), with writes going on.
     const data = await mirrorData(project, readMode, join(staging, LAKE_DATA_DIR), parent, { secrets, ...(o.signal ? { signal: o.signal } : {}), ...(o.cp ? { cp: o.cp } : {}), ...(o.platform ? { platform: o.platform } : {}) });
     const files = listFiles(staging);
-    requireWhole(leased.named, files);
+    const missing = notWhole(leased.named, files);
+    if (missing.length) {
+      // What the catalog names now tells a file removed while the copy ran from one the lake has lost.
+      let now: NamedFile[] | null = null;
+      const again = open();
+      try {
+        now = await again.read(namedFiles, { purpose: "find what a backup lacks" });
+      } catch {
+        // Said without telling them apart.
+      } finally {
+        await again.close();
+      }
+      throw incomplete(missing, leased.named.length, now);
+    }
     const size = (rel: string) => files.filter((f) => f.path === rel || f.path.startsWith(`${rel}/`)).reduce((n, f) => n + f.bytes, 0);
     const catalogFile = shared ? CATALOG_DUMP : CATALOG_SQLITE;
     const info: LakeBackupInfo = {
@@ -195,23 +237,49 @@ export async function backupLake(project: Project, env: ProjectEnv, o: LakeBacku
   }
 }
 
-/** A file of the lake as its catalog names it. */
-interface NamedFile { path: string; bytes: number | bigint }
+/** A file of the lake as its catalog names it, and the table it is a file of. */
+interface NamedFile { path: string; bytes: number | bigint; table: string | null }
+
+const namedFiles = (sql: Sql): Promise<NamedFile[]> => sql.all<NamedFile>(`
+  WITH tables AS (SELECT table_id, schema_id, table_name FROM ${METADATA_ALIAS}.ducklake_table
+    QUALIFY row_number() OVER (PARTITION BY table_id ORDER BY begin_snapshot DESC) = 1),
+  files AS (SELECT table_id, path, file_size_bytes AS bytes FROM ${METADATA_ALIAS}.ducklake_data_file
+    UNION ALL SELECT table_id, path, file_size_bytes AS bytes FROM ${METADATA_ALIAS}.ducklake_delete_file)
+  SELECT f.path, f.bytes, s.schema_name || '.' || t.table_name AS "table" FROM files f
+    LEFT JOIN tables t ON t.table_id = f.table_id LEFT JOIN ${METADATA_ALIAS}.ducklake_schema s ON s.schema_id = t.schema_id`);
 
 /**
- * Every data and delete file the dump names is in the copy, at its size, or the backup fails: another machine's
- * maintenance can delete a file while the folder is copied, whatever row in the lease table asked it not to, and a
- * backup without it does not restore. DuckLake names each file by a new id, so a file is found by its name.
+ * Every data and delete file the dump names must be in the copy, at its size, or the backup fails: a backup without one
+ * does not restore. DuckLake names each file by a new id, so a file is found by its name.
  */
-function requireWhole(named: readonly NamedFile[], copied: readonly { path: string; bytes: number }[]): void {
+function notWhole(named: readonly NamedFile[], copied: readonly { path: string; bytes: number }[]): NamedFile[] {
   const sizes = new Map(copied.filter((f) => f.path.startsWith(`${LAKE_DATA_DIR}/`)).map((f) => [basename(f.path), f.bytes]));
-  const missing = named.filter((f) => sizes.get(basename(f.path)) !== Number(f.bytes)).map((f) => basename(f.path));
-  if (!missing.length) return;
-  throw new CroftError("LAKE_BACKUP_FAILED", {
-    message: `${missing.length} of the ${named.length} files the lake's catalog names ${missing.length === 1 ? "was" : "were"} not copied whole (${missing.slice(0, 3).join(", ")}${missing.length > 3 ? ", ..." : ""}); no backup was kept`,
-    hint: "run croft backup again: another machine's maintenance may have deleted files while they were copied. If it fails the same way, the lake's folder lacks files its catalog names (croft doctor)",
-    retryable: true, effect: "nothing was written: no partial backup is left",
-    details: { missing: missing.slice(0, 20), named: named.length },
+  return named.filter((f) => sizes.get(basename(f.path)) !== Number(f.bytes));
+}
+
+/** Why the backup is not kept. `now`: what the catalog names after the copy, or null when it could not be asked. */
+function incomplete(missing: readonly NamedFile[], of: number, now: readonly NamedFile[] | null): CroftError {
+  const current = new Set((now ?? []).map((f) => basename(f.path)));
+  // Still named, so no maintenance removed it: the lake's folder lacks it.
+  const lost = missing.filter((f) => current.has(basename(f.path)));
+  const shown = (lost.length ? lost : missing).slice(0, 3).map((f) => `${basename(f.path)} of ${f.table ?? "a table that is gone"}`).join(", ");
+  const count = lost.length || missing.length;
+  const more = count > 3 ? ", ..." : "";
+  const details = { missing: missing.slice(0, 20).map((f) => basename(f.path)), tables: [...new Set(missing.flatMap((f) => (f.table ? [f.table] : [])))], named: of };
+  const effect = "nothing was written: no partial backup is left";
+  if (lost.length) {
+    return new CroftError("LAKE_BACKUP_FAILED", {
+      message: `the lake's folder lacks ${count} of the ${of} files its catalog names, or holds ${count === 1 ? "it" : "them"} cut short (${shown}${more}); no backup was kept`,
+      hint: "find each by name in the lake-data/ of an earlier backup, or in the bucket's own versions, put it back at the same place in the lake's folder, and run croft backup again. With no copy, what it holds is gone, and a backup of this lake fails for as long as a version croft keeps names it (30 days, and a table's 5 newest versions)",
+      retryable: false, effect, details: { ...details, lost: true },
+      fix: { kind: "manual", requiresHuman: true, description: "ask the user to restore the named files into the lake's folder from an earlier backup or the bucket's versions" },
+    });
+  }
+  return new CroftError("LAKE_BACKUP_FAILED", {
+    message: `${count} of the ${of} files the lake's catalog named ${count === 1 ? "was" : "were"} not copied whole (${shown}${more}); no backup was kept`,
+    hint: now ? "they were removed while the backup ran, by another machine's maintenance: run croft backup again"
+      : "run croft backup again: another machine's maintenance may have removed them while the backup ran. If it fails the same way, the lake's folder lacks files its catalog names (croft doctor)",
+    retryable: true, effect, details,
   });
 }
 

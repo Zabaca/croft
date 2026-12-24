@@ -59,6 +59,7 @@ import { recordAlive } from "../../core/proc.ts";
 import type { AssetKind, ExtensionFilesView, Problem, Reason, UsingLastGood } from "../../core/types.ts";
 import { type ExtensionSearch, extensionFilesLine, inspectExtensionFiles, modesNeeded } from "../../db/extension-status.ts";
 import { assessCopyPolicy, type CloneProbe, copyCostlyProblem, notClonedProblem, type ProbeOptions } from "../../db/copy-policy.ts";
+import { overdueJobs } from "../../schedule/overdue.ts";
 import { failedPassProblem, type MaintenanceView, maintenanceView, readState } from "../../db/lake-maintenance-state.ts";
 import { readCopyStatus, readCopyView, type ReadCopyView, readCopyWords } from "../../db/readcopy.ts";
 import { allCatalog, type CatalogAsset } from "../../history/catalog.ts";
@@ -745,7 +746,9 @@ export async function collectStatus(project: Project, now: Date, o: { resolved?:
     });
     const renamed = await renamedProblems(project, discovery.assets, catalog, resolved ? definitions : null);
     const after = db ? lastAfterFailure(db, project, now) : null;
-    const healthy = !missing && !rec.stale && !after && !assets.some((a) => FAILED.has(a.status) || a.held || a.stale || a.unread);
+    // A job that stopped running leaves every asset ok: only its own clock says so (D216).
+    const overdue = db ? overdueJobs(project.config, db, now) : [];
+    const healthy = !missing && !rec.stale && !after && !overdue.length && !assets.some((a) => FAILED.has(a.status) || a.held || a.stale || a.unread);
     const recentSteps = db
       ? db.listRuns({ since: new Date(now.getTime() - 7 * DAY_MS), limit: 200 }).flatMap((r) => db.stepsFor(r.id))
       : [];
@@ -805,7 +808,7 @@ export async function collectStatus(project: Project, now: Date, o: { resolved?:
     }
     // resolveProject's problems are discovery's (all of them: no selectors) and CYCLE.
     const reserved = stateDirProblem(project);
-    const problems = [...(reserved ? [reserved] : []), ...(missing ? [missing] : []), ...(resolved ? resolved.problems : discovery.problems), ...resolution.problems, ...sourcesDown, ...renamed, ...configChanges, ...copyProblems, ...modeProblems];
+    const problems = [...(reserved ? [reserved] : []), ...(missing ? [missing] : []), ...(resolved ? resolved.problems : discovery.problems), ...resolution.problems, ...sourcesDown, ...renamed, ...configChanges, ...copyProblems, ...modeProblems, ...overdue];
     // The scheduler: stale (the diagnosis reads files only: no launchctl or crontab here), then the held assets.
     const schedulingProblems: Problem[] = [];
     const otherSettings = otherSettingsProblem(project, now);

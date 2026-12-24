@@ -203,6 +203,8 @@ function croftFrom(p: Problem): CroftError {
 
 /** The unattended runs under way: the signal each run's own body stops on (run/unattended.ts). */
 const stops = new WeakMap<Ctx, AbortSignal>();
+/** The unattended runs that have an after command to run. */
+const followed = new WeakSet<Ctx>();
 
 export const run: CommandImpl<RunData | DryRunData> = {
   async run(ctx): Promise<CommandResult<RunData | DryRunData>> {
@@ -210,8 +212,9 @@ export const run: CommandImpl<RunData | DryRunData> = {
     const unattended = stops.get(ctx);
     if (unattended === undefined && ctx.values.unattended === true) {
       const { runUnattended } = await import("../../run/unattended.ts");
-      return runUnattended(ctx, (signal) => {
+      return runUnattended(ctx, (signal, o) => {
         stops.set(ctx, signal);
+        if (o.afterFollows) followed.add(ctx);
         return run.run(ctx) as Promise<CommandResult<RunData>>;
       });
     }
@@ -330,7 +333,8 @@ export const run: CommandImpl<RunData | DryRunData> = {
       const delays = retryDelays(ctx.processEnv);
       const out = await executeRun({
         project, env: ctx.env, selectors, argv, trigger: due ? "schedule" : unattended ? "unattended" : confirmToken !== undefined ? "confirm" : "manual",
-        human: !due && !unattended, interactive, planner, ...(unattended ? { unattended: true } : {}),
+        ...(unattended && str(v.job) !== undefined ? { job: str(v.job)! } : {}),
+        human: !due && !unattended, interactive, planner, ...(unattended ? { unattended: true } : {}), ...(followed.has(ctx) ? { afterFollows: true } : {}),
         ...(runIdFlag ? { runId: runIdFlag } : {}), ...(from !== undefined ? { from } : {}), allowShrink, ...(rebuild ? { rebuild } : {}),
         ...(confirmToken !== undefined ? { confirmToken } : {}),
         ...(interactive && !ctx.json ? { prompt: askYesNo } : {}),

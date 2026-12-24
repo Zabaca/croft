@@ -3,6 +3,7 @@
 // been ("trashed"), and a row is added there. No lake and no lease: the check in the command is all that protects.
 import { afterAll, afterEach, beforeAll, describe, expect, test } from "bun:test";
 import { main } from "../cli/main.ts";
+import { bookkeepingOf } from "../db/bookkeeping.ts";
 import { pauseHooks } from "../db/test-pause.ts";
 import { closeAllWarehouses, type DuckWarehouse, openWarehouse } from "../db/warehouse.ts";
 import { loadProject } from "../project/root.ts";
@@ -41,6 +42,12 @@ async function built(): Promise<string> {
 
 const addRow = (w: DuckWarehouse) => w.write("meanwhile", (tx) => tx.exec("INSERT INTO zones SELECT * FROM zones LIMIT 1"), { runId: "" });
 
+/** As a load by another machine leaves it: other rows, as many, and croft's record of the write. */
+const reload = (w: DuckWarehouse) => w.write("meanwhile", async (tx) => {
+  await tx.exec("UPDATE zones SET zone = zone + 100");
+  await (await bookkeepingOf(tx)).update("assets", { last_loaded_at: "current_timestamp" }, "name = $1", ["zones"]);
+}, { runId: "" });
+
 async function count(root: string): Promise<number> {
   const project = loadProject({ root });
   const w = openWarehouse({ path: project.paths.database, mode: "read_write", timezone: project.timezone, root, stateDir: project.paths.stateDir, register: false, isTTY: false });
@@ -48,13 +55,13 @@ async function count(root: string): Promise<number> {
 }
 
 /** Ask, then confirm with a row added at `point`. `argv`: the command that asks. */
-async function confirmed(root: string, argv: string[], point: string) {
+async function confirmed(root: string, argv: string[], point: string, meanwhile: (w: DuckWarehouse) => Promise<unknown> = addRow) {
   const asked = await croft(root, ...argv);
   const token = asked.json.confirmation?.token as string | undefined;
   expect(token, JSON.stringify(asked.json)).toBeString();
   let ran = false;
   pauseHooks.set(point, async (w) => {
-    await addRow(w);
+    await meanwhile(w);
     ran = true;
   });
   const done = await croft(root, "confirm", token!);
@@ -98,3 +105,50 @@ for (const point of POINTS) {
     }, 30_000);
   });
 }
+
+// The count agrees here, so only when the table was last written can tell.
+for (const point of POINTS) {
+  describe(`the table reloaded with as many rows at "${point}"`, () => {
+    test("croft delete removes nothing", async () => {
+      const root = await built();
+      const r = await confirmed(root, ["delete", "zones"], point, reload);
+      expect(codes(r)).toContain("CONFIRMATION_STALE");
+      expect(await count(root)).toBe(4);
+    }, 30_000);
+
+    test("croft restore replaces nothing", async () => {
+      const root = await built();
+      const token = (await croft(root, "delete", "zones")).json.confirmation.token as string;
+      expect((await croft(root, "confirm", token)).exit).toBe(0);
+      api.state.zones = [5, 6, 7, 8, 9, 10].map((zone) => ({ zone }));
+      expect((await croft(root, "run", "zones", "--foreground")).exit).toBe(0);
+      const r = await confirmed(root, ["restore", "zones"], point, reload);
+      expect(codes(r)).toContain("CONFIRMATION_STALE");
+      expect(await count(root)).toBe(6);
+    }, 30_000);
+
+    test("croft run --rebuild drops nothing", async () => {
+      const root = await built();
+      const r = await confirmed(root, ["run", "zones", "--rebuild", "--foreground"], point, reload);
+      expect(codes(r)).toContain("CONFIRMATION_STALE");
+      expect(await count(root)).toBe(4);
+    }, 30_000);
+
+    test("croft run --allow-shrink replaces nothing", async () => {
+      const root = await built();
+      api.state.zones = [{ zone: 1 }];
+      const r = await confirmed(root, ["run", "zones", "--allow-shrink", "--foreground"], point, reload);
+      expect(codes(r)).toContain("CONFIRMATION_STALE");
+      expect(await count(root)).toBe(4);
+    }, 30_000);
+  });
+}
+
+// As many rows as were counted, and no write recorded: only the copy in the trash shows the row that came and went.
+test("a row that is there for the trash copy and gone before the delete stops it", async () => {
+  const root = await built();
+  pauseHooks.set("trash", addRow);
+  const r = await confirmed(root, ["delete", "zones"], "trashed", (w) => w.write("meanwhile", (tx) => tx.exec("DELETE FROM zones WHERE rowid = (SELECT max(rowid) FROM zones)"), { runId: "" }));
+  expect(codes(r)).toContain("CONFIRMATION_STALE");
+  expect(await count(root)).toBe(4);
+}, 30_000);
