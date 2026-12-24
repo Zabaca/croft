@@ -526,6 +526,7 @@ async function resolveAsset(a: DiscoveredAsset, i: ResolveInput, names: readonly
     ...(cursorType ? { cursorType } : {}),
     ...(i.importTimeoutMs !== undefined ? { importTimeoutMs: i.importTimeoutMs } : {}),
     ...(i.unimportable ? { unimportable: i.unimportable } : {}),
+    ...(i.isolated ? { isolated: true } : {}),
   };
   const project = { root: i.root, timezone: i.timezone };
   // A scheduled run imports only code a human has run: the hash of the bundle decides, before anything runs.

@@ -21,6 +21,9 @@ import { countSleeps, PACKAGE, sourceFiles, timingAssertions } from "./timing-sc
 /** Fixed sleeps in each test file as of this change (tests and the helpers they share). It only shrinks: see the header. */
 const SLEEPS: Record<string, number> = {
   "evals/harness.ts": 1,
+  // The delay under test: the source hash refuses a file written just before the build (project/source-hash.ts SLACK_MS).
+  "src/project/source-hash-lake.test.ts": 1,
+  "src/project/source-hash.test.ts": 1,
   "src/cli/commands/doctor.test.ts": 1,
   "src/cli/commands/logs.test.ts": 1,
   "src/cli/commands/maintain.test.ts": 2,

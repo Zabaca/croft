@@ -64,6 +64,7 @@ import { type InstantInput, now as clockNow, toEpochMicros } from "../core/time.
 import { bookkeepingOf } from "../db/bookkeeping.ts";
 import { LAKE_HUGE, refuseUnfitLakeColumns } from "../db/lake.ts";
 import { inLake } from "../db/bookkeeping.ts";
+import { shareSources } from "../project/source-hash.ts";
 import { ensureState } from "../db/state.ts";
 import { assertNoShrink, type ExtractInfo, isoMicros, readStoredColumns, type StoredColumn, tableStats,
   compareSchema } from "../safety/guards.ts";
@@ -414,6 +415,8 @@ export async function writeBatch(tx: Sql, input: WriteBatchInput): Promise<Write
     }, [asset, p.input, p.seenLoadedAt, p.seenKey === null || p.seenKey === undefined ? null : exactJson(p.seenKey), p.inputLastLoadedAt ?? null]);
   }
   for (const t of [src, `__croft_w${n}_old`, `__croft_w${n}_new`, `__croft_w${n}_pair`]) await tx.exec(`DROP TABLE IF EXISTS ${tempRef(t)}`);
+  // In a lake: what each code hash was made from, for the machines on another Bun (project/source-hash.ts).
+  await shareSources(tx);
 
   return { rows, schemaChanges: evo.changes, cursor, loadedAt: stamp, changed, created: evo.created, warnings, checks };
 }

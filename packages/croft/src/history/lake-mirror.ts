@@ -30,13 +30,15 @@ import type { Problem, Sql } from "../core/types.ts";
 import type { DuckWarehouse } from "../db/warehouse.ts";
 import type { ProjectEnv } from "../project/env.ts";
 import type { Project } from "../project/root.ts";
+import { adoptLakeSources } from "../project/source-hash.ts";
 import type { CatalogAsset } from "./catalog.ts";
 import { probeLake } from "./lake-mark.ts";
 import { type CatalogEntry, RUNS_DB_FILE, RunsDb } from "./runs-db.ts";
 
 /** runs.sqlite's record of the last fill (RunsDb setting): when, and the state of the lake it was filled from. */
 const FILLED_SETTING = "lake.filled";
-interface Filled { at: string; mark: string | null }
+/** `sources`: the fill read the lake's source records, which croft before 0.7.0 did not. */
+interface Filled { at: string; mark: string | null; sources?: true }
 
 export interface MirrorFill {
   /** Whether the mirror now says what the lake said a moment ago. False in a file project, and when the lake could
@@ -71,7 +73,7 @@ export async function fillMirror(project: Project, env: () => ProjectEnv, o: Fil
     before = mirrorNow(stateDir);
     const probe = await probeLake(project, env(), o.writes ? "write" : "read");
     const mark = probe.kind === "mark" ? probe.mark : null;
-    if (mark !== null && !o.always && before.filled?.mark === mark) {
+    if (mark !== null && !o.always && before.filled?.mark === mark && before.filled.sources) {
       noteFilled(stateDir, mark);
       return { filled: true };
     }
@@ -122,7 +124,7 @@ export function readWithin(stateDir: string, ms: number, now: Date): boolean {
 function noteFilled(stateDir: string, mark: string): void {
   const db = RunsDb.open(stateDir);
   try {
-    db.setSetting(FILLED_SETTING, { at: new Date().toISOString(), mark } satisfies Filled);
+    db.setSetting(FILLED_SETTING, { at: new Date().toISOString(), mark, sources: true } satisfies Filled);
   } finally {
     db.close();
   }
@@ -149,6 +151,8 @@ async function readLake(catalog: Catalog, project: Project, env: () => ProjectEn
   const body = async (sql: Sql) => {
     const entries = await catalog.readLakeEntries(sql);
     await addPendingWrites(catalog, sql, entries);
+    // What the lake's code hashes were made from (project/source-hash.ts).
+    await adoptLakeSources(sql, project.paths.stateDir, entries);
     return entries;
   };
   const read = { purpose: "read what the lake records" };
@@ -221,7 +225,7 @@ function apply({ allCatalog, getCatalog, putCatalog }: Catalog, stateDir: string
       for (const { asset } of allCatalog(db)) {
         if (!recorded.has(asset) && there.get(asset)?.source === "run" && !changed(asset)) db.catalogDelete(asset);
       }
-      db.setSetting(FILLED_SETTING, { at: new Date().toISOString(), mark } satisfies Filled);
+      db.setSetting(FILLED_SETTING, { at: new Date().toISOString(), mark, sources: true } satisfies Filled);
     });
   } finally {
     db.close();

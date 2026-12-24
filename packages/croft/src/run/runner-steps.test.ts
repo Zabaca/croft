@@ -142,9 +142,10 @@ describe("dependency order and dispatch by kind", () => {
     const plan = await phase2Plan(root);
     withRuns(root, (db) => {
       for (const s of plan.steps) expect(db.approvedCode(s.asset)).toBe(s.codeHash!);
-      // Each SQL code hash is recorded with its source and engine (run/engine-change.ts); TS ones are not.
-      for (const s of plan.steps) {
-        expect([s.asset, db.codeSource(s.codeHash!)]).toEqual([s.asset, s.sql ? { sourceHash: s.sql.sourceHash, engine: duckdbVersion(), recordedAt: expect.any(String) } : null]);
+      // Each SQL code hash is recorded with its source and engine (run/engine-change.ts). A TS one has a source hash of
+      // its own (project/source-hash.test.ts).
+      for (const s of plan.steps.filter((x) => x.sql)) {
+        expect([s.asset, db.codeSource(s.codeHash!)]).toEqual([s.asset, { sourceHash: s.sql!.sourceHash, engine: duckdbVersion(), recordedAt: expect.any(String) }]);
       }
       expect(getCatalog(db, "summary")).toMatchObject({ kind: "sql", rows: 1, reads: ["doubled"] });
       expect(db.stepsFor(out.data.runId).map((s) => [s.asset, s.status])).toEqual([

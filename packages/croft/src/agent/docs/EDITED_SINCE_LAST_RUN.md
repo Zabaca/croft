@@ -10,6 +10,12 @@ it once ("DuckDB upgraded (1.5.5 → 2.0.0)") and this warning does not appear. 
 unedited only when the file is not newer than that build: one checked out again since (git sets the file's time)
 reads as edited, and the next run rebuilds it all the same.
 
+A new Bun alone is not an edit either. croft records what each TypeScript code hash was made from, and when the
+files are the same and only Bun prints them otherwise, it keeps the old hash. It can only tell with a record made
+before the Bun upgrade: upgrade croft first, run croft status once, then Bun. Where there is none (Bun moved before
+croft 0.7.0 ran here), the warning appears though nothing was edited; croft run <asset> once clears it. The same
+goes for an asset that loads code croft cannot list: a macro, or an import() or require() of a computed name.
+
 What the next run does depends on the kind of asset:
 
 - An SQL asset or a full-refresh TypeScript transform: the next run rebuilds the whole table with the new code.

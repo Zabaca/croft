@@ -136,6 +136,12 @@ Run the same croft version on every machine of a project: an older croft on a st
 read the lake's record of an ingest's cursor field, and its `croft validate` may report INGEST_CONFIG_CHANGED for an
 ingest another machine built.
 
+Machines on different versions of Bun agree on whether a TypeScript asset changed, once each runs croft 0.7.0 or
+later and the lake has had a run since: Bun prints some code differently from one version to the next, and croft
+records in the lake what each code hash was made from. A machine on croft 0.6.0 or older cannot tell: with one in
+the project, use the same Bun on every machine that runs the lake, or an asset reads as edited on the other one, its
+schedule is held, and a full-refresh transform rebuilds by turns on every tick, paid calls included.
+
 ## One writing machine
 
 One machine writes a lake, one write at a time. croft takes a lock of its own on the machine (`.croft/lake-write.lock`)

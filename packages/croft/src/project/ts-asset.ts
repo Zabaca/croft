@@ -20,7 +20,7 @@
 //      the key, what was expected and what was found.
 import { existsSync, readFileSync, realpathSync } from "node:fs";
 import { builtinModules } from "node:module";
-import { dirname, extname, isAbsolute, join, relative, sep } from "node:path";
+import { dirname, extname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { pathToFileURL } from "node:url";
 import { CroftError, problem, type Code, type ProblemInit } from "../core/errors.ts";
 import { guardImport } from "../core/output.ts";
@@ -89,6 +89,9 @@ export interface LoadOptions {
   importTimeoutMs?: number;
   /** Why this asset file may not be imported: it fails with that, and none of its code runs (testing/code.ts). */
   unimportable?: Unimportable;
+  /** codeHash is what the build printed: no stored hash of the project's is read for it, and nothing is recorded
+   *  (source-hash.ts). For builds that must leave the project as it is (testing/code.ts). */
+  isolated?: boolean;
 }
 
 export type Unimportable = (path: string) => { message: string; hint: string } | undefined;
@@ -137,13 +140,15 @@ export async function loadTsAsset(asset: Pick<DiscoveredAsset, "name" | "file" |
   for (const ref of graph.opensDatabase) out.problems.push(opensDatabaseProblem(ref, name, root));
 
   // 2. Bundle: syntax errors with positions, the fingerprint, and request detection.
+  const since = Date.now();
   const bundle = await bundleTs(path);
   if (!bundle.ok) {
     out.problems.push(buildProblem(bundle.errors, name, file, root));
     return finish();
   }
   out.packages = packageVersions(bundle.imports, path, bundle.importedFrom);
-  out.codeHash = fingerprintOf(normalizeBundle(bundle.code, path), out.packages, project.timezone);
+  const printed = fingerprintOf(normalizeBundle(bundle.code, path), out.packages, project.timezone);
+  out.codeHash = o.isolated ? printed : await (await import("./source-hash.ts")).recordedCodeHash(printed, path, project, since);
   const requests = detectRequests(bundle.code, bundle.imports);
   out.usesHttp = requests.length > 0;
   out.readsNewRows = detectNewRows(bundle.code);
@@ -374,6 +379,8 @@ export type BundleResult =
     /** Where each external package is first imported from (a folder): a package only a local package imports is
      *  looked up from that package, as Bun finds it at run time. */
     importedFrom: Record<string, string>;
+    /** With `inputs`: the files the build read, absolute. */
+    inputs?: string[];
   }
   | { ok: false; errors: BuildError[] };
 
@@ -387,8 +394,10 @@ const BUILD = {
 } as const;
 
 /** Bundle one asset with its project imports and its local packages (linkedPackageFile). Registry packages stay
- *  external, so only the user's own code is hashed; their versions count instead. */
-export async function bundleTs(entry: string): Promise<BundleResult> {
+ *  external, so only the user's own code is hashed; their versions count instead. `inputs` asks for the list of
+ *  files the build read, for the source hash (source-hash.ts). Its output is not the fingerprint's: Bun prints
+ *  differently when it is asked for that list. */
+export async function bundleTs(entry: string, o: { inputs?: boolean } = {}): Promise<BundleResult> {
   const importedFrom: Record<string, string> = {};
   const local: Bun.BunPlugin = {
     name: "croft-local-packages",
@@ -405,7 +414,7 @@ export async function bundleTs(entry: string): Promise<BundleResult> {
   };
   let result: Awaited<ReturnType<typeof Bun.build>>;
   try {
-    result = await Bun.build({ entrypoints: [entry], ...BUILD, plugins: [local] });
+    result = await Bun.build({ entrypoints: [entry], ...BUILD, plugins: [local], ...(o.inputs ? { metafile: true } : {}) });
   } catch (e) {
     // With throwing on, Bun.build rejects with an AggregateError of BuildMessages [verified]; keep the
     // same result shape should it ever do so with throw: false.
@@ -418,7 +427,10 @@ export async function bundleTs(entry: string): Promise<BundleResult> {
   }
   const code = await result.outputs[0]!.text();
   const imports = new Bun.Transpiler({ loader: "js" }).scanImports(code).map((i) => i.path);
-  return { ok: true, code, imports, importedFrom };
+  if (!o.inputs) return { ok: true, code, imports, importedFrom };
+  // The metafile names its inputs from the working folder.
+  const metafile = (result as { metafile?: { inputs?: Record<string, unknown> } }).metafile;
+  return { ok: true, code, imports, importedFrom, ...(metafile?.inputs ? { inputs: Object.keys(metafile.inputs).map((k) => resolve(k)) } : {}) };
 }
 
 function buildError(e: unknown): BuildError {
@@ -476,15 +488,19 @@ export function fingerprintOf(code: string, packages: Record<string, string | nu
   return new Bun.CryptoHasher("sha256").update(material).digest("hex");
 }
 
-/** The code fingerprint of one TS asset. Throws ASSET_INVALID when the asset does not bundle. */
+/** The code fingerprint of one TS asset, or the one recorded for the same source built by another Bun
+ *  (source-hash.ts). Throws ASSET_INVALID when the asset does not bundle. */
 export async function tsFingerprint(entry: string, project: TsProject): Promise<string> {
+  const since = Date.now();
   const bundle = await bundleTs(entry);
   if (!bundle.ok) {
     const name = entry.slice(entry.lastIndexOf(sep) + 1).replace(/\.[^.]+$/, "");
     const { severity: _s, code: _c, docs: _d, ...init } = buildProblem(bundle.errors, name, rel(project.root, entry), project.root);
     throw new CroftError("ASSET_INVALID", init);
   }
-  return fingerprintOf(normalizeBundle(bundle.code, entry), packageVersions(bundle.imports, entry, bundle.importedFrom), project.timezone);
+  const printed = fingerprintOf(normalizeBundle(bundle.code, entry), packageVersions(bundle.imports, entry, bundle.importedFrom), project.timezone);
+  const { recordedCodeHash } = await import("./source-hash.ts");
+  return recordedCodeHash(printed, entry, project, since);
 }
 
 function buildProblem(errors: BuildError[], asset: string, file: string, root: string): Problem {
