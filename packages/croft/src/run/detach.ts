@@ -354,6 +354,10 @@ export async function followRun(i: FollowInput): Promise<FollowResult> {
     if (!final) {
       const refused = readNotStarted(i.stateDir, i.runId);
       if (refused) return { kind: "not_started", problem: { ...refused, runId: i.runId } };
+      // A child ended for having lost the lake, before it could record a run (db/lake-lease.ts): that is the reason,
+      // not its exit.
+      const lost = child.exit || gone.rec ? readRunRecord<Problem>(i.stateDir, i.runId, LAKE_LOST_RECORD) : null;
+      if (lost) return { kind: "not_started", problem: { ...lost, runId: i.runId } };
       if (child.exit) {
         const out = existsSync(i.spawned!.output) ? tail(i.spawned!.output, 20).lines : [];
         const how = child.exit.code !== null ? `exited with ${child.exit.code}` : `was killed (${child.exit.signal ?? "unknown"})`;
