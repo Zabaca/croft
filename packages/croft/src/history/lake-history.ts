@@ -5,6 +5,7 @@
 //
 // The rows stay in the catalog: an insert has one row, which DuckLake inlines, and the maintenance flushes the assets'
 // tables only. A row is replaced by its id, so sending one twice leaves one.
+import { CroftError } from "../core/errors.ts";
 import type { LockHolder } from "../core/types.ts";
 import { randomUUID } from "node:crypto";
 import { existsSync, mkdirSync, writeFileSync } from "node:fs";
@@ -23,6 +24,7 @@ import { AFTER_LOG_FILE } from "../run/after.ts";
 import { redactValue } from "../run/redact.ts";
 import { Confirmations, type StoredConfirmation } from "../safety/confirm.ts";
 import { mapStrings, scrubRecord, scrubText, staysHere } from "./lake-scrub.ts";
+import { sayUnsent } from "./lake-unsent.ts";
 import { AFTER_PENDING_RECORD, logDir, logPath, readChildRecord, readRunRecord, tail } from "./logs.ts";
 import { FAILED_STATUSES, isRunId, type RunRecord, RunsDb, type StepRecord } from "./runs-db.ts";
 
@@ -71,11 +73,14 @@ export function machineClock(env: ProjectEnv): number {
   return Date.now() + wrong;
 }
 
-/** The lake's Postgres's time, and how far it is from `machineMs`, to the minute: nothing within what two clocks differ by. */
-async function lakeClock(sql: Sql, machineMs: number): Promise<{ nowMs: number; skewMs: number }> {
+/** The lake's Postgres's time, and how far it is from this machine's (`machine`), to the minute: nothing within what two
+ *  clocks differ by. The machine's is read on both sides of the question and the nearer one counts: a machine that
+ *  slept while it was asked is not thereby wrong. */
+async function lakeClock(sql: Sql, machine: () => number): Promise<{ nowMs: number; skewMs: number }> {
+  const before = machine();
   const [row] = await sql.all<{ ms: number | bigint }>(`SELECT * FROM postgres_query('${METADATA_ALIAS}', 'SELECT (extract(epoch FROM clock_timestamp()) * 1000)::bigint AS ms')`);
   const nowMs = Number(row!.ms);
-  const off = nowMs - machineMs;
+  const off = [nowMs - before, nowMs - machine()].reduce((a, b) => (Math.abs(a) <= Math.abs(b) ? a : b));
   return { nowMs, skewMs: Math.abs(off) > CLOCK_SKEW_MS ? Math.round(off / 60_000) * 60_000 : 0 };
 }
 
@@ -125,35 +130,113 @@ export async function sendHistory(o: SendOptions): Promise<() => void> {
     const ending = o.ending ? o.runs.getRun(o.ending.runId) : null;
     const ended = [...o.runs.unsentRuns(), ...(ending && o.ending ? [{ ...ending, status: o.ending.status, summary: o.ending.summary, finishedAt: (o.now ?? o.runs.now()).toISOString() }] : [])];
     if (!ended.length && !tokens.length && !o.clock) return nothing;
-    const records = ended.map((run) => ({ rev: randomUUID(), record: recordOf(o, run) }));
-    const stop = o.signal ? { signal: o.signal } : {};
-    const lease = await o.warehouse.holdLease({ what: "a write", waitMs: o.waitMs ?? SEND_WAIT_MS, ...stop, ...(o.onWait ? { onWait: o.onWait } : {}) });
+    // What cannot even be made into a record is left behind like one the lake refuses.
+    const refused: { id: string; why: unknown }[] = [];
+    const records: Sending["records"] = [];
+    for (const run of ended) {
+      try {
+        records.push({ rev: randomUUID(), record: recordOf(o, run) });
+      } catch (e) {
+        refused.push({ id: run.id, why: e });
+      }
+    }
+    const sent: Sending = { records: [], dead: [], tokens: [], clock: false };
     try {
-      const dead = lease ? (await lease.dead()).filter((d) => isRunId(d.runId)) : [];
-      await o.warehouse.write("record the history", async (tx) => {
-        await ensureHistory(tx);
-        const postgres = o.project.config.lake!.kind === "postgres";
-        const clock = postgres ? await lakeClock(tx, machineClock(o.env)) : null;
-        const skew = clock?.skewMs ?? 0;
-        await putRuns(tx, records.map((r) => ({ rev: r.rev, record: { ...r.record, requests: movedRequests(r.record.requests, skew) } })));
-        await putRuns(tx, dead.map((d) => ({ rev: randomUUID(), record: unrecorded(d, o.runs.now()) })), { onlyNew: true });
-        await putConfirmations(tx, tokens.map((t) => movedToken(t, skew)), o.runs.now(), postgres);
-        await putClock(tx, o.runs, o.env, o.now ?? o.runs.now(), clock);
-      }, { runId: o.ending?.runId ?? "", unrecorded: true, ...stop });
-      if (dead.length) await lease!.buried();
+      await put(o, { records, tokens }, sent, refused);
     } finally {
-      await lease?.release();
+      if (refused.length) sayUnsent(reason(o.env, refused[0]!.why), refused.map((r) => r.id));
     }
     return () => {
       try {
-        for (const r of records) o.runs.markSent(r.record.run.id, r.rev);
-        confirmations.markSent(tokens);
+        for (const r of sent.records) o.runs.markSent(r.record.run.id, r.rev);
+        confirmations.markSent(sent.tokens);
       } catch {
         // Sent again next time, which leaves the lake as it is.
       }
     };
-  } catch {
+  } catch (e) {
+    // Waiting out another machine, or stopped: sent by the next command, and nothing is wrong.
+    const code = ours(e)?.code;
+    if (code !== "DB_BUSY" && code !== "INTERRUPTED") sayUnsent(reason(o.env, e));
     return nothing;
+  }
+}
+
+const ours = (e: unknown): CroftError | null => (e instanceof CroftError ? e : null);
+
+/** Why, in one line, with what a lake's readers may not see taken out. */
+const reason = (env: ProjectEnv, e: unknown): string =>
+  scrubText(env.redact(ours(e)?.problem.message ?? String((e as { message?: unknown } | null)?.message ?? e))).split("\n")[0]!.slice(0, 300);
+
+interface Sending {
+  records: { rev: string; record: LakeRun }[];
+  dead: DeadHolder[];
+  tokens: StoredConfirmation[];
+  clock: boolean;
+}
+
+/** A failure that says nothing of what was being written: the lake is away, held or lost, or the command was stopped. */
+function lakeGone(e: unknown): boolean {
+  const err = ours(e);
+  return err !== null && (err.problem.retryable === true || err.code === "DB_BUSY" || err.code === "INTERRUPTED" || err.code === "LAKE_LEASE_LOST");
+}
+
+/**
+ * One write for all of it. Where the lake takes writes and will not take this one, each part is written by itself, so
+ * that one record it refuses (`refused`) keeps back nothing else. What was written is added to `sent`.
+ */
+async function put(o: SendOptions, what: Pick<Sending, "records" | "tokens">, sent: Sending, refused: { id: string; why: unknown }[]): Promise<void> {
+  const stop = o.signal ? { signal: o.signal } : {};
+  const lease = await o.warehouse.holdLease({ what: "a write", waitMs: o.waitMs ?? SEND_WAIT_MS, ...stop, ...(o.onWait ? { onWait: o.onWait } : {}) });
+  try {
+    const dead = lease ? (await lease.dead()).filter((d) => isRunId(d.runId)) : [];
+    const write = (part: Sending) => o.warehouse.write("record the history", async (tx) => {
+      await ensureHistory(tx);
+      const postgres = o.project.config.lake!.kind === "postgres";
+      const clock = postgres ? await lakeClock(tx, () => machineClock(o.env)) : null;
+      const skew = clock?.skewMs ?? 0;
+      await putRuns(tx, part.records.map((r) => ({ rev: r.rev, record: { ...r.record, requests: movedRequests(r.record.requests, skew) } })));
+      await putRuns(tx, part.dead.map((d) => ({ rev: randomUUID(), record: unrecorded(d, o.runs.now()) })), { onlyNew: true });
+      await putConfirmations(tx, part.tokens.map((t) => movedToken(t, skew)), o.runs.now(), postgres);
+      if (part.clock) await putClock(tx, o.runs, o.env, o.now ?? o.runs.now(), clock);
+    }, { runId: o.ending?.runId ?? "", unrecorded: true, ...stop });
+    const took = (part: Sending) => {
+      sent.records.push(...part.records);
+      sent.dead.push(...part.dead);
+      sent.tokens.push(...part.tokens);
+    };
+    const all: Sending = { records: what.records, dead, tokens: what.tokens, clock: true };
+    try {
+      await write(all);
+      took(all);
+    } catch (first) {
+      if (lakeGone(first)) throw first;
+      const none: Sending = { records: [], dead: [], tokens: [], clock: false };
+      let wrote = false;
+      let other: unknown;
+      for (const part of [{ ...none, dead }, { ...none, tokens: what.tokens }, { ...none, clock: true },
+        ...what.records.map((r) => ({ ...none, records: [r] }))]) {
+        if (!part.records.length && !part.dead.length && !part.tokens.length && !part.clock) continue;
+        try {
+          await write(part);
+          took(part);
+          wrote = true;
+        } catch (e) {
+          if (lakeGone(e)) throw e;
+          if (part.records.length) refused.push({ id: part.records[0]!.record.run.id, why: e });
+          else other = e;
+        }
+      }
+      // Nothing at all went in: the fault is the lake's, not a record's.
+      if (!wrote) {
+        refused.length = 0;
+        throw first;
+      }
+      if (other !== undefined) sayUnsent(reason(o.env, other));
+    }
+    if (dead.length && sent.dead.length === dead.length) await lease!.buried();
+  } finally {
+    await lease?.release();
   }
 }
 
@@ -351,7 +434,7 @@ async function putClock(tx: Sql, runs: RunsDb, env: ProjectEnv, now: Date, clock
 /** What the lake has that runs.sqlite lacks. `have`: its runs' revisions (RunsDb lakeRevisions); one this machine has not
  *  sent, or keeps to itself, is not asked for. */
 export async function readHistory(sql: Sql, have: ReadonlyMap<string, string | null>,
-  o: { postgres?: boolean; machineMs?: number } = {}): Promise<LakeHistory> {
+  o: { postgres?: boolean; machine?: () => number } = {}): Promise<LakeHistory> {
   const out: LakeHistory = { runs: [], confirmations: [], clock: null };
   if (!(await hasState(sql))) return out;
   out.clock = await readClock(sql);
@@ -371,7 +454,7 @@ export async function readHistory(sql: Sql, have: ReadonlyMap<string, string | n
     }
   }
   if (o.postgres && (out.clock || out.confirmations.length || out.runs.some((r) => r.record.requests.length))) {
-    out.skewMs = (await lakeClock(sql, o.machineMs ?? Date.now())).skewMs;
+    out.skewMs = (await lakeClock(sql, o.machine ?? Date.now)).skewMs;
   }
   return out;
 }

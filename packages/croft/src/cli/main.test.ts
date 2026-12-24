@@ -72,6 +72,25 @@ const WITH_OPTS = testCommand("opts", async (ctx) => ({ data: { values: ctx.valu
 const ALL = [...COMMANDS, THROWS_BUSY, NEEDS_CONFIRM, CHECKS_FAIL, CRASHES, OVERRIDE, USES_PROJECT, LEAKY, WITH_OPTS,
   testCommand("status", async () => ({ data: null, problems: [], next: [] }))];
 
+// A service manager's stop arrives twice, milliseconds apart (the group, and the launcher passing it on): one that
+// lands after the command returned and before its result is out must not end the process with nothing said.
+describe("an unattended run's stop signals", () => {
+  test("are still listened for while the result is written", async () => {
+    const before = process.listenerCount("SIGINT");
+    const quick = testCommand("run", async () => ({ data: null, problems: [], next: [] }), { options: { unattended: { type: "boolean", description: "u" } } });
+    let during = 0;
+    const out: string[] = [];
+    await main(["run", "--unattended", "--json"], {
+      cwd: outside, env: {}, commands: [quick], stdinTTY: false, stdoutTTY: false, stderrTTY: false, stderr: () => {},
+      stdout: (t) => { during = process.listenerCount("SIGINT"); out.push(t); },
+    });
+    expect(envelope(out.join("")).ok).toBe(true);
+    expect(during).toBe(before + 1);
+    // In a process that runs one command after another, they go with the command.
+    expect(process.listenerCount("SIGINT")).toBe(before);
+  });
+});
+
 describe("JSON mode", () => {
   test("prints exactly one envelope line on stdout and nothing on stderr", async () => {
     const r = await run(["version", "--json"]);

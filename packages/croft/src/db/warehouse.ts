@@ -983,7 +983,10 @@ export class DuckWarehouse implements Warehouse {
   /** Close synchronously at process exit. */
   closeSyncForExit(): void {
     if (this.closeTimer) clearTimeout(this.closeTimer);
-    if (this.abandoned) return;
+    // A lake still in use when the process ends (a stopped run gave up waiting for it) may have a statement the catalog
+    // never answers, holding DuckDB's lock: closing would block this thread for good, inside process.exit, where no
+    // timer fires. Nothing of a lake is on this disk to close.
+    if (this.abandoned || (this.lake && this.leases > 0)) return;
     for (const c of this.conns) {
       try {
         c.disconnectSync();

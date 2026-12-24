@@ -156,7 +156,7 @@ async function readLake(catalog: Catalog, project: Project, env: () => ProjectEn
   const body = async (sql: Sql): Promise<Read> => {
     const entries = await catalog.readLakeEntries(sql);
     await addPendingWrites(catalog, sql, entries);
-    return { entries, history: await readHistory(sql, runs, { postgres: project.config.lake?.kind === "postgres", machineMs: machineClock(env()) }) };
+    return { entries, history: await readHistory(sql, runs, { postgres: project.config.lake?.kind === "postgres", machine: () => machineClock(env()) }) };
   };
   const read = { purpose: "read what the lake records" };
   try {

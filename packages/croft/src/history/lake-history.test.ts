@@ -1,6 +1,7 @@
 // A lake's history (history/lake-history.ts, D216): what one machine ran, asked, spent and cleaned is known to the next.
 // Each "machine" is a project folder of its own (its own .croft) naming the same lake, with its own CROFT_MACHINE_ID,
 // against a real Postgres and a test bucket, as in lake-mirror.test.ts.
+import { Database } from "bun:sqlite";
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { cpSync, existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { hostname, tmpdir } from "node:os";
@@ -13,7 +14,10 @@ import { signal, tree } from "../db/lease-machines-testkit.ts";
 import { until } from "../run/testkit.ts";
 import { writeChildRecord } from "./logs.ts";
 import { RunsDb } from "./runs-db.ts";
-import { applyHistory, ensureHistory, KEEP_HISTORY, type LakeRun, pruneHistory, putConfirmations, putRuns } from "./lake-history.ts";
+import { applyHistory, ensureHistory, KEEP_HISTORY, type LakeRun, pruneHistory, putConfirmations, putRuns, readHistory, syncHistory } from "./lake-history.ts";
+import { takeUnsent } from "./lake-unsent.ts";
+import { CroftError } from "../core/errors.ts";
+import { ProjectEnv } from "../project/env.ts";
 
 const ready = lakeRigReady();
 if (!ready.ready) console.warn(`[lake-history.test] SKIPPING the lake history tests: ${ready.skipReason}`);
@@ -129,6 +133,68 @@ describe("a lake's history on a second machine", () => {
     const status = await croft(b, ["status"]);
     expect(status.json.data.assets[0].status).toBe("failed");
   }, 180_000);
+
+  // One record the lake will not take must not keep back the others, the tokens or the maintenance clock, and is said.
+  maybe("a record that cannot be written is left behind with a warning, and the rest is sent", async () => {
+    const lake = await rig.lake();
+    const a = machine(lake, "machine-a");
+    const bad = (await run(a)).json.data.runId as string;
+    const local = (sql: string, ...values: string[]) => {
+      const db = new Database(join(a.stateDir, "runs.sqlite"));
+      try {
+        db.query(sql).run(...values);
+      } finally {
+        db.close();
+      }
+    };
+    const { finished_at } = ((db) => {
+      const row = db.query("SELECT finished_at FROM runs WHERE id = ?").get(bad) as { finished_at: string };
+      db.close();
+      return row;
+    })(new Database(join(a.stateDir, "runs.sqlite"), { readonly: true }));
+    local("UPDATE runs SET lake = NULL, finished_at = 'not a time' WHERE id = ?", bad);
+
+    const next = await run(a);
+    expect([codes(next), next.json.problems[0].severity], next.stdout).toEqual([["LAKE_HISTORY_UNSENT"], "warning"]);
+    expect(next.json.problems[0].message).toContain(bad);
+    expect(next.json.problems[0].details).toMatchObject({ runIds: [bad] });
+    const asked = await croft(a, ["delete", "noisy"]);
+    expect([asked.exit, codes(asked)], asked.stdout).toEqual([5, ["CONFIRMATION_REQUIRED", "LAKE_HISTORY_UNSENT"]]);
+
+    const b = machine(lake, "machine-b", { from: a });
+    const seen = (await croft(b, ["logs", "--runs"])).json.data.runs.map((r: { runId: string }) => r.runId);
+    expect(seen).toContain(next.json.data.runId);
+    const done = await croft(b, ["confirm", asked.json.confirmation.token]);
+    expect([done.exit, done.json.data?.outcome], done.stdout).toEqual([0, "used"]);
+
+    // Once it can be written it is, and nothing more is said.
+    local("UPDATE runs SET finished_at = ? WHERE id = ?", finished_at, bad);
+    expect(codes(await run(a))).toEqual([]);
+    expect((await croft(b, ["logs", "--runs"])).json.data.runs.map((r: { runId: string }) => r.runId)).toContain(bad);
+  }, 180_000);
+
+  test("a send that fails as a whole is said, and one that only waits for another machine is not", async () => {
+    const root = mkdtempSync(join(tmpdir(), "croft-unsent-"));
+    const runs = RunsDb.open(join(root, ".croft"));
+    try {
+      const run = runs.createRun({ trigger: "manual", human: true, argv: ["run"], timeZone: "UTC" });
+      runs.finishRun(run.id, "succeeded", null);
+      const send = (failure: Error) => syncHistory({
+        project: { config: { lake: { kind: "sqlite" } }, paths: { stateDir: join(root, ".croft") } } as never,
+        env: ProjectEnv.load(root, {}), runs,
+        warehouse: { holdLease: async () => null, write: async () => { throw failure; } } as never,
+      });
+      takeUnsent();
+      await send(new CroftError("DB_BUSY", { message: "held by another machine", hint: "wait", retryable: true }));
+      expect(takeUnsent()).toEqual([]);
+      await send(new Error("permission denied for table ducklake_snapshot"));
+      expect(takeUnsent()).toMatchObject([{ code: "LAKE_HISTORY_UNSENT", severity: "warning", message: expect.stringContaining("permission denied") }]);
+      expect(runs.unsentRuns().map((r) => r.id)).toEqual([run.id]);
+    } finally {
+      runs.close();
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
 
   maybe("what one machine asks to delete another confirms, once", async () => {
     const lake = await rig.lake();
@@ -356,8 +422,11 @@ export default ingest({ key: "id", async *rows({ http }) { yield await (await ht
     writeFiles(a.root, { "files/go": "0" });
     await until(() => said().includes("waiting up to 10 min"), 90_000);
     expect(said()).toContain("a scheduled run on elsewhere has held the lake since");
+    const stopped = Date.now();
     for (const pid of tree(child.pid)) signal(pid, "SIGTERM");
     const done = await finished();
+    // timing-gap: the 10 s a stopped run gives itself end it without the stop reaching the wait, so no timeout can tell; the stop ends it in under 1 s.
+    expect(Date.now() - stopped).toBeLessThan(8_000);
     expect([done.code, done.json.data.status], done.stdout + done.stderr).toEqual([0, "succeeded"]);
     expect(done.stderr).toContain("the lake could not be told how the after command ended");
   }, 180_000);
@@ -599,6 +668,26 @@ describe("the records themselves", () => {
       }, { runId: "x" });
       const rows = await warehouse.read((sql) => sql.all<{ n: number | bigint }>("SELECT count(*) AS n FROM _croft.history"), { purpose: "test" });
       expect([Number(rows[0]!.n), lakeFiles(lake).filter((f) => f.endsWith(".parquet"))]).toEqual([45, []]);
+    } finally {
+      await warehouse.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  }, 120_000);
+
+  maybe("a machine that slept while the lake was asked the time is not called wrong by it; one whose clock is wrong is", async () => {
+    const lake = await rig.lake();
+    const dir = mkdtempSync(join(tmpdir(), "croft-history-"));
+    const stateDir = join(dir, ".croft");
+    const warehouse = openWarehouse({ path: join(dir, "w.duckdb"), mode: "read_write", timezone: "UTC", root: dir, stateDir, isTTY: false, register: false, lake: rigConnection(rig, lake, { stateDir, extensionDir: ready.dir }) });
+    try {
+      // The lake's time is asked only where there is something of it to move, as a token.
+      await warehouse.write("test", async (tx) => {
+        await ensureHistory(tx);
+        await putConfirmations(tx, [{ token: "c_aaaaaa", command: "croft delete a", impact: "{}", impact_hash: "h", created_at: NOW.toISOString(), expires_at: NOW.toISOString(), used_at: null }], NOW, true);
+      }, { runId: "x" });
+      const HOUR = 3_600_000;
+      const skew = (behind: number[]) => warehouse.read(async (sql) => (await readHistory(sql, new Map(), { postgres: true, machine: () => Date.now() - behind.shift()! })).skewMs, { purpose: "test" });
+      expect([await skew([HOUR, 0]), await skew([HOUR, HOUR])]).toEqual([0, HOUR]);
     } finally {
       await warehouse.close();
       rmSync(dir, { recursive: true, force: true });

@@ -27,8 +27,9 @@ back. Ask the user first. In the project folder, in this order:
      mkdir .croft/before-0.6 && cp .croft/runs.sqlite* .croft/before-0.6/
 3. Pin the old version: bun add @zabaca/croft@0.6.0
 4. Set the schema number back:
-     bun -e 'new (require("bun:sqlite").Database)(".croft/runs.sqlite",
-       {readwrite: true}).run("PRAGMA user_version = 4")'
+     bun -e 'try { new (require("bun:sqlite").Database)(".croft/runs.sqlite",
+       {readwrite: true}).run("PRAGMA user_version = 4") }
+       catch (e) { console.error(e.message); process.exit(1) }'
 5. Start again what was stopped (croft schedule on).
 
 If croft.json sets stateDir, or croft init moved the state folder out of a synced folder, use that folder in place of

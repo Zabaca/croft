@@ -324,15 +324,13 @@ export function folderInUse(folder: string, catalog: string): CroftError {
   });
 }
 
-export const connectTimeoutSeconds = (given: string | undefined): number => Math.trunc(Number(given)) || 15;
-
 /**
  * libpq waits for good by default: for a catalog that takes the connection and answers nothing, and, when packets are
  * dropped on a connection already made, for as long as the system keeps it. $PGCONNECT_TIMEOUT is libpq's own name for
  * the first, kept here.
  */
 export function libpqLimits(env: Record<string, string | undefined> = process.env): string {
-  const seconds = connectTimeoutSeconds(env.PGCONNECT_TIMEOUT);
+  const seconds = Math.trunc(Number(env.PGCONNECT_TIMEOUT)) || 15;
   return `connect_timeout=${seconds} keepalives_idle=30 keepalives_interval=10 keepalives_count=3`;
 }
 

@@ -630,23 +630,51 @@ export default ingest({ secrets: ["CHARGES_KEY", "CHARGES_ACCOUNT"], async *rows
     }
   }, 120_000);
 
-  // An attach that waited out its connect timeouts has waited: a run does not then wait as long again, twice.
-  maybe("a run does not try again an attach that already waited its connect timeout", async () => {
-    let connects = 0;
-    // Takes the connection and answers nothing.
-    const silent = Bun.listen({ hostname: "127.0.0.1", port: 0, socket: { open() { connects++; }, data() {} } });
-    try {
-      const m = machine(through(await rig.lake(), silent.port), "machine-a");
-      const child = Bun.spawn([process.execPath, "--no-env-file", join(import.meta.dir, "../../bin/croft.mjs"), "run", "--foreground", "--json"],
-        { cwd: m.root, env: { PATH: process.env.PATH!, HOME: process.env.HOME!, ...m.env, PGCONNECT_TIMEOUT: "2", CROFT_RETRY_DELAYS: "100,100" }, stdout: "pipe", stderr: "ignore" });
-      const [out] = await Promise.all([new Response(child.stdout).text(), child.exited]);
-      expect((JSON.parse(out).problems as { code: string }[]).map((p) => p.code), out).toContain("LAKE_UNREAD");
-      // One attach with its own tries (six connections); a run that tried again made eighteen.
-      expect(connects).toBeLessThanOrEqual(8);
-    } finally {
-      silent.stop(true);
-    }
-  }, 120_000);
+  // Outages a run of 0.6.0 came through: its two delayed tries are kept whatever an attach took, also one that waited
+  // out its connect timeouts. The catalog changes as the run says it will try again, not by the clock.
+  maybe("a run tries the lake again after an attach that answered nothing, and again after that", async () => {
+    type Mode = "silent" | "refused" | "up";
+    const through3 = async (modes: Mode[]) => {
+      const lake = await rig.lake();
+      let tries = 0;
+      const gate = Bun.listen<{ up?: { write(d: Uint8Array): unknown; end(): void }; early: Uint8Array[] }>({
+        hostname: "127.0.0.1", port: 0,
+        socket: {
+          open(c) {
+            c.data = { early: [] };
+            const mode = modes[Math.min(tries, modes.length - 1)]!;
+            if (mode === "refused") return void c.end();
+            if (mode === "silent") return;
+            void Bun.connect({ hostname: "127.0.0.1", port: rig.pg.port, socket: { data: (_u, d) => void c.write(d), close: () => void c.end(), error() {} } })
+              .then((up) => { c.data.up = up; for (const d of c.data.early.splice(0)) up.write(d); });
+          },
+          data(c, d) { if (c.data.up) c.data.up.write(d); else c.data.early.push(d.slice()); },
+          close(c) { c.data.up?.end(); },
+          error() {},
+        },
+      });
+      try {
+        const m = machine(through(lake, gate.port), `machine-${gate.port}`);
+        const child = Bun.spawn([process.execPath, "--no-env-file", join(import.meta.dir, "../../bin/croft.mjs"), "run", "--foreground", "--events", "--json"],
+          { cwd: m.root, env: { PATH: process.env.PATH!, HOME: process.env.HOME!, ...m.env, PGCONNECT_TIMEOUT: "2", CROFT_RETRY_DELAYS: "100,100" }, stdout: "pipe", stderr: "pipe" });
+        const watched = (async () => {
+          let text = "";
+          for await (const chunk of child.stderr) {
+            text += new TextDecoder().decode(chunk);
+            tries = text.split('"type":"retry"').length - 1;
+          }
+        })();
+        const [out, exit] = await Promise.all([new Response(child.stdout).text(), child.exited, watched]);
+        return { exit, codes: (JSON.parse(out).problems as { code: string }[]).map((p) => p.code), tries };
+      } finally {
+        gate.stop(true);
+      }
+    };
+    // Silent for a whole attach, then well; silent, then refusing, then well; silent twice, then well.
+    const outages: Mode[][] = [["silent", "up"], ["silent", "refused", "up"], ["silent", "silent", "up"]];
+    const ran = await Promise.all(outages.map(through3));
+    expect(ran.map((r) => [r.exit, r.codes, r.tries])).toEqual([[0, [], 1], [0, [], 2], [0, [], 2]]);
+  }, 180_000);
 
   // Last: the bucket stays off.
   maybe("needs Postgres alone to start, plan and show: the bucket is off, and no _croft table has a file there", async () => {

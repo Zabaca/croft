@@ -130,13 +130,15 @@ its own machine. Maintenance has one clock. Those times, and the ages snapshots 
 lake's Postgres clock: a machine whose own clock is wrong spends the same budget, ends the same tokens and expires no
 snapshot early.
 
-The lake is read by others, so beyond the .env values croft redacts everywhere, a run's record loses what reads as a
-secret: the user and password of a URL (percent-encoded too) and its signature and token parameters, Authorization,
-x-api-key and Cookie headers, values named like passwords, keys and tokens (`DB_PASSWORD=`, `"client_secret": "..."`),
-keys of well-known shapes (sk-, AKIA, ghp_, a JWT), and the values an error quotes from your rows when they do not cast.
-This is guessing by shape, and it is not promised: a key of a shape croft does not know quoted in a vendor's sentence,
-a secret in the path of a URL, one split over lines, a row another error quotes, or anything your own code logs under
-another name goes to the lake as it is. Put a secret in .env and name it in the asset's `secrets`: those values never
+The lake is read by others, so beyond the .env values croft redacts everywhere, the free text of a run's record (its
+command line, messages, details and log lines) loses what reads as a secret: the user and password of a URL
+(percent-encoded too) and its secret parameters, Authorization, x-api-key and Cookie headers, pairs whose whole name
+says so (`DB_PASSWORD=`, `"client_secret": "..."`; not `author=`, `sort_key=` or `WHERE token = 5`), keys of well-known
+shapes and lengths (sk-, AKIA, ghp_, a JWT), and the values an error quotes from your rows when they do not cast. This
+is guessing by shape, and it is not promised. These go to the lake as they are: a key of a shape croft does not know
+quoted in a vendor's sentence, a secret in the path of a URL, a password in a URL with a line break in it, a secret
+joined from pieces in a condition ('ab' || 'cd') or split over lines, a row another error quotes, or anything your own
+code logs under another name. Put a secret in .env and name it in the asset's `secrets`: those values never
 leave. A confirmation whose command holds a secret (a `delete --where` with a .env value in it) is not sent at all: the
 asking says so, and only that machine can confirm it (`confirmation.onThisMachineOnly` in --json).
 
@@ -144,9 +146,10 @@ Two statuses say that the lake was never told a run's end, and neither counts as
 RUN_OUTCOME_UNKNOWN`): `after_pending`, an unattended run whose after command had not ended, and `unrecorded`, a run
 whose machine stopped holding the lake without saying how it ended, noted by the next machine that takes the lake.
 
-A run that could not send its record says nothing and tries again at the machine's next command that writes the lake.
-So does a confirmation asked for while another machine holds the lake (croft waits 5 s for it): until then only the
-machine that asked can confirm it.
+A run that could not send its record tries again at the machine's next command that writes the lake, and unless
+another machine just held the lake or the command was stopped, warns LAKE_HISTORY_UNSENT. One record the lake will
+not take is left behind with that warning, and the rest is sent. A confirmation asked for while another machine holds
+the lake (croft waits 5 s for it) is sent the same way: until then only the machine that asked can confirm it.
 The lake keeps 90 days of history and always the last 20 runs of each job; the maintenance pass removes the rest.
 
 A job may say how long it can go without a good run, with `"jobs": {"nightly": {"overdueAfterHours": 26}}` in
@@ -158,8 +161,9 @@ run id.
 
 With the catalog unreachable:
 
-- a run does nothing: LAKE_UNREAD (croft docs LAKE_UNREAD), after trying again as a failed step would. An address
-  that answers nothing is not tried again, since attaching has already waited for it: about a minute and a half;
+- a run does nothing: LAKE_UNREAD (croft docs LAKE_UNREAD), after trying again as a failed step would (after 30 s
+  and 2 min; not with --no-wait). Each try waits for the attach, so against an address that answers nothing a run
+  takes about 7 minutes to give up, with PGCONNECT_TIMEOUT left at croft's 15 s;
 - `run --dry-run` answers LAKE_UNREAD too: it cannot tell what a run would do;
 - `status`, `context`, `describe` and `validate` show what this machine last saw, with a warning that says when that
   was; a machine that never read the lake shows what it did not build itself as `unknown`. They give up after 5 s on an
