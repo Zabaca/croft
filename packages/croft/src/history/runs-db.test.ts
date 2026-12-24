@@ -77,6 +77,14 @@ describe("schema", () => {
     expect(db.schemaVersion()).toBe(SCHEMA_VERSION);
   });
 
+  test("a file set back to version 4, the way back to 0.6 the upgrade notes give, is upgraded again with its rows", () => {
+    const run = db.createRun({ trigger: "manual", human: true, argv: ["run"] });
+    db.sqlite.exec("PRAGMA user_version = 4");
+    db.close();
+    db = RunsDb.open(dir);
+    expect([db.schemaVersion(), db.getRun(run.id)?.id]).toEqual([SCHEMA_VERSION, run.id]);
+  });
+
   test("a file from a newer croft is refused with DB_NEWER_FORMAT", () => {
     db.sqlite.exec(`PRAGMA user_version = ${SCHEMA_VERSION + 1}`);
     db.close();

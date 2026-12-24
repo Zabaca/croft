@@ -25,6 +25,20 @@ The global `croft` is only a launcher. Every project pins its own croft version 
 - After a `git clone`, the first command that can change data runs `bun install` for you.
 - If `~/.bun/bin` is not on your `PATH`, `bunx croft` inside a project runs the same pinned copy.
 
+## Upgrading from 0.6 to 0.7
+
+Read this before you change the version a project pins.
+
+The first 0.7 command in a project upgrades its state folder, and croft 0.6 then refuses the folder with `DB_NEWER_FORMAT`. To go back to 0.6, stop whatever runs croft there (the scheduler, `croft serve`), pin the old version with `bun add @zabaca/croft@0.6.0`, and run this once in the project folder:
+
+```sh
+bun -e 'new (require("bun:sqlite").Database)(".croft/runs.sqlite").run("PRAGMA user_version = 4")'
+```
+
+If `croft.json` sets `stateDir`, or `croft init` moved the state folder out of a synced folder, name the `runs.sqlite` in that folder instead. 0.7 added columns that 0.6 does not read, so nothing is lost, and upgrading again needs nothing.
+
+In a lake on Postgres, upgrade every machine that writes it at the same time, and go back on all of them together: 0.6 takes no turns, so beside 0.7 both can write at once.
+
 ## What it installs
 
 croft has one runtime dependency, `@duckdb/node-api`, pinned exactly. It ships prebuilt DuckDB libraries for macOS and Linux (x64 and arm64), with the `json`, `parquet` and `icu` extensions built in, so croft never needs to download those. Server mode and lake mode load a few more of DuckDB's own signed extension files. croft publishes none of them: the first time a mode needs them it fetches them from DuckDB's extension servers, checks each against a checksum it pins, and keeps them in its cache folder (`croft fetch-extensions` does it ahead of time, and `croft docs extensions` has the rest). A project that turns no mode on fetches nothing. `bun.lock` is the whole environment.
