@@ -163,7 +163,8 @@ ingest another machine built.
 
 Machines on different versions of Bun agree on whether a TypeScript asset changed, once each runs croft 0.7.0 or
 later and has had a run since (croft docs EDITED_SINCE_LAST_RUN says where they cannot): Bun prints some code differently from one version to the next, and croft
-records in the lake what each code hash was made from. A machine on croft 0.6.0 or older cannot tell: with one in
+records in the lake what each code hash was made from. After a comment edit, the machine on the other Bun may rebuild the
+table once. A machine on croft 0.6.0 or older cannot tell: with one in
 the project, use the same Bun on every machine that runs the lake, or an asset reads as edited on the other one, its
 schedule is held, and a full-refresh transform rebuilds by turns on every tick, paid calls included.
 
