@@ -103,8 +103,8 @@ function countNewlines(s: string, from: number, to: number): number {
 }
 
 export type SecretSource = ".env" | "env" | "command";
-/** "unchecked": in neither the shell nor .env, and only the secretsFrom command, not run (or failed), could say
- *  (source "command"). */
+/** "unchecked": in neither the shell nor .env, and only the secretsFrom command could say, which the caller did not
+ *  ask to run, or which failed (source "command"). */
 export interface SecretStatus { name: string; status: "set" | "missing" | "unchecked"; source: SecretSource | null; usedBy: string[] }
 
 /** How long the secretsFrom command may take: long enough for an unlock a person answers in another window, short
@@ -265,7 +265,9 @@ export class ProjectEnv {
 
   /** `croft secrets --json`: every declared name, whether it is set, where from, and who uses it. With `run`
    *  (croft secrets), the secretsFrom command runs when a name is in neither the shell nor .env; without it
-   *  (validate, doctor, which run on every edit) such a name is "unchecked", as it is when the command failed. */
+   *  (validate, doctor, which run on every edit) such a name is "unchecked", as it is when the command failed. That
+   *  holds also where something else has run it (a lake project's own logins, D212): what a command was run for says
+   *  nothing about the other names, and a machine whose command gives only a reader's login is set up right. */
   listSecrets(declaredByAsset: Record<string, readonly string[]>, o: { run?: boolean } = {}): SecretStatus[] {
     const usedBy = new Map<string, Set<string>>();
     for (const [asset, names] of Object.entries(declaredByAsset)) {
@@ -284,7 +286,7 @@ export class ProjectEnv {
         }
       }
       const users = [...usedBy.get(name)!].sort();
-      if (!found && this.secretsFrom && this.#commandRun !== "ok") return { name, status: "unchecked", source: "command", usedBy: users };
+      if (!found && this.secretsFrom && !(o.run && this.#commandRun === "ok")) return { name, status: "unchecked", source: "command", usedBy: users };
       return { name, status: found ? "set" : "missing", source: found?.source ?? null, usedBy: users };
     });
   }

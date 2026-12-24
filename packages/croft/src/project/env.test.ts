@@ -530,6 +530,12 @@ describe("secretsFrom: a command that prints secrets (D108)", () => {
       { name: "NOPE", status: "missing", source: null, usedBy: ["b"] },
       { name: "STRIPE_KEY", status: "set", source: "command", usedBy: ["a"] },
     ]);
+    // Once something has run it, a caller that did not ask still says nothing of what it lacks.
+    expect(env.listSecrets(declared)).toEqual([
+      { name: "GITHUB_TOKEN", status: "set", source: ".env", usedBy: ["a"] },
+      { name: "NOPE", status: "unchecked", source: "command", usedBy: ["b"] },
+      { name: "STRIPE_KEY", status: "set", source: "command", usedBy: ["a"] },
+    ]);
     // The shell and .env cover every name: the command never runs.
     const covered = new ProjectEnv({ root, fileValues: new Map([["GITHUB_TOKEN", "ghp_file"]]), secretsFrom: { command: PRINT } });
     covered.listSecrets({ a: ["GITHUB_TOKEN"] }, { run: true });
