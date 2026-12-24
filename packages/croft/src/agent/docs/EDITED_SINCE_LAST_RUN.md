@@ -17,6 +17,10 @@ only tell with a record made before the Bun upgrade: upgrade croft first, run cr
 upgrade Bun. Moving both at once, or Bun first, leaves nothing to compare with: every asset the two Buns print
 differently reads as edited once, though nothing was edited, and croft run <asset> clears it.
 
+In a lake shared by two Buns, a comment edit may make the machine on the other Bun than the one that built the table
+rebuild it once; then both agree. Keep the machines' files the same: two Buns whose files differ, in comments only too,
+can rebuild by turns.
+
 It also reads as edited after a Bun upgrade, and croft run <asset> clears it, where croft cannot tell what the
 code was made from:
 

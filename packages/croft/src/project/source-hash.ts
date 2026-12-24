@@ -7,8 +7,11 @@
 // by another Bun, the code is the same code: croft goes on calling it by the stored hash. Nothing else changes, so
 // nothing is rebuilt, held or warned about, and two machines on two Buns write the same hash to their lake.
 //
-// The records are runs.sqlite's code_sources, and in a lake also rows of _croft.meta (`source.<code hash>`), which
-// is how one machine knows what another's hash was made from. croft 0.6.0 reads past them.
+// One code hash is made from more than one source (a comment edit prints the same), so a record is every source seen
+// for it, each with the Bun that printed it, and none goes stale by being replaced. The records are runs.sqlite's
+// code_sources, and in a lake also rows of _croft.meta (`source.<code hash>`), which is how one machine knows what
+// another's hash was made from; a hash this machine's Bun did not print is asked about whenever the lake is read.
+// croft 0.6.0 reads past the rows.
 //
 // It never says "the same" about what it cannot see: sourceHash() is null then, and a null equals nothing.
 //
@@ -24,14 +27,56 @@ import type { BundleResult, TsProject } from "./ts-asset.ts";
 /** The key prefix of the source records in a lake's `_croft.meta`. */
 export const SOURCE_KEY = "source.";
 
-/** What a code hash was made from. */
-export interface SourceRecord {
-  sourceHash: string;
-  /** "bun 1.4.5". */
-  engine: string;
-}
+/** A source a code hash was made from, and the Bun that printed the one from the other ("bun 1.4.5"). The source is
+ *  "" where this Bun printed the hash and the source could not be told. */
+export type Fact = [sourceHash: string, engine: string];
+
+/** The newest facts kept for one code hash: one per edit that printed the same, per Bun. */
+const KEPT = 32;
 
 export const bunEngine = (): string => `bun ${Bun.version}`;
+
+/** A code hash's facts in runs.sqlite: one is kept in the table's two columns, more as a list in the first. */
+export function factsOf(db: Pick<RunsDb, "codeSource">, codeHash: string): Fact[] {
+  const row = db.codeSource(codeHash);
+  if (!row) return [];
+  return row.sourceHash.startsWith("[") ? factsIn(row.sourceHash) : [[row.sourceHash, row.engine]];
+}
+
+function factsIn(text: string | null): Fact[] {
+  try {
+    const list = JSON.parse(text ?? "") as unknown;
+    return Array.isArray(list) ? list.filter((f): f is Fact => Array.isArray(f) && typeof f[0] === "string" && typeof f[1] === "string") : [];
+  } catch {
+    return [];
+  }
+}
+
+/** `had` and what `more` adds to it, newest last; null when it adds nothing. */
+function added(had: readonly Fact[], more: readonly Fact[]): Fact[] | null {
+  const key = ([source, engine]: Fact) => `${engine} ${source}`;
+  const there = new Set(had.map(key));
+  const fresh = more.filter((f) => !there.has(key(f)));
+  return fresh.length === 0 ? null : [...had, ...fresh].slice(-KEPT);
+}
+
+/** Add to what runs.sqlite has for a code hash. Nothing is ever replaced: what was once printed from a source stays so. */
+function keep(db: Pick<RunsDb, "codeSource" | "noteCodeSource">, codeHash: string, more: readonly Fact[]): void {
+  const all = added(factsOf(db, codeHash), more);
+  if (!all) return;
+  const [source, engine] = all.at(-1)!;
+  db.noteCodeSource(codeHash, all.length === 1 ? source : JSON.stringify(all), engine);
+}
+
+/** Whether this Bun has printed the code hash: then what it prints now is all there is to compare, and no lake is asked. */
+const printedHere = (db: Pick<RunsDb, "codeSource">, codeHash: string) => factsOf(db, codeHash).some(([, engine]) => engine === bunEngine());
+
+/** Whether `codeHash` is what another Bun printed from `source`. Where this Bun has itself printed it from that
+ *  source, a build that prints something else now differs in something the source does not cover. */
+function otherBunPrinted(db: Pick<RunsDb, "codeSource">, codeHash: string, source: string): boolean {
+  const of = factsOf(db, codeHash).filter(([s]) => s === source);
+  return of.length > 0 && !of.some(([, engine]) => engine === bunEngine());
+}
 
 const SCANNED = new Set([".ts", ".mts", ".cts", ".tsx", ".js", ".mjs", ".cjs", ".jsx"]);
 // An import() or require() of anything but a literal loads a file the build never read. A match in a comment or a
@@ -58,7 +103,8 @@ export async function sourceHash(entry: string, project: TsProject, since: numbe
   try {
     const ts = await import("./ts-asset.ts");
     const built = bundle ?? await ts.bundleTs(entry);
-    if (!built.ok) return null;
+    // Without the build's list of what it read, what each import loaded is not known.
+    if (!built.ok || built.inputs.length === 0) return null;
     // A package imported both as a macro and not is left in the output, so only a build with macros off tells. That
     // is one more build, made only for an asset that imports a package besides croft.
     const packaged = built.edges.some((e) => e.external && e.kind === "import-statement" && !ts.isBuiltin(e.specifier) && e.specifier !== "@zabaca/croft");
@@ -204,7 +250,7 @@ function configFiles(files: ReadonlySet<string>): Map<string, string> | null {
 // The code hash a command goes by
 
 /** The records this process has made, by the project's state folder, for its next commit in a lake to share. */
-const made = new Map<string, Map<string, SourceRecord>>();
+const made = new Map<string, Map<string, Fact>>();
 
 /**
  * The code hash of the asset at `entry`, whose build printed `native`: `native` itself, or the stored hash of the
@@ -230,23 +276,26 @@ export async function recordedCodeHash(native: string, entry: string, project: T
       for (const was of stored) {
         if (!was) continue;
         if (was === native) break;
-        const record = db.codeSource(was);
-        if (record && record.engine !== engine && (await source()) === record.sourceHash) {
-          // What this Bun printed is that source too: a lake's history may hold it as the hash of a run (D216).
-          if (db.codeSource(native)?.sourceHash !== record.sourceHash) db.noteCodeSource(native, record.sourceHash, engine);
-          return was;
-        }
+        // Nothing another Bun printed from any source: no build of the source hash is due.
+        if (!factsOf(db, was).some(([, by]) => by !== engine)) continue;
+        const now = await source();
+        if (now === null || !otherBunPrinted(db, was, now)) continue;
+        // What this Bun printed is that source too: a lake's history may hold it as the hash of a run (D216).
+        keep(db, native, [[now, engine]]);
+        // A person's approval of this source, under either Bun's name for it, goes with the name used from here on.
+        const approved = db.approvedCode(name);
+        if (approved && approved !== was && (approved === native || factsOf(db, approved).some(([s]) => s === now))) db.approveCode(name, was);
+        return was;
       }
       const now = await source();
-      const record = db.codeSource(native);
       if (now !== null) {
-        if (record?.sourceHash !== now || record.engine !== engine) db.noteCodeSource(native, now, engine);
+        keep(db, native, [[now, engine]]);
         // Kept under the folder's real path, as a warehouse names it (db/connect.ts canonicalPath).
         const folder = realpathSync(stateDir);
-        made.set(folder, (made.get(folder) ?? new Map<string, SourceRecord>()).set(native, { sourceHash: now, engine }));
-      } else if (!record) {
+        made.set(folder, (made.get(folder) ?? new Map<string, Fact>()).set(native, [now, engine]));
+      } else if (!printedHere(db, native)) {
         // No source to compare, but this Bun printed it: a lake need not be asked what it was made from.
-        db.noteCodeSource(native, "", engine);
+        keep(db, native, [["", engine]]);
       }
       return native;
     } finally {
@@ -260,58 +309,48 @@ export async function recordedCodeHash(native: string, entry: string, project: T
 
 /** Whether two code hashes are one source built by two Buns, as far as this machine has recorded. */
 export function sameSource(db: Pick<RunsDb, "codeSource">, a: string, b: string): boolean {
-  const x = db.codeSource(a);
-  const y = db.codeSource(b);
-  return !!x && !!y && x.engine !== y.engine && x.sourceHash !== "" && x.sourceHash === y.sourceHash;
+  const y = factsOf(db, b);
+  return factsOf(db, a).some(([source, engine]) => source !== "" && y.some(([s, e]) => s === source && e !== engine));
 }
 
 // ---------------------------------------------------------------------------------------------------
 // Sharing the records through a lake
-
-function parse(value: string | null): SourceRecord | null {
-  try {
-    const r = JSON.parse(value ?? "") as Partial<SourceRecord>;
-    return typeof r.sourceHash === "string" && typeof r.engine === "string" ? { sourceHash: r.sourceHash, engine: r.engine } : null;
-  } catch {
-    return null;
-  }
-}
 
 /** Whether this process has a record of the project's for a commit to share, so that its read of `_croft.meta` asks
  *  for those there too. */
 export const hasSourcesToShare = (stateDir: string): boolean => made.has(stateDir);
 
 /**
- * The rows of `_croft.meta` for a commit on the project's lake to write: the records this process has made that
- * `rows`, what it read there, lack. A row that says the same source is left as it is, whichever Bun wrote it, so two machines do not
- * rewrite it by turns. A file warehouse gets none: it has one machine, whose runs.sqlite has them.
+ * The rows of `_croft.meta` for a commit on the project's lake to write: what this process has made that `rows`, what
+ * it read there, lack, added to what they have. A file warehouse gets none: it has one machine, whose runs.sqlite has
+ * them.
  */
 export function sourcesToShare(stateDir: string, rows: readonly { key: string; value: string | null }[]): [key: string, value: string][] {
   const there = new Map(rows.map((r) => [r.key, r.value]));
-  return [...made.get(stateDir) ?? []].flatMap(([hash, record]) => {
+  return [...made.get(stateDir) ?? []].flatMap(([hash, fact]) => {
     const key = `${SOURCE_KEY}${hash}`;
-    return parse(there.get(key) ?? null)?.sourceHash === record.sourceHash ? [] : [[key, JSON.stringify(record)] as [string, string]];
+    const all = added(factsIn(there.get(key) ?? null), [fact]);
+    return all ? [[key, JSON.stringify(all)] as [string, string]] : [];
   });
 }
 
 /**
- * While the mirror is filled from the lake: keep the lake's records, and move a person's approval to the hash the
- * lake now records for the asset when it is the approved source built by another Bun. `_croft.meta` costs round
- * trips to read, so it is asked only about a TypeScript hash this machine has no record of: one another machine built.
+ * While the mirror is filled from the lake: add the lake's records to this machine's, and move a person's approval to
+ * the hash the lake now records for the asset when it is the approved source built by another Bun. `_croft.meta` costs
+ * a round trip to read, so it is asked only about TypeScript hashes this machine's Bun did not print: those another
+ * machine or an earlier Bun did, whose record may have gained a source since it was last read.
  */
 export async function adoptLakeSources(sql: Sql, stateDir: string,
   entries: readonly { asset: string; kind: string; codeHash: string | null }[]): Promise<void> {
   if (entries.length === 0) return;
   const db = RunsDb.open(stateDir);
   try {
-    const unknown = [...new Set(entries.flatMap((e) => e.kind !== "sql" && e.codeHash && !db.codeSource(e.codeHash) ? [e.codeHash] : []))];
-    const rows = unknown.length === 0 ? [] : await sql.all<{ key: string; value: string | null }>(
-      `SELECT key, value FROM _croft.meta WHERE key IN (${unknown.map((_, i) => `$${i + 1}`).join(", ")})`, unknown.map((h) => `${SOURCE_KEY}${h}`));
+    const ask = [...new Set(entries.flatMap((e) => e.kind === "sql" ? [] : [e.codeHash, db.approvedCode(e.asset)]))]
+      .filter((h): h is string => !!h && !printedHere(db, h));
+    const rows = ask.length === 0 ? [] : await sql.all<{ key: string; value: string | null }>(
+      `SELECT key, value FROM _croft.meta WHERE key IN (${ask.map((_, i) => `$${i + 1}`).join(", ")})`, ask.map((h) => `${SOURCE_KEY}${h}`));
     db.transaction(() => {
-      for (const row of rows) {
-        const record = parse(row.value);
-        if (record) db.noteCodeSource(row.key.slice(SOURCE_KEY.length), record.sourceHash, record.engine);
-      }
+      for (const row of rows) keep(db, row.key.slice(SOURCE_KEY.length), factsIn(row.value));
       for (const { asset, codeHash } of entries) {
         const approved = db.approvedCode(asset);
         if (codeHash && approved && approved !== codeHash && sameSource(db, approved, codeHash)) db.approveCode(asset, codeHash);

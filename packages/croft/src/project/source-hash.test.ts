@@ -10,7 +10,7 @@ import { dirname, join, resolve } from "node:path";
 import type { Sql } from "../core/types.ts";
 import { type CatalogAsset, putCatalog } from "../history/catalog.ts";
 import { RunsDb } from "../history/runs-db.ts";
-import { adoptLakeSources, bunEngine, SOURCE_KEY, sourceHash } from "./source-hash.ts";
+import { adoptLakeSources, bunEngine, factsOf, SOURCE_KEY, sourceHash } from "./source-hash.ts";
 
 const PKG = resolve(import.meta.dir, "../..");
 const base = realpathSync(mkdtempSync(join(tmpdir(), "croft-source-hash-")));
@@ -254,6 +254,18 @@ describe("a hash printed by another Bun", () => {
     expect(await hashNow(root)).toBe(OTHER.hash);
   });
 
+  test("takes a person's approval with it: of what this Bun prints, to the name the lake has", async () => {
+    const { root } = project({ "assets/a.ts": asset("", "1") });
+    const { hash, source } = await inAProcess(root);
+    history(root, (db) => {
+      putCatalog(db, { asset: "a", codeHash: OTHER.hash, columns: [] } as unknown as CatalogAsset);
+      db.noteCodeSource(OTHER.hash, source!, OTHER.engine);
+      db.approveCode("a", hash);
+    });
+    expect(await hashNow(root)).toBe(OTHER.hash);
+    expect(history(root, (db) => db.approvedCode("a"))).toBe(OTHER.hash);
+  });
+
   test("is found for a renamed asset", async () => {
     const { root } = project({ "assets/a.ts": asset("", "1") });
     await builtByAnotherBun(root);
@@ -382,14 +394,15 @@ describe("what the source hash cannot see is never the same", () => {
 test("an approval follows the lake's hash only when it is the approved source built by another Bun", async () => {
   const { root } = project({});
   const rows = [
-    { key: `${SOURCE_KEY}theirs`, value: JSON.stringify({ sourceHash: "s1", engine: "bun 0.0.2" }) },
-    { key: `${SOURCE_KEY}edited`, value: JSON.stringify({ sourceHash: "s9", engine: "bun 0.0.2" }) },
+    { key: `${SOURCE_KEY}theirs`, value: JSON.stringify([["s1", "bun 0.0.2"]]) },
+    { key: `${SOURCE_KEY}edited`, value: JSON.stringify([["s9", "bun 0.0.2"]]) },
     { key: `${SOURCE_KEY}broken`, value: "not JSON" },
   ];
   history(root, (db) => {
     for (const [name, hash] of [["same", "mine-1"], ["other", "mine-2"]] as const) {
       db.approveCode(name, hash);
-      db.noteCodeSource(hash, "s1", "bun 0.0.1");
+      // What this Bun printed and a person approved.
+      db.noteCodeSource(hash, "s1", bunEngine());
     }
   });
   const asked: unknown[][] = [];
@@ -401,7 +414,20 @@ test("an approval follows the lake's hash only when it is the approved source bu
     expect(db.approvedCode("other")).toBe("mine-2");
     expect(db.codeSource("broken")).toBeNull();
   });
-  // Only about TypeScript hashes this machine had no record of, and not again once it has them.
+  // Only about TypeScript hashes this machine's Bun did not print, and again at the next read: the other machine may
+  // have printed one from another source since.
+  rows[0] = { key: `${SOURCE_KEY}theirs`, value: JSON.stringify([["s2", "bun 0.0.2"]]) };
   await adoptLakeSources(sql, join(root, ".croft"), entries);
-  expect(asked).toEqual([[`${SOURCE_KEY}theirs`, `${SOURCE_KEY}edited`]]);
+  // "mine-2", still approved for "other", was printed here: it is not asked about, and neither is the SQL asset's.
+  expect(asked.at(-1)).toEqual([`${SOURCE_KEY}theirs`, `${SOURCE_KEY}edited`]);
+  history(root, (db) => expect(factsOf(db, "theirs")).toEqual([["s1", "bun 0.0.2"], ["s2", "bun 0.0.2"]]));
+});
+
+test("a hash this Bun printed is not asked about: what it prints now is all there is to compare", async () => {
+  const { root } = project({});
+  history(root, (db) => db.noteCodeSource("printed-here", "s1", bunEngine()));
+  const asked: unknown[][] = [];
+  const sql = { all: async (_text: string, params: unknown[]) => (asked.push(params), []) } as unknown as Sql;
+  await adoptLakeSources(sql, join(root, ".croft"), [{ asset: "a", kind: "ts", codeHash: "printed-here" }]);
+  expect(asked).toEqual([]);
 });
