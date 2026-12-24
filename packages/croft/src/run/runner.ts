@@ -121,7 +121,7 @@ import { backfillUnsupported, buildFirst, isGlob, loadErrors, planRun, type Plan
 import { rebuildQuestion, Rebuilds, rebuildTrashes } from "./rebuild.ts";
 import { redactValue } from "./redact.ts";
 import { sendHistory } from "../history/lake-history.ts";
-import { connectTimeoutSeconds } from "../db/modes.ts";
+import { takeUnsent } from "../history/lake-unsent.ts";
 import { overdueJobs } from "../schedule/overdue.ts";
 import { runSqlStep } from "./sql.ts";
 import { staleReasons } from "./staleness.ts";
@@ -649,15 +649,11 @@ async function afterRun(o: RunnerOptions, out: RunOutcome): Promise<void> {
  */
 async function readTheLake(o: RunnerOptions, warehouse: DuckWarehouse, events: EventLog | undefined, redact: <T>(v: T) => T): Promise<{ why: CroftError } | { lease: Lease | null }> {
   const delays = o.noWait ? [] : o.retryDelaysMs ?? RETRY_DELAYS_MS;
-  const connectMs = connectTimeoutSeconds(o.env.lookup("PGCONNECT_TIMEOUT")?.value) * 1000;
   for (let attempt = 0; ; attempt++) {
     let lease: Lease | null = null;
-    const started = performance.now();
-    let attached = false;
     try {
       // Attached first, so that a catalog that is away, a login or a certificate refused is said as every command says it.
       await warehouse.read(async () => {}, { purpose: "read what the lake records", attachOnly: true, ...(o.signal ? { signal: o.signal } : {}) });
-      attached = true;
       lease = await warehouse.holdLease({
         what: o.unattended ? "an unattended run" : o.trigger === "schedule" ? "a scheduled run" : "a run by hand",
         runId: o.runId ?? null, ...(o.noWait ? { waitMs: 0 } : {}), ...(o.signal ? { signal: o.signal } : {}),
@@ -669,9 +665,9 @@ async function readTheLake(o: RunnerOptions, warehouse: DuckWarehouse, events: E
       await lease?.release();
       const err = croftError(e);
       if (!err || err.code === "DB_BUSY" || err.code === "LAKE_LEASE_LOST" || err.code === "INTERRUPTED") throw e;
-      // An attach that lasted a connect timeout has waited already (an address that answers nothing, tried more than
-      // once by the attach itself); trying again is for a catalog that is restarting, which refuses at once.
-      const delay = attached || performance.now() - started < connectMs ? delays[attempt] : undefined;
+      // Every delay is tried, also after an attach that waited out its connect timeouts: a host that was away that
+      // long may be back after the next one, and a run that waits is better than one that fails.
+      const delay = delays[attempt];
       if (!err.problem.retryable || delay === undefined) return { why: err };
       const event: RunEvent = { type: "retry", asset: "the lake", code: err.code, nextRetryAt: formatInstant(new Date(Date.now() + delay), o.project.timezone) };
       if (events) events.emit(event);
@@ -924,6 +920,8 @@ async function runSteps(o: RunnerOptions): Promise<RunOutcome> {
       // the lake is refused it (db/lease-lost.ts), and its next run sends it.
       const sent = lakeRead && warehouse
         ? await sendHistory({ project, env, warehouse, runs, ending: { runId, status, summary: stored }, heldSinceRead: true }) : null;
+      // On the run's own result, so that whoever follows it or asks `croft wait` is told.
+      stored.problems.push(...redactValue(takeUnsent(), env));
       runs.finishRun(runId, status, stored);
       sent?.();
       // Whatever the run's end: a failed run kept its staging for 3 days "for inspection" (7 MB in a lake trial), and nothing reads it: the

@@ -284,7 +284,7 @@ export function importAnew(project: Project, code: ProjectCode, steps: readonly 
     for (const w of run) requireAll(store, w.files, code.awaits, w.sink, time);
     const out = new Map<string, Imported>();
     for (const { step, bad, sink } of wanted) {
-      const loaded = await captureOutput(sink, () => loadTsAsset({ name: step.asset, file: step.file, path: step.path }, { root: project.root, timezone: project.timezone }));
+      const loaded = await captureOutput(sink, () => loadTsAsset({ name: step.asset, file: step.file, path: step.path }, { root: project.root, timezone: project.timezone }, { isolated: true }));
       out.set(step.asset, {
         loaded, output: sink.lines,
         ...(bad ? { unstubbable: { package: bad.package, file: relative(real(project.root), bad.file) } } : {}),

@@ -2,6 +2,12 @@
 // the bytes, so the count is the same on any machine). Each is a ceiling a little above what was measured, so that a
 // change that asks the catalog more is seen. 0.6.0 took 265 for a run with nothing new and 96 for a delete that asks;
 // what is above that pays for the lease (D215) and the run history in the lake (D216).
+//
+// Two costs older than these stay. DuckDB's connection pool asks `SELECT 1` before it hands out a connection, about 25
+// trips of a run with nothing new: with pg_pool_health_check_query = '' a connection the catalog ended between leases,
+// or a restart of its Postgres, fails the next command (db/lake-warehouse.test.ts, tried). And DuckLake asks the column
+// statistics of the files once for each filtered read of a table, about 20: it has no setting for that, and reading
+// croft's tables without their filters would change many queries to save one trip each.
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { writeFileSync } from "node:fs";
 import { join } from "node:path";

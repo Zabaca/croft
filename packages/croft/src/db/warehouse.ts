@@ -35,6 +35,7 @@ import { type AccessMode, canonicalPath, connect, type LockConflict, lockConflic
 import { bookkeepingOf, seqResetSql } from "./bookkeeping.ts";
 import * as intents from "./intent.ts";
 import { FENCE_KEY, holdLease, type Lease } from "./lake-lease.ts";
+import { hasSourcesToShare, SOURCE_KEY, sourcesToShare } from "../project/source-hash.ts";
 import { lostLeases } from "./lease-lost.ts";
 import { testPause } from "./test-pause.ts";
 import {
@@ -835,12 +836,15 @@ export class DuckWarehouse implements Warehouse {
   private async recordWriter(tx: LeaseSql, runId: string | undefined, leased: boolean): Promise<void> {
     // A write that commits with no _croft state (a body that made none) gets it here, so it is recorded like the rest.
     if (!(await hasState(tx))) await ensureState(tx, { bookkeeping: "log" });
-    const rows = await tx.all<{ key: string; value: string }>(`SELECT key, value FROM _croft.meta WHERE key LIKE '${WRITER_PREFIX}%'`);
+    // With them, what code hashes were made from, for the machines on another Bun (project/source-hash.ts, D218): one
+    // read and one write of _croft.meta serve both, so that sharing them costs the lake no round trip.
+    const rows = await tx.all<{ key: string; value: string }>(`SELECT key, value FROM _croft.meta WHERE key LIKE '${WRITER_PREFIX}%'`
+      + (hasSourcesToShare(this.stateDir) ? ` OR key LIKE '${SOURCE_KEY}%'` : ""));
     const record = writerRecord(runId || null, clockNow(), rows, { lease: leased });
     // Found by this write (not carried over), since a write of this machine's own: a croft that takes no turns wrote
     // meanwhile, and may be writing now.
     if (leased && record.crossed?.seen === record.at && rows.some((r) => r.key === writerKey(record.machine))) this.unleasedWrite = record.crossed;
-    await (await bookkeepingOf(tx)).upsert("meta", { key: "$1", value: "$2" }, [writerKey(record.machine), JSON.stringify(record)]);
+    await (await bookkeepingOf(tx)).setMeta([[writerKey(record.machine), JSON.stringify(record)], ...sourcesToShare(this.stateDir, rows)]);
   }
 
   private async open(kind: "read" | "write", waitMs: number, runId?: string, signal?: AbortSignal): Promise<DuckDBInstance> {
@@ -983,7 +987,10 @@ export class DuckWarehouse implements Warehouse {
   /** Close synchronously at process exit. */
   closeSyncForExit(): void {
     if (this.closeTimer) clearTimeout(this.closeTimer);
-    if (this.abandoned) return;
+    // A lake still in use when the process ends (a stopped run gave up waiting for it) may have a statement the catalog
+    // never answers, holding DuckDB's lock: closing would block this thread for good, inside process.exit, where no
+    // timer fires. Nothing of a lake is on this disk to close.
+    if (this.abandoned || (this.lake && this.leases > 0)) return;
     for (const c of this.conns) {
       try {
         c.disconnectSync();

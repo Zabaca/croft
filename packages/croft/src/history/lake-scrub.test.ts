@@ -102,6 +102,49 @@ describe("what croft was never told of", () => {
   });
 });
 
+describe("ordinary text", () => {
+  test("is left alone: a name is matched whole, a key by its length and alphabet", () => {
+    for (const said of [
+      "GET https://api.test/v1/orders?author=bob&design=1&keyword=shoes&sort_key=name&monkey=2 404",
+      "Error in assets/sk-learning-data.ts:12:3", "Error in assets/task-sk-12345678.ts", "assets/sk-metrics-collector-for-orders.ts failed",
+      "/srv/tokens/signature=v4/file.csv", "s3://bucket/in/secret=1/part-0.parquet not found",
+      `syntax error at or near "token" LINE 3: WHERE token = 5 AND a = 1`,
+      "cookie: expired, log in again at https://x.test/login?next=a", "authorization: failed for user x on host y", "x-api-key: missing",
+      "add API_KEY=... to .env", "secret_santa=hat api_key_hint=spelled author: bob", `{"token_count": "12", "secretary": "Ann"}`,
+    ]) expect(scrubText(said)).toBe(said);
+  });
+
+  test("and what is named for a secret still goes", () => {
+    for (const [said, secret] of [
+      ["?key=AIzaKEY11 refused", "AIzaKEY11"], ["?authToken=TOK22abc", "TOK22abc"], ["?session=SESS33", "SESS33"], ["?code=CODE44x", "CODE44x"],
+      ["apiKey=CAMEL55", "CAMEL55"], ["x.password=DOT66pw", "DOT66pw"], ["token=1234567", "1234567"], ["password = 1234", "1234"],
+      ["Cookie: sid=COOKIE77", "COOKIE77"], ["authorization: abcDEF8812", "abcDEF8812"],
+      [`Incorrect key ${["sk-", "Ab3".repeat(12)].join("")}`, "Ab3Ab3"],
+    ] as const) expect(scrubText(said), said).not.toContain(secret);
+  });
+});
+
+// A sampled value is looked for in the words an error says, never in what the record is found and ordered by.
+describe("a record's own fields", () => {
+  test("keep their times, ids, statuses and names whatever a sampled row held", () => {
+    const run = { id: "r_20261224_1200_abcd", job: "nightly", status: "failed", startedAt: "2026-12-24T12:00:00.000Z", finishedAt: "2026-12-24T12:00:01.000Z", argv: ["run", "orders"] };
+    const step = { runId: run.id, asset: "orders", status: "failed", reason: "requested", startedAt: run.startedAt, finishedAt: run.finishedAt };
+    const message = 'column v is pinned DATE, but 1 value do not cast to it exactly (e.g. "2026-12")';
+    const samples = [{ row: 1, value: "2026-12" }, { row: 2, value: "failed" }, { row: 3, value: "orders" }, { row: 4, value: "nightly" }];
+    const record = scrubRecord({
+      run, steps: [{ ...step, error: { severity: "error", code: "TYPE_PIN_VIOLATION", message, hint: "h", details: { samples } } }],
+      logs: { orders: ["got 2026-12", "nightly failed"] }, requests: [["2026-12.test", "2026-12-24T12:00", 1]],
+    });
+    expect(record.run).toEqual(run);
+    expect({ ...record.steps[0]!, error: null }).toEqual({ ...step, error: null });
+    expect(record.requests).toEqual([["2026-12.test", "2026-12-24T12:00", 1]]);
+    expect(Object.keys(record.logs)).toEqual(["orders"]);
+    expect(record.steps[0]!.error.code).toBe("TYPE_PIN_VIOLATION");
+    expect(record.steps[0]!.error.message).not.toContain("2026-12");
+    expect(record.logs.orders).toEqual(["got [redacted]", "[redacted] [redacted]"]);
+  });
+});
+
 describe("a confirmation token", () => {
   const { env } = withEnv("PIN=4417", "DATASET=orders");
   const at = (command: string) => staysHere({ command, impact: { asset: "orders", action: "delete", rows: 1, downstream: [] } }, env);
@@ -129,7 +172,7 @@ describe("the record of a run", () => {
       const error = { severity: "error" as const, code: "ASSET_CODE_ERROR" as const, message: said, hint: "pin 4417", docs: "croft docs ASSET_CODE_ERROR" };
       runs.finishStep(run.id, "a", 1, { status: "failed", error });
       runs.finishRun(run.id, "failed", {
-        data: { runId: run.id, status: "failed", steps: [], note: said }, problems: [error],
+        data: { runId: run.id, status: "failed", steps: [] }, problems: [error, { ...error, severity: "warning" }],
         next: [{ command: "croft delete a --where \"pin = '4417'\"", reason: "again" }],
       });
       mkdirSync(logDir(stateDir, run.id), { recursive: true });

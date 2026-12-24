@@ -11,6 +11,9 @@ A new DuckDB holds nothing: after croft 0.4's upgrade to DuckDB 2.0 every SQL as
 whose file is the one a person ran keeps its approval. The scheduler rebuilds it once and approves the new hash. An
 asset edited since it was last run by hand is held as always.
 
+A new Bun holds nothing, where croft recorded the asset's source before the upgrade (croft docs
+EDITED_SINCE_LAST_RUN says when it could not). After a Bun upgrade, croft schedule status shows what is held.
+
 What to do: check the change, then run it by hand once.
 
 - croft validate --json, then croft preview <asset>: read columns, checks, diff and samples. A preview that

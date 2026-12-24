@@ -437,8 +437,10 @@ export interface Lease {
   release(): Promise<void>;
 }
 
-function withClock(h: Held, nowMs: number | undefined): Held {
-  if (nowMs !== undefined) h.dbAheadMs = nowMs - Date.now();
+/** `asked`: this process's time before the question. The nearer of it and now counts, so that a machine that slept while
+ *  it was asking is not thereby wrong. */
+function withClock(h: Held, nowMs: number | undefined, asked: number): Held {
+  if (nowMs !== undefined) h.dbAheadMs = [nowMs - asked, nowMs - Date.now()].reduce((a, b) => (Math.abs(a) <= Math.abs(b) ? a : b));
   return h;
 }
 
@@ -524,10 +526,11 @@ async function take(spec: LeaseSpec, o: HoldOptions): Promise<Held> {
         const record = readRecord(stateDir, label);
         const rest = record ? others(record) : [];
         if (record && rest.length) {
+          const asked = Date.now();
           const r = await keeper.send({ cmd: "join", name: WRITER_ROW, holder: record.holder, fence: record.fence });
           if (r.ok) {
             writeRecord(stateDir, { ...record, owners: [...rest, me], dirty: record.dirty === true || killedOne(record) });
-            return withClock(new Held(spec, keeper, record.holder, record.fence, true, record.clean, o.runId), r.nowMs);
+            return withClock(new Held(spec, keeper, record.holder, record.fence, true, record.clean, o.runId), r.nowMs, asked);
           }
           if (r.why === "error") return r;
           removeRecord(stateDir);
@@ -535,10 +538,11 @@ async function take(spec: LeaseSpec, o: HoldOptions): Promise<Held> {
         // A croft of this folder that was killed left its lease running: nothing else holds it, so it is taken back now.
         const holder = randomUUID();
         const dead = record && ours(record) ? { replaces: record.holder } : {};
+        const asked = Date.now();
         const r = await keeper.send({ cmd: "take", name: WRITER_ROW, holder, what: o.what, host: hostname(), runId: o.runId, ...dead });
         if (!r.ok) return r;
         writeRecord(stateDir, { lake: label, holder, fence: r.fence!, owners: [me], host: hostname(), machine: machineId(), pidNamespace: pidNamespace(), clean: r.clean === true });
-        return withClock(new Held(spec, keeper, holder, r.fence!, false, r.clean === true, o.runId), r.nowMs);
+        return withClock(new Held(spec, keeper, holder, r.fence!, false, r.clean === true, o.runId), r.nowMs, asked);
       });
       if (got instanceof Held) return got;
       const waited = Math.round(performance.now() - started);

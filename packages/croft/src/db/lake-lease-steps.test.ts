@@ -312,6 +312,31 @@ export default ingest({
       expect(later.code).toBe(4);
     }, 180_000);
 
+    // The statement the lake never answers holds DuckDB's lock, and closing the lake on the way out would wait for it
+    // with no timer able to fire. The lease here is long: nothing but the way out can end the process in time.
+    maybe("an unattended run stopped while the lake, gone silent, is being told its end: it ends with its result", async () => {
+      const lake = await rig.lake();
+      // Held back a little, so that the send is still going when it is cut.
+      const proxy = delayProxy(rig.pg.port, 5);
+      api.feed("tides", { total: 4 });
+      const a = makeMachine({ api, extensionDir: ready.dir, times: "120000,20000,2000" },
+        { ...lake, block: { ...lake.block, catalog: { ...(lake.block.catalog as object), port: proxy.port } } }, "a", ["tides"]);
+      const config = JSON.parse(readFileSync(join(a.root, "croft.json"), "utf8"));
+      writeFileSync(join(a.root, "croft.json"), JSON.stringify({ ...config, jobs: { nightly: { after: { command: ["true"] } } } }));
+      expect((await run(a).done).code).toBe(0);
+      const cmd = start(a, "run", "--unattended", "--job", "nightly");
+      await until(() => cmd.out().includes("after command finished"), 60_000);
+      // Well into the last write, the one that records how the after command ended: a statement of it holds DuckDB's lock.
+      const inside = proxy.trips() + 75;
+      proxy.dropAfter(inside);
+      await until(() => proxy.trips() >= inside, 60_000);
+      for (const p of tree(cmd.pid)) signal(p, "SIGTERM");
+      const r = await cmd.done;
+      expect(r.code, r.stdout + r.stderr).toBe(0);
+      expect(r.stderr).toContain("the lake could not be told how the after command ended");
+      proxy.stop();
+    }, 120_000);
+
     maybe("one too stuck to answer at all is killed by its keeper", async () => {
       const { proxy, a } = await behind("gauges");
       const marker = join(a.root, "paused");

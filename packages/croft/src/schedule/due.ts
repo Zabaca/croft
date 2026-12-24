@@ -351,7 +351,7 @@ async function bundle(root: string, path: string, timezone: string): Promise<Bun
   const files = new Set<string>([relPath(root, path)]);
   // Bun.build's own inputs (anything the bundle includes, wherever it is), and the import scan's (JSON and the
   // other files it follows, also when the bundle fails).
-  for (const f of (b as { inputs?: string[] }).inputs ?? await bundleInputs(path)) files.add(relPath(root, f));
+  for (const f of b.ok ? b.inputs : await bundleInputs(path)) files.add(relPath(root, f));
   try {
     for (const f of ts.scanImportGraph(path, root).files) files.add(relPath(root, f));
   } catch {

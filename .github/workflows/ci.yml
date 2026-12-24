@@ -163,8 +163,9 @@ jobs:
         run: bun scripts/smoke.ts
 
   # What Bun has changed between versions is also tested on the newest Bun croft is tested on, BUN_TESTED (DESIGN.md D217): the test kit, which
-  # runs under a project's own `bun test` and reaches into the environment object and node:http, and the names Bun's Postgres client gives a
-  # failed connection (to a command that reads, and to one that takes a lake's lease) and the signals its keeper answers. The smoke of `latest` runs neither. A job of its own, so the suite takes no longer.
+  # runs under a project's own `bun test` and reaches into the environment object and node:http, the names Bun's Postgres client gives a
+  # failed connection (to a command that reads, and to one that takes a lake's lease), the signals its keeper answers, and what Bun.build
+  # says an asset loads (the source hash, D218). The smoke of `latest` runs none of them. A job of its own, so the suite takes no longer.
   test-bun:
     name: ubuntu-24.04 · bun 1.4.5 · what Bun versions change
     needs: changes
@@ -183,7 +184,7 @@ jobs:
         working-directory: packages/croft
         env:
           CROFT_CI: "1"
-        run: bun test --timeout 60000 src/testing src/history/lake-mark.test.ts src/db/lake-lease-keeper.test.ts
+        run: bun test --timeout 60000 src/testing src/history/lake-mark.test.ts src/db/lake-lease-keeper.test.ts src/project/source-hash.test.ts
 
   # The suite with croft's bookkeeping kept as a lake keeps it, an append-only log on a plain DuckDB file (DESIGN.md D132): no Postgres for
   # the lake, no lake. A job of its own, beside the others, so neither run lengthens the other. One platform is enough, since the log is
