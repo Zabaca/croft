@@ -209,6 +209,17 @@ export function summaryFromRecords(run: RunRecord, steps: StepRecord[], lost?: P
       retryable: true,
     }));
   }
+  // What a lake says of a run it was not told the end of (history/lake-history.ts).
+  if (run.status === "after_pending" || run.status === "unrecorded") {
+    problems.push(problem("RUN_OUTCOME_UNKNOWN", {
+      runId: run.id,
+      message: run.status === "after_pending" ? `run ${run.id} loaded its data, and the lake was never told how its after command ended`
+        : `run ${run.id} stopped holding the lake without recording its end: it may have finished, or stopped part way`,
+      hint: run.status === "after_pending" ? "it is not counted as a good run: look at the machine that ran it (croft logs --runs there), or run the job again"
+        : "it is not counted as a good run: what a step committed stays, so check croft status, look at the machine that ran it, or run it again",
+      retryable: true,
+    }));
+  }
   const exit = run.status === "succeeded" ? 0 : run.status === "interrupted" ? 130 : why ? exitCodeFor(problems) : 1;
   const next = run.status === "succeeded" ? [] : results.filter((r) => r.status === "failed").map((r) => ({ command: `croft logs ${r.asset} --failed`, reason: `see why ${r.asset} failed` }));
   return { data: { runId: run.id, status: run.status, steps: results }, problems, next, exit, ok: run.status === "succeeded" };

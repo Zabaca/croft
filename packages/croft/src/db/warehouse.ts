@@ -675,7 +675,7 @@ export class DuckWarehouse implements Warehouse {
     try {
       release = await this.writeLock!.acquire({
         waitMs: o?.waitMs ?? this.waitCap("write"), runId: o?.runId ?? null, ...(o?.asset ? { asset: o.asset } : {}), label, ...(o?.signal ? { signal: o.signal } : {}),
-        noticeAfterMs: this.o.noticeAfterMs ?? 2000, onWait: (h, ms) => this.o.onWait?.(h, ms),
+        noticeAfterMs: this.o.noticeAfterMs ?? 2000, onWait: (h, ms) => this.told(h, ms),
         busy: (h, waited) => this.busyError(h ?? { pid: null, program: "croft" }, true, waited, "write"),
         aborted: () => waitAborted(o!.signal!),
       });
@@ -786,11 +786,21 @@ export class DuckWarehouse implements Warehouse {
     return lease;
   }
 
+  /** Say that this command waits. A warehouse outlives the command part that opened it, so what it was given to say it
+   *  with may be closed by now (the run's history, at its end): that stops no wait. */
+  private told(holder: LockHolder, waitedMs: number): void {
+    try {
+      this.o.onWait?.(holder, waitedMs);
+    } catch {
+      // The wait goes on without the notice.
+    }
+  }
+
   private takeLease(o: { what: string; runId?: string | null; waitMs?: number; signal?: AbortSignal }): Promise<Lease> {
     return holdLease(this.lake!.lease!(), {
       what: o.what, runId: o.runId || null, waitMs: o.waitMs ?? this.waitCap("write"), ...(o.signal ? { signal: o.signal } : {}),
       ...(this.o.noticeAfterMs !== undefined ? { noticeAfterMs: this.o.noticeAfterMs } : {}),
-      onWait: (h, ms) => this.o.onWait?.({ pid: null, program: "croft", action: "write", since: h.since, host: h.host, what: h.what, ...(h.runId ? { runId: h.runId } : {}) }, ms),
+      onWait: (h, ms) => this.told({ pid: null, program: "croft", action: "write", since: h.since, host: h.host, what: h.what, ...(h.runId ? { runId: h.runId } : {}) }, ms),
     });
   }
 

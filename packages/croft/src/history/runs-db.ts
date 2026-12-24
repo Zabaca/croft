@@ -59,14 +59,16 @@ const MIGRATIONS: readonly (string | ((db: Database) => void))[] = [
 ];
 export const SCHEMA_VERSION = MIGRATIONS.length;
 
-export type RunStatus = "running" | "succeeded" | "failed" | "crashed" | "interrupted";
+/** `after_pending` and `unrecorded` are what a lake's history says of a run whose end it was not told (D216): the after
+ *  command had not ended, or the machine stopped holding the lake without recording one. Neither is a good run. */
+export type RunStatus = "running" | "succeeded" | "failed" | "crashed" | "interrupted" | "after_pending" | "unrecorded";
 export type RunTrigger = "manual" | "schedule" | "confirm" | (string & {});
 /** StepResult statuses, plus the states a step passes through or ends in outside a normal finish. */
 export type StepStatus = "running" | "ok" | "failed" | "skipped" | "unchanged" | "interrupted" | "crashed";
 export type CatalogSource = "run" | "preview" | "pins";
 
 /** Step and run statuses that mean "look here with `logs --failed`". */
-export const FAILED_STATUSES = ["failed", "crashed", "interrupted"] as const;
+export const FAILED_STATUSES = ["failed", "crashed", "interrupted", "after_pending", "unrecorded"] as const;
 
 export interface RunRecord {
   id: string; trigger: RunTrigger; human: boolean; argv: string[];
@@ -750,6 +752,11 @@ export class RunsDb {
   /** Ended runs the lake does not have as they stand, oldest first. */
   unsentRuns(limit = 200): RunRecord[] {
     return (this.sqlite.query("SELECT * FROM runs WHERE lake IS NULL AND status <> 'running' ORDER BY started_at LIMIT ?").all(limit) as RunRow[]).map(toRun);
+  }
+
+  /** A sent run is to be sent again: what the lake has of it no longer says it all. */
+  unsend(id: string): void {
+    this.sqlite.query("UPDATE runs SET lake = CASE WHEN lake = 'local' THEN lake END WHERE id = ?").run(id);
   }
 
   markSent(id: string, rev: string): void {

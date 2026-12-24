@@ -9,6 +9,8 @@ import { cli, cleanup, makeProject, type CliResult, writeFiles } from "../cli/co
 import { lakeRigReady, type LakeRig, type RigLake, startLakeRig, useLake } from "../db/lake-testkit.ts";
 import { closeAllWarehouses, openWarehouse } from "../db/warehouse.ts";
 import { currentIdentity } from "../core/proc.ts";
+import { signal, tree } from "../db/lease-machines-testkit.ts";
+import { until } from "../run/testkit.ts";
 import { writeChildRecord } from "./logs.ts";
 import { RunsDb } from "./runs-db.ts";
 import { applyHistory, ensureHistory, KEEP_HISTORY, type LakeRun, pruneHistory, putRuns } from "./lake-history.ts";
@@ -224,7 +226,73 @@ export default ingest({ key: "id", async *rows({ http }) { yield await (await ht
     expect(codes(await at(a, 32, ["status"]))).not.toContain("JOB_OVERDUE");
   }, 180_000);
 
-  maybe("a run whose machine stopped is recorded as crashed by the next one to take the lake", async () => {
+  /** An unattended run whose after command waits for files/go and exits with what it holds. Resolves once that command
+   *  runs; `end` lets it finish and returns the run's result. */
+  async function inAfter(lake: RigLake) {
+    const a = machine(lake, "machine-a", { config: { jobs: { nightly: { overdueAfterHours: 24 } }, after: { command: ["sh", "files/after.sh"] } } });
+    writeFiles(a.root, { "files/after.sh": "touch files/started\nwhile [ ! -f files/go ]; do sleep 0.2; done\nexit $(cat files/go)\n" });
+    const child = Bun.spawn([process.execPath, join(import.meta.dir, "../../bin/croft.mjs"), "run", "--unattended", "--job", "nightly", "--json"], {
+      cwd: a.root, stdout: "pipe", stderr: "pipe", env: { PATH: process.env.PATH!, HOME: process.env.HOME!, ...a.env },
+    });
+    await until(() => existsSync(join(a.root, "files/started")), 90_000);
+    const end = async (exit: number) => {
+      writeFiles(a.root, { "files/go": String(exit) });
+      const [stdout, stderr, code] = await Promise.all([new Response(child.stdout).text(), new Response(child.stderr).text(), child.exited]);
+      return { stdout, stderr, code, json: JSON.parse(stdout) };
+    };
+    return { a, child, end };
+  }
+  /** The runs another machine lists, by status. */
+  const statuses = async (m: Machine): Promise<string[]> => {
+    const listed = await croft(m, ["logs", "--runs"]);
+    return listed.json.data.runs.map((r: any) => r.status);
+  };
+
+  maybe("until its after command ends, an unattended run is not a good one on another machine; then it is what it ended as", async () => {
+    const lake = await rig.lake();
+    const { a, end } = await inAfter(lake);
+    const b = machine(lake, "machine-b", { from: a });
+    expect(await statuses(b)).toEqual(["after_pending"]);
+    const [runId] = (await croft(b, ["logs", "--runs"])).json.data.runs.map((r: any) => r.runId ?? r.id);
+    const waited = await croft(b, ["wait", runId]);
+    expect([waited.exit, waited.json.data.status, codes(waited)], waited.stdout).toEqual([1, "after_pending", ["RUN_OUTCOME_UNKNOWN"]]);
+    const done = await end(0);
+    expect(done.code, done.stdout + done.stderr).toBe(0);
+    expect(await statuses(b)).toEqual(["succeeded"]);
+  }, 180_000);
+
+  maybe("an after command that failed while another machine held the lake is recorded once the lake is free", async () => {
+    const lake = await rig.lake();
+    const { a, end } = await inAfter(lake);
+    await rig.pg.sql(`UPDATE public.croft_lease SET holder = 'other', run_id = NULL, what = 'a scheduled run', host = 'elsewhere', clean = false,
+      expires_at = clock_timestamp() + interval '15 seconds' WHERE name = 'writer'`, lake.db);
+    const done = await end(1);
+    expect([done.code, codes(done as never).includes("AFTER_FAILED")], done.stdout + done.stderr).toEqual([1, true]);
+    expect(await statuses(machine(lake, "machine-b", { from: a }))).toEqual(["failed"]);
+  }, 180_000);
+
+  maybe("a run killed in its after command, on a machine that is gone, never counts as good", async () => {
+    const lake = await rig.lake();
+    const { a, child } = await inAfter(lake);
+    for (const pid of tree(child.pid)) signal(pid, "SIGKILL");
+    await child.exited;
+    const b = machine(lake, "machine-b", { from: a });
+    expect(await statuses(b)).toEqual(["after_pending"]);
+  }, 180_000);
+
+  maybe("the note of a holder that stopped replaces no record its run had made", async () => {
+    const lake = await rig.lake();
+    const a = machine(lake, "machine-a");
+    const first = await run(a);
+    await rig.pg.sql(`UPDATE public.croft_lease SET holder = 'gone', run_id = '${first.json.data.runId}', what = 'a scheduled run', host = 'old-box',
+      expires_at = clock_timestamp() WHERE name = 'writer'`, lake.db);
+    await run(machine(lake, "machine-b", { from: a }));
+    const c = machine(lake, "machine-c", { from: a });
+    const listed = await croft(c, ["logs", "--runs"]);
+    expect(listed.json.data.runs.find((r: any) => (r.runId ?? r.id) === first.json.data.runId)?.status, listed.stdout).toBe("succeeded");
+  }, 180_000);
+
+  maybe("a run whose machine stopped is noted by the next one to take the lake: its end was not recorded", async () => {
     const lake = await rig.lake();
     const a = machine(lake, "machine-a");
     await run(a);
@@ -236,7 +304,10 @@ export default ingest({ key: "id", async *rows({ http }) { yield await (await ht
     const c = machine(lake, "machine-c", { from: a });
     const listed = await croft(c, ["logs", "--runs"]);
     const dead = listed.json.data.runs.find((r: any) => (r.runId ?? r.id) === "r_0301_0000_dead");
-    expect(dead?.status, listed.stdout).toBe("crashed");
+    expect(dead?.status, listed.stdout).toBe("unrecorded");
+    const waited = await croft(c, ["wait", "r_0301_0000_dead"]);
+    expect([waited.exit, codes(waited)], waited.stdout).toEqual([1, ["RUN_OUTCOME_UNKNOWN"]]);
+    expect((await croft(c, ["logs", "--runs", "--failed"])).json.data.runs.map((r: any) => r.runId ?? r.id)).toContain("r_0301_0000_dead");
     expect(await rig.pg.sql("SELECT coalesce(dead, 'none') FROM public.croft_lease WHERE name = 'writer'", lake.db)).toBe("none");
   }, 180_000);
 
@@ -276,18 +347,41 @@ describe("the records themselves", () => {
     try {
       const note = (id: string) => {
         const r = record(id, null, 0);
-        r.record.run.status = "crashed";
+        r.record.run.status = "unrecorded";
         return r;
       };
       writeChildRecord(stateDir, "r_0630_0000_live", currentIdentity());
       writeChildRecord(stateDir, "r_0630_0000_dead", { ...currentIdentity(), pid: 2 ** 30 });
       applyHistory(db, stateDir, { runs: ["r_0630_0000_live", "r_0630_0000_dead", "r_0630_0000_else"].map(note), confirmations: [], clock: null });
       expect(db.getRun("r_0630_0000_live")).toBeNull();
-      expect(db.getRun("r_0630_0000_dead")?.status).toBe("crashed");
-      expect(db.getRun("r_0630_0000_else")?.status).toBe("crashed");
+      expect(db.getRun("r_0630_0000_dead")?.status).toBe("unrecorded");
+      expect(db.getRun("r_0630_0000_else")?.status).toBe("unrecorded");
     } finally {
       db.close();
       rmSync(stateDir, { recursive: true, force: true });
+    }
+  });
+
+  // A machine killed just after its record landed finds its run unfinished when it next runs, and calls it crashed.
+  test("a crash found later replaces no record of how a run ended", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "croft-history-"));
+    const warehouse = openWarehouse({ path: join(dir, "w.duckdb"), mode: "read_write", timezone: "UTC", root: dir, stateDir: join(dir, ".croft") });
+    try {
+      const as = (id: string, status: LakeRun["run"]["status"]) => {
+        const r = record(id, null, 0);
+        r.record.run.status = status;
+        return r;
+      };
+      const kept = await warehouse.write("test", async (tx) => {
+        await ensureHistory(tx);
+        await putRuns(tx, [as("a", "succeeded"), as("b", "failed"), as("c", "after_pending"), as("d", "unrecorded")]);
+        await putRuns(tx, ["a", "b", "c", "d"].map((id) => as(id, "crashed")));
+        return (await tx.all<{ record: string }>("SELECT record FROM _croft.history ORDER BY run_id")).map((r) => (JSON.parse(r.record) as LakeRun).run.status);
+      });
+      expect(kept).toEqual(["succeeded", "failed", "crashed", "crashed"]);
+    } finally {
+      await warehouse.close();
+      rmSync(dir, { recursive: true, force: true });
     }
   });
 

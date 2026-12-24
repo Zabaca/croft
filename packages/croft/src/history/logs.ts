@@ -3,7 +3,7 @@
 // before the step moves on: a crash loses nothing already logged, and `--follow` in another
 // process sees each line at once. Every line passes through the caller's redact function, which
 // is how `.env` values stay out of logs (§9).
-import { closeSync, fstatSync, mkdirSync, openSync, readFileSync, readSync, renameSync, statSync, writeFileSync, writeSync } from "node:fs";
+import { closeSync, fstatSync, mkdirSync, openSync, readFileSync, readSync, renameSync, rmSync, statSync, writeFileSync, writeSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
 import { formatWithOptions } from "node:util";
@@ -46,6 +46,9 @@ export const NOT_STARTED_RECORD = "_not_started.json";
  *  or by its keeper before ending it. */
 export const LAKE_LOST_RECORD = "_lake_lost.json";
 
+/** An unattended run's after command has not ended: what goes to a lake meanwhile says so (history/lake-history.ts). */
+export const AFTER_PENDING_RECORD = "_after_pending.json";
+
 export function processLogPath(stateDir: string, runId: string): string {
   return join(logDir(stateDir, runId), PROCESS_LOG);
 }
@@ -57,6 +60,10 @@ export function writeRunRecord(stateDir: string, runId: string, name: string, va
   const tmp = join(dir, `.${name}.${process.pid}.tmp`);
   writeFileSync(tmp, `${JSON.stringify(value)}\n`);
   renameSync(tmp, join(dir, name));
+}
+
+export function removeRunRecord(stateDir: string, runId: string, name: string): void {
+  rmSync(join(logDir(stateDir, runId), name), { force: true });
 }
 
 /** A run folder's JSON record, or null when it is missing or unreadable. */

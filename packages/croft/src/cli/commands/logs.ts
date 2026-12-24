@@ -71,6 +71,8 @@ export type LogsData =
 
 export const RUNS_LIMIT = 20;
 const FAILED = new Set<string>(FAILED_STATUSES);
+/** How a status reads to a person, where its name is not how it is said. */
+const STATUS_WORDS: Partial<Record<string, string>> = { after_pending: "after command pending", unrecorded: "end not recorded" };
 
 function parseLines(v: unknown): number {
   if (v === undefined) return DEFAULT_TAIL_LINES;
@@ -365,7 +367,7 @@ export function formatRuns(runs: RunEntry[]): string {
   if (runs.length === 0) return "no runs yet";
   const lines: string[] = [];
   for (const r of runs) {
-    lines.push(`${r.runId}  ${r.status}  ${r.trigger}${r.human ? "" : " (scheduled)"}  ${r.startedAt}${r.durationMs !== null ? `  ${formatDuration(r.durationMs)}` : ""}`);
+    lines.push(`${r.runId}  ${STATUS_WORDS[r.status] ?? r.status}  ${r.trigger}${r.human ? "" : " (scheduled)"}  ${r.startedAt}${r.durationMs !== null ? `  ${formatDuration(r.durationMs)}` : ""}`);
     for (const s of r.steps) {
       const rows = s.rows.in !== null ? `  ${formatCount(s.rows.in)} in, +${formatCount(s.rows.added ?? 0)} added, ${formatCount(s.rows.updated ?? 0)} updated` : "";
       const used = s.usingLastGood ? `  may fail: used data ${spanText(s.usingLastGood.ageSeconds * 1000)} old` : "";

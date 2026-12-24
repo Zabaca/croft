@@ -92,7 +92,7 @@ import { openWarehouse, type DuckWarehouse } from "../db/warehouse.ts";
 import { type Lease, lakeWaitText } from "../db/lake-lease.ts";
 import { allCatalog, type CatalogAsset, cursorState, getCatalog } from "../history/catalog.ts";
 import { acquire, release, tryAcquire, holderOf } from "../history/leases.ts";
-import { logDir, logPath, NOT_STARTED_RECORD, openLog, type LogWriter, writeRunRecord } from "../history/logs.ts";
+import { AFTER_PENDING_RECORD, logDir, logPath, NOT_STARTED_RECORD, openLog, type LogWriter, writeRunRecord } from "../history/logs.ts";
 import { reconcile } from "../history/reconcile.ts";
 import { RunsDb, type RunStatus, type RunTrigger } from "../history/runs-db.ts";
 import { requestBudget } from "../http/budget.ts";
@@ -219,6 +219,8 @@ export interface RunnerOptions {
   noWait?: boolean;
   /** `croft run --unattended`: see the top of this file. The caller passes human and interactive false with it. */
   unattended?: boolean;
+  /** An after command runs once this run ends well: until it has, a lake does not call the run good (D216). */
+  afterFollows?: boolean;
   /** Called with every event (the line is what goes to events.ndjson). */
   onEvent?: (line: string, event: RunEvent) => void;
   /** Aborted by SIGINT/SIGTERM (the command wires them); its reason should be an INTERRUPTED CroftError. */
@@ -910,6 +912,7 @@ async function runSteps(o: RunnerOptions): Promise<RunOutcome> {
       });
       release(runs, runId);
       const stored = redactValue(summary, env);
+      if (o.afterFollows && status === "succeeded" && summary.exit === 0 && !confirmation) writeRunRecord(paths.stateDir, runId, AFTER_PENDING_RECORD, {});
       // Into the lake before runs.sqlite says ended: whoever sees the run ended finds it there (D216). A run that lost
       // the lake writes nothing more, and the next one sends it.
       const sent = lakeRead && warehouse && !lease?.signal.aborted

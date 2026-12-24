@@ -20,7 +20,7 @@ import { recordAlive } from "../core/proc.ts";
 import { AFTER_LOG_FILE } from "../run/after.ts";
 import { redactValue } from "../run/redact.ts";
 import { Confirmations, type StoredConfirmation } from "../safety/confirm.ts";
-import { logDir, logPath, readChildRecord, tail } from "./logs.ts";
+import { AFTER_PENDING_RECORD, logDir, logPath, readChildRecord, readRunRecord, tail } from "./logs.ts";
 import { FAILED_STATUSES, isRunId, type RunRecord, RunsDb, type StepRecord } from "./runs-db.ts";
 
 /** The lake's tables of history, which the first send makes. */
@@ -68,6 +68,8 @@ export interface SendOptions {
   /** The maintenance clock changed here. */
   clock?: boolean;
   now?: Date;
+  /** How long to wait while another machine holds the lake. */
+  waitMs?: number;
 }
 
 /**
@@ -85,13 +87,13 @@ export async function sendHistory(o: SendOptions): Promise<() => void> {
     const ended = [...o.runs.unsentRuns(), ...(ending && o.ending ? [{ ...ending, status: o.ending.status, summary: o.ending.summary, finishedAt: (o.now ?? o.runs.now()).toISOString() }] : [])];
     if (!ended.length && !tokens.length && !o.clock) return nothing;
     const records = ended.map((run) => ({ rev: randomUUID(), record: recordOf(o, run) }));
-    const lease = await o.warehouse.holdLease({ what: "a write", waitMs: SEND_WAIT_MS });
+    const lease = await o.warehouse.holdLease({ what: "a write", waitMs: o.waitMs ?? SEND_WAIT_MS });
     try {
       const dead = lease ? (await lease.dead()).filter((d) => isRunId(d.runId)) : [];
       await o.warehouse.write("record the history", async (tx) => {
         await ensureHistory(tx);
         await putRuns(tx, records);
-        await putRuns(tx, dead.map((d) => ({ rev: randomUUID(), record: crashed(d, o.runs.now()) })), { onlyNew: true });
+        await putRuns(tx, dead.map((d) => ({ rev: randomUUID(), record: unrecorded(d, o.runs.now()) })), { onlyNew: true });
         await putConfirmations(tx, tokens, o.runs.now());
         await putClock(tx, o.runs, o.now ?? o.runs.now());
       }, { runId: o.ending?.runId ?? "", unrecorded: true });
@@ -118,12 +120,12 @@ export async function syncHistory(o: Omit<SendOptions, "ending">): Promise<void>
 }
 
 /** syncHistory for a command that has no warehouse open: one is opened only when there is something to send. */
-export async function syncProject(project: Project, env: ProjectEnv): Promise<void> {
-  if (!project.config.lake) return;
+export async function syncProject(project: Project, env: ProjectEnv, o: { runId?: string; waitMs?: number } = {}): Promise<boolean> {
+  if (!project.config.lake) return true;
   try {
     const runs = RunsDb.open(project.paths.stateDir);
     try {
-      if (!runs.unsentRuns(1).length && !new Confirmations(runs).unsent().length) return;
+      if (!runs.unsentRuns(1).length && !new Confirmations(runs).unsent().length) return true;
       const { openWarehouse } = await import("../db/warehouse.ts");
       const { lakeOption } = await import("../db/lake.ts");
       const warehouse = openWarehouse({
@@ -131,21 +133,25 @@ export async function syncProject(project: Project, env: ProjectEnv): Promise<vo
         ...lakeOption(project, env), isTTY: false, register: false,
       });
       try {
-        await syncHistory({ project, env, warehouse, runs });
+        await syncHistory({ project, env, warehouse, runs, ...(o.waitMs !== undefined ? { waitMs: o.waitMs } : {}) });
       } finally {
         await warehouse.close();
       }
+      return o.runId === undefined || runs.lakeRevisions().get(o.runId) !== null;
     } finally {
       runs.close();
     }
   } catch {
     // The next command that writes sends it.
+    return false;
   }
 }
 
 /** A run of this machine as the lake keeps it, without the values of .env. */
 function recordOf(o: SendOptions, run: RunRecord): LakeRun {
   const stateDir = o.project.paths.stateDir;
+  // Good as far as the data goes, with an after command that has not ended: not a good run yet.
+  if (run.status === "succeeded" && readRunRecord(stateDir, run.id, AFTER_PENDING_RECORD)) run = { ...run, status: "after_pending", summary: null };
   const steps = o.runs.stepsFor(run.id);
   const logs: Record<string, string[]> = {};
   const keep = (key: string, path: string) => {
@@ -178,13 +184,14 @@ function lastLines(path: string, redact: (text: string) => string): string[] {
   return out.reverse();
 }
 
-/** The record of a run whose machine stopped before it could write one: what the lake's lease still said of it. */
-function crashed(d: DeadHolder, now: Date): LakeRun {
+/** A run whose machine stopped holding the lake without recording its end: what the lake's lease still said of it. It may
+ *  have crashed, or have finished and lost the lake before it could say so. */
+function unrecorded(d: DeadHolder, now: Date): LakeRun {
   const trigger = d.what === "a scheduled run" ? "schedule" : d.what === "an unattended run" ? "unattended" : "manual";
   return {
     run: {
       id: d.runId, trigger, human: false, argv: d.what.startsWith("croft ") ? [d.what.slice("croft ".length)] : ["run"],
-      pid: null, procStart: null, bootId: null, startedAt: d.since, finishedAt: now.toISOString(), status: "crashed",
+      pid: null, procStart: null, bootId: null, startedAt: d.since, finishedAt: now.toISOString(), status: "unrecorded",
       summary: null,
     },
     steps: [], logs: {}, requests: [],
@@ -198,18 +205,22 @@ export async function ensureHistory(tx: Sql): Promise<void> {
   for (const [name, columns] of Object.entries(TABLES)) if (!have.has(name)) await tx.exec(`CREATE TABLE IF NOT EXISTS _croft.${name} (${columns})`);
 }
 
+/** What a run says of itself once it has ended: nothing made up later replaces it. */
+const ENDED: readonly string[] = ["succeeded", "failed", "interrupted"];
+
 /**
  * Put run records into the lake (ensureHistory first), each in place of the one of its id; with `onlyNew`, only where
- * there is none. Safe to repeat, and no run has to be ending: records made any other way go in here too.
+ * there is none. A crash, found by a machine that runs again after its record had landed, replaces no record of an end. Safe to repeat, and no run has to be ending: records made any other way go in here too.
  */
 export async function putRuns(tx: Sql, records: readonly { rev: string; record: LakeRun }[], o: { onlyNew?: boolean } = {}): Promise<void> {
   if (!records.length) return;
-  const there = new Set((await tx.all<{ run_id: string }>(
-    `SELECT run_id FROM _croft.history WHERE run_id IN (${records.map((_, i) => `$${i + 1}`).join(", ")})`, records.map((r) => r.record.run.id))).map((r) => r.run_id));
+  const there = new Map((await tx.all<{ run_id: string; record: string }>(
+    `SELECT run_id, record FROM _croft.history WHERE run_id IN (${records.map((_, i) => `$${i + 1}`).join(", ")})`,
+    records.map((r) => r.record.run.id))).map((r) => [r.run_id, (JSON.parse(r.record) as LakeRun).run.status]));
   for (const { rev, record } of records) {
     const { run } = record;
     if (there.has(run.id)) {
-      if (o.onlyNew) continue;
+      if (o.onlyNew || (run.status === "crashed" && ENDED.includes(there.get(run.id)!))) continue;
       await tx.exec(`DELETE FROM _croft.history WHERE run_id = $1`, [run.id]);
     }
     await tx.exec(`INSERT INTO _croft.history VALUES ($1, $2, $3, CAST($4 AS TIMESTAMPTZ), $5)`,
@@ -285,9 +296,9 @@ export function applyHistory(db: RunsDb, stateDir: string, h: LakeHistory): void
     for (const { rev, record } of h.runs) {
       // Changed here since it was asked for: this machine's is the newer.
       if (have.get(record.run.id) === null) continue;
-      // Another machine took the lake from a run that had not recorded itself yet, and noted it as crashed. This one
-      // knows better while that run's process is alive here; its own record replaces the note when it is sent.
-      if (record.run.status === "crashed" && record.run.pid === null && aliveHere(stateDir, record.run.id)) continue;
+      // Another machine took the lake from a run that had not recorded itself yet, and noted that. This one knows better
+      // while that run's process is alive here; its own record replaces the note when it is sent.
+      if (record.run.status === "unrecorded" && aliveHere(stateDir, record.run.id)) continue;
       db.putLakeRun(record.run, record.steps, rev);
       db.putRunRequests(record.run.id, record.requests, new Date(now.getTime() - DAY_MS).toISOString());
     }
