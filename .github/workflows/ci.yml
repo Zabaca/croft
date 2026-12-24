@@ -51,7 +51,7 @@ jobs:
 
   # What gates a pull request, and runs again on a push to main (DESIGN.md D191, D206): the whole suite once, and only there, on Linux x64 glibc and the Bun floor, split in shards so each runs about as
   # long as the others (DESIGN.md §10 "Test strategy", D196: the files are dealt by the seconds each took, not in turn), with the typecheck in shard 1. Every other platform and Bun version
-  # runs the smoke (the `smoke` job below) and nothing more (D206). There is no macOS job (D190).
+  # runs the smoke (the `smoke` job below) and nothing more (D206), but for `test-bun` below, which runs the tests of what Bun versions change on BUN_TESTED (D217). There is no macOS job (D190).
   test:
     name: ubuntu-24.04 · bun 1.3.14 · shard ${{ matrix.shard }}/7
     needs: changes
@@ -161,6 +161,29 @@ jobs:
         env:
           CROFT_EXTENSION_DIR: ${{ runner.temp }}/croft-extensions
         run: bun scripts/smoke.ts
+
+  # What Bun has changed between versions is also tested on the newest Bun croft is tested on, BUN_TESTED (DESIGN.md D217): the test kit, which
+  # runs under a project's own `bun test` and reaches into the environment object and node:http, and the names Bun's Postgres client gives a
+  # failed connection (to a command that reads, and to one that takes a lake's lease) and the signals its keeper answers. The smoke of `latest` runs neither. A job of its own, so the suite takes no longer.
+  test-bun:
+    name: ubuntu-24.04 · bun 1.4.5 · what Bun versions change
+    needs: changes
+    if: needs.changes.outputs.croft == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: "1.4.5"
+      - name: git identity
+        run: git config --global user.email ci@zabaca.com && git config --global user.name "croft ci"
+      - run: bun install --frozen-lockfile
+      - name: test
+        working-directory: packages/croft
+        env:
+          CROFT_CI: "1"
+        run: bun test --timeout 60000 src/testing src/history/lake-mark.test.ts src/db/lake-lease-keeper.test.ts
 
   # The suite with croft's bookkeeping kept as a lake keeps it, an append-only log on a plain DuckDB file (DESIGN.md D132): no Postgres for
   # the lake, no lake. A job of its own, beside the others, so neither run lengthens the other. One platform is enough, since the log is

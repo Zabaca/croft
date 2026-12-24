@@ -8,7 +8,7 @@
 // version. Every write to a lake, `_croft`'s included, is a snapshot.
 import { dirname, join } from "node:path";
 import { CroftError } from "../core/errors.ts";
-import { catalogClient } from "../db/catalog-client.ts";
+import { catalogClient, UNREACHED_CODES } from "../db/catalog-client.ts";
 import { CROFT_VERSION } from "../db/state.ts";
 import type { ProjectEnv } from "../project/env.ts";
 import type { Project } from "../project/root.ts";
@@ -25,9 +25,6 @@ export type Probe =
   | { kind: "unreached"; error: CroftError }
   /** It answered, and there is no mark to read (no lake yet, a login or a certificate refused): the attach says what. */
   | { kind: "unknown" };
-
-/** No answer: the connection was not made, or nothing came back on it. */
-const UNANSWERED = new Set(["ERR_POSTGRES_CONNECTION_TIMEOUT", "ERR_POSTGRES_CONNECTION_CLOSED"]);
 
 const QUERY = `SELECT (SELECT oid::text FROM pg_database WHERE datname = current_database()) AS db,
   'public.ducklake_snapshot'::regclass::oid::text AS tbl, snapshot_id::text AS id, extract(epoch FROM snapshot_time)::text AS at
@@ -46,7 +43,7 @@ export async function probeLake(project: Project, env: ProjectEnv, access: "read
     const row = (answer.rows as { db: string; tbl: string; id: string; at: string }[])[0];
     return row ? { kind: "mark", mark: JSON.stringify([CROFT_VERSION, host, port, database, row.db, row.tbl, row.id, row.at]) } : { kind: "unknown" };
   }
-  if (answer.code === null || !UNANSWERED.has(answer.code)) return { kind: "unknown" };
+  if (answer.code === null || !UNREACHED_CODES.has(answer.code)) return { kind: "unknown" };
   return {
     kind: "unreached",
     error: new CroftError("LAKE_ATTACH_FAILED", {

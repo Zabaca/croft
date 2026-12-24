@@ -1,8 +1,11 @@
 import { afterAll, describe, expect, test } from "bun:test";
+import { execFileSync } from "node:child_process";
 import { existsSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
+import { Agent, request } from "node:http";
 import { join } from "node:path";
 import { cleanupProjects, cli, makeProject, writeFiles } from "../run/testkit.ts";
 import { build, type TestRequest } from "./index.ts";
+import { newRequests, withRequests } from "./sandbox.ts";
 
 afterAll(cleanupProjects);
 
@@ -183,6 +186,67 @@ describe("code over a stubbed http, secrets, since and clock", () => {
       await expect(build("a", { root, http: () => undefined })).rejects.toThrow(/did not stub/);
       await expect(build("b", { root })).rejects.toThrow(/b made a request the test did not stub: POST/);
       expect(reached).toBe(0);
+    } finally {
+      server.stop(true);
+    }
+  });
+
+  test("a refused request leaves an agent that other code shares as it was", async () => {
+    const server = Bun.serve({ port: 0, fetch: () => new Response("ok") });
+    const agent = new Agent({ keepAlive: true, maxSockets: 1 });
+    const ask = (path: string) => new Promise<string>((done) => {
+      const r = request({ host: "127.0.0.1", port: server.port, path, agent }, (res) => { res.resume(); res.on("end", () => done("answered")); });
+      r.on("error", (e) => done(e.message));
+      r.end();
+    });
+    try {
+      expect(await ask("/before")).toBe("answered");
+      await expect(withRequests(newRequests(), async () => ask("/inside"))).rejects.toThrow(/GET http:\/\/127.0.0.1\/inside \(node:http\)\. Nothing was sent/);
+      // A wedged agent never answers: the test's own time limit is what catches it.
+      expect(await ask("/after")).toBe("answered");
+    } finally {
+      agent.destroy();
+      server.stop(true);
+    }
+  });
+
+  test("no way of sending with node:http gets a byte to a server", async () => {
+    const arrived: string[] = [];
+    const server = Bun.listen({ hostname: "127.0.0.1", port: 0, socket: { data: (s, d) => { arrived.push(d.toString()); s.end("HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"); } } });
+    const ways = {
+      write: `r().write("key")`, end: `r().end("key")`, flushHeaders: `r().flushHeaders()`, "write, then end": `const x = r(); x.write("key"); x.end()`,
+      corked: `const x = r(); x.cork(); x.write("key"); x.uncork()`, "the prototype's write": `http.ClientRequest.prototype.write.call(r(), "key")`,
+      // pipe calls end() from an event of its own once the source is done, where nothing can catch the refusal: only
+      // what it writes, which is what would send, is looked at here.
+      piped: `const x = r(); x.end = () => x; Readable.from(["key"]).pipe(x)`, "made directly": `const x = new http.ClientRequest(url); x.on("error", () => {}); x.write("key")`,
+      https: `const x = https.request(url.replace("http:", "https:")); x.on("error", () => {}); x.write("key")`,
+      // Bun 1.3.14 puts a request's own methods over a subclass's too, so the subclass's are never what is called.
+      "a subclass that overrides write": `class Mine extends http.ClientRequest { write(chunk: any) { return super.write(chunk); } }; const x = new Mine(url); x.on("error", () => {}); x.write("key")`,
+      "a subclass that overrides all three": `class Mine extends http.ClientRequest { write() { return true; } end() { return this; } flushHeaders() {} }; const x = new Mine(url); x.on("error", () => {}); x.write("key"); x.flushHeaders(); x.end()`,
+      "the rest": `const x = r(); x.setNoDelay(); x.setSocketKeepAlive(); x.on("response", () => {}); x.on("socket", () => {}); x.abort(); x.destroy()`,
+    };
+    try {
+      const root = makeProject(Object.fromEntries(Object.values(ways).map((body, i) => [`assets/w${i}.ts`, `import { ingest } from "@zabaca/croft";
+import * as http from "node:http";
+import * as https from "node:https";
+import { Readable } from "node:stream";
+const url = "http://127.0.0.1:${server.port}/w${i}";
+const r = () => { const x = http.request(url, { method: "POST", headers: { authorization: "key" } }); x.on("error", () => {}); return x; };
+export default ingest({ async *rows() {
+  try { ${body}; } catch {}
+  // What a pipe writes, it writes a few turns on.
+  for (let turn = 0; turn < 3; turn++) await new Promise((next) => setImmediate(next));
+  yield [{ id: 1 }];
+} });
+`])));
+      for (const [i, way] of Object.keys(ways).entries()) {
+        const built = await build(`w${i}`, { root }).then(() => "built", (e) => String(e.message));
+        // Every way that sends is refused and said to be; the last only sets options and drops the request.
+        if (way !== "the rest") expect([way, built]).toEqual([way, expect.stringMatching(/made a request a test cannot answer/)]);
+      }
+      // One request of the test's own, awaited: had a build's been sent, it would have arrived before the answer to this.
+      expect((await fetch(`http://127.0.0.1:${server.port}/own`)).status).toBe(200);
+      expect(arrived.map((a) => a.split("\r\n")[0])).toEqual(["GET /own HTTP/1.1"]);
     } finally {
       server.stop(true);
     }
@@ -573,6 +637,300 @@ export default ingest({ async *rows({ http }) { yield [{ id: 1, token: await get
   });
 });
 
+describe("a secret whose name is not written where it is declared", () => {
+  /** Notes what its top level reads of `name` on every load, then what rows() reads. */
+  const asset = (keys: string, check = "") => `import { ingest } from "@zabaca/croft";
+${keys}
+const saw = ((globalThis as any).kitSaw ??= []);
+saw.push(process.env[KEY] ?? "none");
+${check}
+export default ingest({ secrets: [KEY], async *rows() { yield [{ id: 1, v: process.env[KEY] ?? "none" }]; } });
+`;
+  const run = async (files: Record<string, string>, secrets: Record<string, string>) => {
+    const kit = globalThis as { kitSaw?: string[] };
+    kit.kitSaw = [];
+    const built = await build("a", { root: makeProject(files), secrets });
+    return { v: (built.rows("a")[0] as Record<string, string>).v, saw: kit.kitSaw };
+  };
+  const withReal = async (name: string, work: () => Promise<void>) => {
+    process.env[name] = "real";
+    try {
+      await work();
+    } finally {
+      delete process.env[name];
+    }
+  };
+
+  test("through a constant, here or in lib/: no load reads the real one", async () => {
+    await withReal("CROFT_KIT_CONST", async () => {
+      for (const files of <Record<string, string>[]>[
+        { "assets/a.ts": asset(`const KEY = "CROFT_KIT_CONST";`) },
+        { "assets/a.ts": asset(`import { KEY } from "../lib/keys.ts";`), "lib/keys.ts": `export const KEY = 'CROFT_KIT_CONST';\n` },
+      ]) {
+        const { v, saw } = await run(files, { CROFT_KIT_CONST: "test" });
+        expect([v, saw.includes("real")]).toEqual(["test", false]);
+      }
+    });
+  });
+
+  test("through a constant, by code that will not load without a key of the right form", async () => {
+    await withReal("CROFT_KIT_FORM", async () => {
+      const { v, saw } = await run({ "assets/a.ts": asset(`const KEY = "CROFT_KIT_FORM";`, `if (!process.env[KEY]?.startsWith("sk_")) throw new Error("no key");`) }, { CROFT_KIT_FORM: "sk_test" });
+      expect([v, saw.includes("real")]).toEqual(["sk_test", false]);
+    });
+  });
+
+  test("put together as the code runs: refused while the real one is set, and built when it is not", async () => {
+    const files = { "assets/a.ts": asset(`const KEY = ["CROFT", "KIT", "MADE"].join("_");`) };
+    await withReal("CROFT_KIT_MADE", async () => {
+      await expect(run(files, { CROFT_KIT_MADE: "test" })).rejects.toThrow(/ASSET_INVALID.*a declares the secret CROFT_KIT_MADE.*secrets: \["CROFT_KIT_MADE"\]/s);
+    });
+    expect((await run(files, { CROFT_KIT_MADE: "test" })).v).toBe("test");
+  });
+
+  const REGION = `import { ingest } from "@zabaca/croft";
+const region = process.env["CROFT_KIT_REGION"];
+if (region !== "eu") throw new Error("bad region " + region);
+export default ingest({ async *rows() { yield [{ id: 1, v: region }]; } });
+`;
+  const BY_CONSTANT = `import { ingest } from "@zabaca/croft";
+const KEY = "CROFT_KIT_OTHER";
+export default ingest({ secrets: [KEY], async *rows() { yield [{ id: 1 }]; } });
+`;
+  const value = async (root: string, secrets?: Record<string, string>) => ((await build("a", { root, ...(secrets ? { secrets } : {}) })).rows("a")[0] as Record<string, string>).v;
+
+  test("where every secret is written as a string, an ordinary variable reads as it did, at the top of a file too", async () => {
+    await withReal("CROFT_KIT_REGION", async () => {
+      process.env.CROFT_KIT_REGION = "eu";
+      const root = makeProject({ "assets/a.ts": REGION, "assets/c.ts": `import { ingest } from "@zabaca/croft";\nexport default ingest({ secrets: ["CROFT_KIT_OTHER", "CROFT_KIT_MORE"], async *rows() { yield [{ id: 1 }]; } });\n` });
+      expect(await value(root)).toBe("eu");
+    });
+  });
+
+  test("a project of plain lists reads it as before when another asset does not load too, comments about secrets and all", async () => {
+    await withReal("CROFT_KIT_REGION", async () => {
+      process.env.CROFT_KIT_REGION = "eu";
+      const root = makeProject({
+        "assets/a.ts": `// The secrets, and where they are: see .env. secrets = none here.\n${REGION}`,
+        "assets/broken.ts": `import { ingest } from "@zabaca/croft";\nconst at = "CROFT_KIT_REGION";\nthrow new Error("broken " + at);\nexport default ingest({ async *rows() {} });\n`,
+        // Loads only with a key of the right form, so it is planned again in the build that has one.
+        "assets/keyed.ts": `import { ingest } from "@zabaca/croft";\nif (!process.env.CROFT_KIT_FORM?.startsWith("sk_")) throw new Error("no key");\nexport default ingest({ secrets: [\n  "CROFT_KIT_FORM", // the shop's\n], async *rows() { yield [{ id: 1 }]; } });\n`,
+      });
+      expect(await value(root)).toBe("eu");
+      const both = await build(["a", "keyed"], { root, secrets: { CROFT_KIT_FORM: "sk_test" } });
+      expect((both.rows("a")[0] as Record<string, string>).v).toBe("eu");
+    });
+  });
+
+  test("a constant under a quoted or computed key is found too", async () => {
+    await withReal("CROFT_KIT_QUOTED", async () => {
+      for (const key of [`"secrets"`, `'secrets'`, `["secrets"]`]) {
+        const { v, saw } = await run({ "assets/a.ts": asset(`const KEY = "CROFT_KIT_QUOTED";`).replace("secrets: [KEY]", `${key}: [KEY]`) }, { CROFT_KIT_QUOTED: "test" });
+        expect([key, v, saw.includes("real")]).toEqual([key, "test", false]);
+      }
+    });
+  });
+
+  test("where one is not, such a variable is unset while its file loads: the error names it, and passing it works", async () => {
+    await withReal("CROFT_KIT_REGION", async () => {
+      process.env.CROFT_KIT_REGION = "eu";
+      const root = makeProject({ "assets/a.ts": REGION, "assets/c.ts": BY_CONSTANT });
+      await expect(value(root)).rejects.toThrow(/bad region undefined.*CROFT_KIT_REGION.*secrets: \{ CROFT_KIT_REGION/s);
+      expect(await value(root, { CROFT_KIT_REGION: "eu" })).toBe("eu");
+    });
+  });
+
+  test("a file that does not load changes nothing for a build that does not need it", async () => {
+    await withReal("CROFT_KIT_REGION", async () => {
+      process.env.CROFT_KIT_REGION = "eu";
+      const root = makeProject({
+        "assets/a.ts": `import { ingest } from "@zabaca/croft";\nexport default ingest({ async *rows() { yield [{ id: 1, v: process.env["CROFT_KIT_REGION"] ?? "unset" }]; } });\n`,
+        "assets/broken.ts": `import { ingest } from "@zabaca/croft";\nconst at = "CROFT_KIT_REGION";\nthrow new Error("broken " + at);\nexport default ingest({ async *rows() {} });\n`,
+        "assets/c.ts": BY_CONSTANT,
+      });
+      expect(await value(root)).toBe("eu");
+    });
+  });
+
+  test("a quoted key, an assignment and a getter are read as a secrets list, with a form check at the top too", async () => {
+    await withReal("CROFT_KIT_KEYED", async () => {
+      const form = `const KEY = "CROFT_KIT_KEYED";\nif (!process.env.CROFT_KIT_KEYED?.startsWith("sk_")) throw new Error("no key");`;
+      const base = `import { ingest } from "@zabaca/croft";\n${form}\n((globalThis as any).kitSaw ??= []).push(process.env[KEY] ?? "none");\nconst rows = async function* () { yield [{ id: 1, v: process.env[KEY] ?? "none" }]; };\n`;
+      const forms = {
+        quoted: `export default ingest({ "secrets": ["CROFT_KIT_KEYED"], rows });`,
+        "quoted, a constant": `export default ingest({ 'secrets': [KEY], rows });`,
+        "assigned, strings": `const spec: any = { rows };\nspec["secrets"] = ["CROFT_KIT_KEYED"];\nexport default ingest(spec);`,
+        "assigned, a constant": `const spec: any = { rows };\nspec.secrets = [KEY];\nexport default ingest(spec);`,
+        "a getter": `export default ingest({ get secrets() { return [KEY]; }, rows });`,
+      };
+      for (const [form, body] of Object.entries(forms)) {
+        const { v, saw } = await run({ "assets/a.ts": `${base}${body}\n` }, { CROFT_KIT_KEYED: "sk_test" }).catch((e) => ({ v: String(e.message).split("\n")[0]!, saw: [] as string[] }));
+        expect([form, v, saw.includes("real")]).toEqual([form, "sk_test", false]);
+      }
+    });
+  });
+
+  test("a secret croft.json's own settings name is not read either", async () => {
+    await withReal("CROFT_KIT_ALERT", async () => {
+      const { v, saw } = await run({
+        "croft.json": `{ "timezone": "UTC", "notify": { "webhookSecret": "CROFT_KIT_ALERT" } }`,
+        "assets/a.ts": `import { ingest } from "@zabaca/croft";
+const name = ["CROFT", "KIT", "ALERT"].join("_");
+((globalThis as any).kitSaw ??= []).push(process.env[name] ?? "none");
+export default ingest({ async *rows() { yield [{ id: 1, v: process.env[name] ?? "none" }]; } });
+`,
+      }, {});
+      expect([v, saw.includes("real")]).toEqual(["none", false]);
+    });
+  });
+});
+
+describe("the environment around a build (a Bun that takes an accessor on process.env, and one that does not)", () => {
+  /** Reads every way there is: now, after an await, and once the test opens the gate, after the build has ended. */
+  const WAYS = `import { ingest } from "@zabaca/croft";
+const read = () => [process.env.CROFT_KIT_WAYS, Bun.env.CROFT_KIT_WAYS, import.meta.env.CROFT_KIT_WAYS].map((v) => v ?? "none").join();
+export default ingest({ secrets: ["CROFT_KIT_WAYS"], async *rows() {
+  const kit = globalThis as unknown as { kitGate: Promise<void>; kitLate: Promise<string>[] };
+  const now = read();
+  await Promise.resolve();
+  const awaited = read();
+  kit.kitLate.push(kit.kitGate.then(read));
+  const listed = [{ ...process.env }.CROFT_KIT_WAYS, { ...Bun.env }.CROFT_KIT_WAYS].map((v) => v ?? "none");
+  process.env.CROFT_KIT_WAYS = "written-by-the-asset";
+  const written = read();
+  yield [{ id: 1, now, awaited, listed: listed.join(), written }];
+} });
+`;
+  const kit = globalThis as unknown as { kitGate: Promise<void>; kitLate: Promise<string>[] };
+  const three = (v: string) => [v, v, v].join();
+
+  test("asset code reads the test's value by every way, late and side by side; the test's own code reads and writes the real one", async () => {
+    const root = makeProject({ "assets/ways.ts": WAYS });
+    const open = Promise.withResolvers<void>();
+    kit.kitGate = open.promise;
+    kit.kitLate = [];
+    // The restoring write below puts another object there, which the files after this one must not be left with.
+    const environment = process.env;
+    process.env.CROFT_KIT_WAYS = "real";
+    const real = () => [process.env.CROFT_KIT_WAYS, Bun.env.CROFT_KIT_WAYS, import.meta.env.CROFT_KIT_WAYS];
+    // What a child is given: the environment listed, not asked by name.
+    const child = () => Bun.spawnSync([process.execPath, "--no-env-file", "-e", "process.stdout.write(process.env.CROFT_KIT_WAYS ?? 'none')"],
+      { env: { ...process.env } }).stdout.toString();
+    // The object itself handed to one.
+    const nodeChild = () => execFileSync(process.execPath, ["--no-env-file", "-e", "process.stdout.write(process.env.CROFT_KIT_WAYS ?? 'none')"], { env: process.env }).toString();
+    try {
+      // Kept from before the name was ever hidden: it is the same object, so it hides too.
+      const kept = process.env;
+      const built = await Promise.all(["a", "b"].map((k) => build("ways", { root, secrets: { CROFT_KIT_WAYS: `test-${k}` } })));
+      for (const [i, k] of ["a", "b"].entries()) {
+        const row = built[i]!.rows("ways")[0] as Record<string, string>;
+        expect([row.now, row.awaited, row.written]).toEqual([three(`test-${k}`), three(`test-${k}`), three("written-by-the-asset")]);
+        // Listed, not read by name: the test's value, or (Bun.env on a Bun that refuses the accessor) nothing. Never the real one.
+        expect(row.listed!.split(",")[0]).toBe(`test-${k}`);
+        expect([`test-${k}`, "none"]).toContain(row.listed!.split(",")[1]!);
+      }
+      // Late, after both builds have ended: still the build's.
+      open.resolve();
+      expect((await Promise.all(kit.kitLate)).join()).not.toContain("real");
+      expect([real(), kept.CROFT_KIT_WAYS]).toEqual([["real", "real", "real"], "real"]);
+      expect([{ ...process.env }.CROFT_KIT_WAYS, Object.keys(process.env).includes("CROFT_KIT_WAYS"), "CROFT_KIT_WAYS" in process.env]).toEqual(["real", true, true]);
+      expect([child(), nodeChild()]).toEqual(["real", "real"]);
+
+      // Written by the test's own code between builds, each way: the next build still reads only its own.
+      for (const [value, write] of [["set", () => { process.env.CROFT_KIT_WAYS = "set"; }], ["assigned", () => { Object.assign(Bun.env, { CROFT_KIT_WAYS: "assigned" }); }],
+        ["restored", () => { process.env = { ...process.env, CROFT_KIT_WAYS: "restored" }; }]] as const) {
+        write();
+        expect([process.env.CROFT_KIT_WAYS, child()]).toEqual([value, value]);
+        const again = await build("ways", { root, secrets: { CROFT_KIT_WAYS: "test" } });
+        expect((again.rows("ways")[0] as Record<string, string>).now).toBe(three("test"));
+        expect(process.env.CROFT_KIT_WAYS).toBe(value);
+      }
+
+      delete process.env.CROFT_KIT_WAYS;
+      expect([process.env.CROFT_KIT_WAYS, "CROFT_KIT_WAYS" in process.env, Object.keys(process.env).includes("CROFT_KIT_WAYS")]).toEqual([undefined, false, false]);
+      process.env.CROFT_KIT_WAYS = "back";
+      await build("ways", { root, secrets: { CROFT_KIT_WAYS: "test" } });
+      expect([process.env.CROFT_KIT_WAYS, child()]).toEqual(["back", "back"]);
+    } finally {
+      process.env = environment;
+      delete process.env.CROFT_KIT_WAYS;
+    }
+  });
+
+  test("a test that puts back a copy of process.env, taken before a build or after one, reads, lists and deletes it as before", async () => {
+    const root = makeProject({ "assets/a.ts": `import { ingest } from "@zabaca/croft";\nexport default ingest({ secrets: ["CROFT_KIT_COPY"], async *rows() { yield [{ id: 1, v: [process.env.CROFT_KIT_COPY, Bun.env.CROFT_KIT_COPY, import.meta.env.CROFT_KIT_COPY].join() }]; } });\n` });
+    const environment = process.env;
+    process.env.CROFT_KIT_COPY = "real";
+    const again = () => build("a", { root, secrets: { CROFT_KIT_COPY: "test" } }).then((b) => (b.rows("a")[0] as Record<string, string>).v);
+    const child = () => execFileSync(process.execPath, ["--no-env-file", "-e", "process.stdout.write(process.env.CROFT_KIT_COPY ?? 'none')"], { env: process.env }).toString();
+    try {
+      const before = { ...process.env };
+      expect(await again()).toBe("test,test,test");
+      const after = { ...process.env };
+      for (const copy of [before, after]) {
+        process.env = { ...copy };
+        expect([process.env.CROFT_KIT_COPY, child()]).toEqual(["real", "real"]);
+        expect(await again()).toBe("test,test,test");
+        expect([process.env.CROFT_KIT_COPY, { ...process.env }.CROFT_KIT_COPY, child()]).toEqual(["real", "real", "real"]);
+        delete process.env.CROFT_KIT_COPY;
+        expect([process.env.CROFT_KIT_COPY, "CROFT_KIT_COPY" in process.env, child()]).toEqual([undefined, false, "none"]);
+        expect(await again()).toBe("test,test,test");
+        expect(process.env.CROFT_KIT_COPY).toBeUndefined();
+      }
+    } finally {
+      process.env = environment;
+      delete process.env.CROFT_KIT_COPY;
+    }
+  });
+
+  test("a test that puts back the process.env it kept from before the first build lists and deletes through it after the next", async () => {
+    const root = makeProject({ "assets/a.ts": `import { ingest } from "@zabaca/croft";\nexport default ingest({ secrets: ["CROFT_KIT_BACK"], async *rows() { yield [{ id: 1, v: [process.env.CROFT_KIT_BACK, Bun.env.CROFT_KIT_BACK, import.meta.env.CROFT_KIT_BACK].join() }]; } });\n` });
+    const environment = process.env;
+    process.env.CROFT_KIT_BACK = "real";
+    const again = () => build("a", { root, secrets: { CROFT_KIT_BACK: "test" } }).then((b) => (b.rows("a")[0] as Record<string, string>).v);
+    try {
+      expect(await again()).toBe("test,test,test");
+      // What `const original = process.env` held before any build is the object Bun.env is.
+      process.env = Bun.env as NodeJS.ProcessEnv;
+      expect(await again()).toBe("test,test,test");
+      const child = execFileSync(process.execPath, ["--no-env-file", "-e", "process.stdout.write(process.env.CROFT_KIT_BACK ?? 'none')"], { env: process.env }).toString();
+      expect([{ ...process.env }.CROFT_KIT_BACK, Object.keys(process.env).includes("CROFT_KIT_BACK"), child]).toEqual(["real", true, "real"]);
+      delete process.env.CROFT_KIT_BACK;
+      expect([process.env.CROFT_KIT_BACK, Bun.env.CROFT_KIT_BACK]).toEqual([undefined, undefined]);
+    } finally {
+      process.env = environment;
+      delete process.env.CROFT_KIT_BACK;
+    }
+  });
+
+  test("a build that throws leaves the real value in place", async () => {
+    const root = makeProject({ "assets/a.ts": `import { ingest } from "@zabaca/croft";\nexport default ingest({ secrets: ["CROFT_KIT_THROWS"], async *rows() { throw new Error("read " + process.env.CROFT_KIT_THROWS); } });\n` });
+    process.env.CROFT_KIT_THROWS = "real";
+    try {
+      await expect(build("a", { root, secrets: { CROFT_KIT_THROWS: "test" } })).rejects.toThrow(/read \S*(test|redacted)/);
+      expect([process.env.CROFT_KIT_THROWS, Bun.env.CROFT_KIT_THROWS, { ...process.env }.CROFT_KIT_THROWS]).toEqual(["real", "real", "real"]);
+    } finally {
+      delete process.env.CROFT_KIT_THROWS;
+    }
+  });
+
+  test("where the swap does not hold, nothing is built and no asset code runs", async () => {
+    const root = makeProject({ "assets/a.ts": `import { ingest } from "@zabaca/croft";\n(globalThis as any).kitRan = true;\nexport default ingest({ secrets: ["CROFT_KIT_REFUSED"], async *rows() { yield [{ id: 1 }]; } });\n` });
+    process.env.CROFT_KIT_REFUSED = "real";
+    const define = Object.defineProperty;
+    // A Bun that takes the call and does nothing with it, for the environment alone.
+    Object.defineProperty = ((target: object, name: PropertyKey, d: PropertyDescriptor) =>
+      name === "CROFT_KIT_REFUSED" ? target : define(target, name, d)) as typeof Object.defineProperty;
+    try {
+      await expect(build("a", { root, secrets: { CROFT_KIT_REFUSED: "test" } })).rejects.toThrow(/BUN_UNSUPPORTED.*cannot keep your real secrets from asset code on Bun/s);
+      expect((globalThis as { kitRan?: boolean }).kitRan).toBeUndefined();
+    } finally {
+      Object.defineProperty = define;
+      delete process.env.CROFT_KIT_REFUSED;
+    }
+  });
+});
+
 describe("what else a run has", () => {
   test("a secret not passed to build() fails, saying where it goes", async () => {
     const root = makeProject({
@@ -765,7 +1123,8 @@ test.concurrent("fails while that builds", async () => {
 });
 `,
   });
-  const run = Bun.spawnSync([process.execPath, "test", "./side.test.ts"], { cwd: root });
+  // The inner run is given the suite's timeout: at Bun's own 5 s a loaded machine fails it.
+  const run = Bun.spawnSync([process.execPath, "test", "--timeout", "60000", "./side.test.ts"], { cwd: root });
   expect(run.stderr.toString()).toContain('Expected: "the wanted value"');
   expect(run.stderr.toString()).toContain("(fail) fails while that builds");
 }, 60_000);
@@ -808,7 +1167,8 @@ test("builds", async () => {
 });
 `,
   });
-  const run = Bun.spawnSync([process.execPath, "test", "./side.test.ts"], { cwd: root });
+  // The inner run is given the suite's timeout: at Bun's own 5 s a loaded machine fails it.
+  const run = Bun.spawnSync([process.execPath, "test", "--timeout", "60000", "./side.test.ts"], { cwd: root });
   expect([run.exitCode, run.stderr.toString()]).toEqual([0, expect.stringContaining("1 pass")]);
 }, 60_000);
 
