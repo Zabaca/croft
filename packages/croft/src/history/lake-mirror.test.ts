@@ -564,6 +564,46 @@ describe("a lake project on a machine that starts empty", () => {
     }
   }, 180_000);
 
+  maybe("says nothing of an asset's keys on a machine whose secretsFrom gives the reader's login only, however it read the lake", async () => {
+    const lake = await rig.lake();
+    const a = machine(lake, "machine-a");
+    writeFiles(a.root, {
+      "assets/charges.ts": `import { ingest } from "@zabaca/croft";
+export default ingest({ secrets: ["CHARGES_KEY", "CHARGES_ACCOUNT"], async *rows() { yield [{ id: 1 }]; } });
+`,
+    });
+    const writer = { ...a, env: { ...a.env, CHARGES_KEY: "sk_test_charges", CHARGES_ACCOUNT: "acct_test_1" } };
+    await run(writer);
+
+    // The reader: no lake secret in .env or the shell; its command prints the reader's login and key.
+    const b = machine(lake, "machine-b", a);
+    rmSync(join(b.root, ".env"));
+    const printing = [process.execPath, "-e", "process.stdout.write(require('node:fs').readFileSync('reader.txt', 'utf8'))"];
+    const withCommand = () => writeFiles(b.root, {
+      "croft.json": JSON.stringify({ ...JSON.parse(readFileSync(join(b.root, "croft.json"), "utf8")), secretsFrom: { command: printing } }),
+    });
+    withCommand();
+    const given = Object.entries(lake.env).filter(([name]) => name.startsWith("LAKE_READER_"));
+    writeFiles(b.root, { "reader.txt": given.map(([name, value]) => `${name}=${value}`).join("\n") });
+    b.env = Object.fromEntries(Object.entries(b.env).filter(([name]) => !(name in lake.env)));
+
+    const read = await croft(b, "validate");
+    expect([read.exit, read.json.problems]).toEqual([0, []]);
+    // The lake was read with what the command gave: the assets show as built.
+    expect((await assets(b)).get("charges")!.status).toBe("ok");
+
+    const doctor = await croft(b, "doctor");
+    expect((doctor.json.problems as { code: string }[]).filter((p) => p.code === "SECRET_MISSING")).toEqual([]);
+    const line = (doctor.json.data.checks as { id: string; status: string; text: string }[]).filter((c) => c.id === "secrets-from");
+    expect(line.map((c) => c.status)).toEqual(["info"]);
+    expect(line[0]!.text).toContain("not given by it on this machine (CHARGES_ACCOUNT, CHARGES_KEY, ");
+
+    // And where the lake cannot be read, the command has run all the same: only the unread lake is a warning.
+    useLake(b.root, { block: through(lake, 1).block });
+    const unread = await croft(b, "validate");
+    expect((unread.json.problems as { code: string }[]).map((p) => p.code)).toEqual(["LAKE_ATTACH_FAILED"]);
+  }, 240_000);
+
   // Real processes: what is asserted is that each one ends, so a hang is caught by the test's own time limit.
   maybe("ends when the catalog's address drops its packets: status, a dry run and an unattended run do not stay up", async () => {
     const hole = await droppingPort();
