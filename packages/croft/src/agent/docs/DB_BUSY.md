@@ -6,6 +6,13 @@ up at once. DB_BUSY means the wait ended first. The message names the holder: cr
 writing, croft's read server when it did not step aside, or the croft process by pid. details.holder and
 details.waitedMs have the same.
 
+On a lake with a Postgres catalog it also means that another machine holds the lake (croft docs lake, "One writing
+machine at a time"). The message says what holds it, on which host and since when, by the database's clock
+(details.lease). A run by hand waits as long as it waits for the file (off a terminal 90 s, on one 10 minutes), a
+scheduled or unattended run 30 minutes, --no-wait not at all. Run the command again when that one has ended, or stop it
+on its machine; croft status there shows it. A machine that is off or has lost its network gives the lake up by itself,
+at most 120 s after it last answered.
+
 It also covers the scheduler's per-user registry (~/.croft/projects.json), when another croft kept its lock for
 more than 12 s, and a pre-upgrade backup waiting for a writer.
 

@@ -22,6 +22,7 @@ import { bucketPath, type LakeConfig, lakeSecretNames, localLakePaths } from "..
 import type { Project } from "../project/root.ts";
 import { setTimeout as sleep } from "node:timers/promises";
 import { catalogTls } from "./catalog-tls.ts";
+import { type LeaseSpec, leaseSpec } from "./lake-lease.ts";
 import { LAKE_ALIAS, type ModeSpec, REFUSED, TLS_REFUSED } from "./modes.ts";
 import { CROFT_VERSION } from "./state.ts";
 import { storeCaFile } from "./store-tls.ts";
@@ -37,6 +38,9 @@ export interface LakeConnection {
   readonly secretNames: readonly string[];
   /** The mode for an instance that writes (the writer's login and key) or only reads (the read-only ones). Throws SECRET_MISSING. */
   mode(access: "write" | "read"): ModeSpec;
+  /** What holding the lake's lease takes (db/lake-lease.ts), with the writer's login: a lake on Postgres only, since a
+   *  SQLite catalog is one machine's file. Throws SECRET_MISSING. */
+  readonly lease?: () => LeaseSpec;
 }
 
 /**
@@ -58,6 +62,7 @@ export function lakeConnection(project: Project, env: ProjectEnv, o: { extension
     secretDir,
     secretNames: names,
     mode: (access) => lakeMode(lake, project, access, base, secret, { tlsEnv: { SSL_CERT_FILE: env.lookup("SSL_CERT_FILE")?.value }, listsBucket: o.listsBucket }),
+    ...(lake.kind === "postgres" ? { lease: () => leaseSpec(project, env, lake) } : {}),
   };
 }
 
@@ -341,7 +346,11 @@ const WARNING_MS = OTHER_WRITER_WARNING_DAYS * 86_400_000;
  * had none), and carried over by this machine's later writes until the warning's days are over, counted from the other machine's `at` or
  * from the write that found it (`seen`), whichever is later: a clean write of this machine's own does not clear it.
  */
-export interface WriterRecord { machine: string; host: string; at: string; run: string | null; croft: string; n: number; crossed: Crossing | null }
+export interface WriterRecord {
+  machine: string; host: string; at: string; run: string | null; croft: string; n: number; crossed: Crossing | null;
+  /** The write was made holding the lake's lease (D215): that machine takes turns, so its writing is no crossing. */
+  lease?: true;
+}
 export interface Crossing { machine: string; host: string; at: string; run: string | null; seen: string }
 
 const staysAt = (c: Crossing, nowMs: number): boolean => {
@@ -353,15 +362,16 @@ const machinesIn = (rows: readonly { key: string; value: string | undefined }[])
   rows.flatMap((r) => (r.key.startsWith(WRITER_PREFIX) ? [parseWriter(r.value)] : [])).filter((r): r is WriterRecord => r !== null);
 
 /** This machine's record for a write at `at`, given the rows of meta that are machines' records (`key`, `value`). */
-export function writerRecord(runId: string | null, at: Date = new Date(), rows: readonly { key: string; value: string }[] = []): WriterRecord {
+export function writerRecord(runId: string | null, at: Date = new Date(), rows: readonly { key: string; value: string }[] = [], o: { lease?: boolean } = {}): WriterRecord {
   const me = machineId();
   const records = machinesIn(rows);
   const mine = records.find((r) => r.machine === me);
-  const newest = records.filter((r) => r.machine !== me).sort((a, b) => b.n - a.n)[0];
+  // One that takes turns is left out: only a write that no lease ordered can have crossed this machine's.
+  const newest = records.filter((r) => r.machine !== me && !r.lease).sort((a, b) => b.n - a.n)[0];
   const n = Math.max(0, ...records.map((r) => r.n)) + 1;
   const found = newest && (!mine || newest.n > mine.n) ? { machine: newest.machine, host: newest.host, at: newest.at, run: newest.run, seen: at.toISOString() } : null;
   const crossed = found ?? (mine?.crossed && staysAt(mine.crossed, at.getTime()) ? mine.crossed : null);
-  return { machine: me, host: hostname(), at: at.toISOString(), run: runId, croft: CROFT_VERSION, n, crossed };
+  return { machine: me, host: hostname(), at: at.toISOString(), run: runId, croft: CROFT_VERSION, n, crossed, ...(o.lease ? { lease: true as const } : {}) };
 }
 
 /** The record in meta text, or null when it is not one. */
@@ -373,7 +383,7 @@ export function parseWriter(value: string | undefined | null): WriterRecord | nu
     const c = v.crossed;
     const crossed = c && typeof c.machine === "string" && typeof c.at === "string"
       ? { machine: c.machine, host: c.host ?? "", at: c.at, run: c.run ?? null, seen: typeof c.seen === "string" ? c.seen : c.at } : null;
-    return { machine: v.machine, host: v.host ?? "", at: v.at, run: v.run ?? null, croft: v.croft ?? "", n: typeof v.n === "number" ? v.n : 0, crossed };
+    return { machine: v.machine, host: v.host ?? "", at: v.at, run: v.run ?? null, croft: v.croft ?? "", n: typeof v.n === "number" ? v.n : 0, crossed, ...(v.lease === true ? { lease: true as const } : {}) };
   } catch {
     return null;
   }
@@ -390,7 +400,7 @@ export function writerReport(meta: Readonly<Record<string, string | undefined>>,
   const me = machineId();
   const mine = records.find((r) => r.machine === me) ?? null;
   const others = records.filter((r) => r.machine !== me).sort((a, b) => b.n - a.n);
-  const newer = mine ? others.find((o) => o.n > mine.n) : undefined;
+  const newer = mine ? others.find((o) => o.n > mine.n && !o.lease) : undefined;
   const crossing: Crossing | null = !mine ? null
     : newer ? { machine: newer.machine, host: newer.host, at: newer.at, run: newer.run, seen: newer.at }
     : mine.crossed && staysAt(mine.crossed, nowMs) ? mine.crossed : null;
@@ -418,8 +428,9 @@ const RECLAIM_STALE_MS = 10_000;
  */
 export class LakeWriteLock {
   private readonly dir: string;
-  constructor(stateDir: string) {
-    this.dir = join(stateDir, LOCK_FOLDER);
+  /** `folder`: another lock of the same kind (db/lake-lease.ts takes one around its record). */
+  constructor(stateDir: string, folder: string = LOCK_FOLDER) {
+    this.dir = join(stateDir, folder);
   }
 
   /** The live holder, or null. A dead one is reclaimed on the way. */

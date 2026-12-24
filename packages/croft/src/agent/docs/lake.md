@@ -9,7 +9,7 @@ nothing is loaded, nothing changes.
 You use croft as before: `croft run`, `query`, `status`, `describe`, `delete`, `restore`, `rename`, `preview`, `backup`,
 the scheduler, `croft serve`; `croft maintain` for the lake's housekeeping; and `croft move-to-lake` to move a project
 that keeps a file into a lake. Writes stay all-or-nothing with their bookkeeping, checks run before saving, and the trash
-stays on the writing machine as local files. What lake mode adds is a setup that is more than "a first warehouse in
+stays as local files on the machine that made it. What lake mode adds is a setup that is more than "a first warehouse in
 minutes": a Postgres, a bucket folder, two logins and two bucket keys. Turning it on is the user's decision.
 
 ## Setting it up (shared lake)
@@ -142,7 +142,7 @@ records in the lake what each code hash was made from. A machine on croft 0.6.0 
 the project, use the same Bun on every machine that runs the lake, or an asset reads as edited on the other one, its
 schedule is held, and a full-refresh transform rebuilds by turns on every tick, paid calls included.
 
-## One writing machine
+## One writing machine at a time
 
 One machine writes a lake, one write at a time. croft takes a lock of its own on the machine (`.croft/lake-write.lock`)
 in place of the file's lock: a second `croft run` waits for the first, then gets DB_BUSY naming the holder; a writer

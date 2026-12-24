@@ -13,6 +13,9 @@ The usual causes, and what the hint says for them:
 - The store refused the read-only key, or could not be reached (details name the HTTP status and the store's error
   code): the key must list and read the lake's folder.
 - A listed file came to a different size than the listing said, which a store that is changing underneath shows.
+- Files the dumped catalog names were not in the copy, or not whole (details.missing): another machine's maintenance
+  deleted them while the folder was copied. Run croft backup again. If it fails the same way, the lake's folder lacks
+  files its catalog names.
 
 What to do:
 - Check that the catalog and the bucket are reachable (croft doctor), fix what the message names, and run

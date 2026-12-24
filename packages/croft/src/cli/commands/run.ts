@@ -315,6 +315,8 @@ export const run: CommandImpl<RunData | DryRunData> = {
     let signals = 0;
     const onSignal = (sig: NodeJS.Signals) => {
       if (++signals > 1) process.exit(130); // a second Ctrl-C does not wait for cleanup
+      // A step waiting on a database that answers nothing does not stop by itself: say what does.
+      if (interactive) ctx.render.progress("croft: stopping the run; press Ctrl-C again to stop at once");
       ac.abort(new CroftError("INTERRUPTED", {
         message: `the run was stopped by ${sig}`,
         hint: "steps that had not committed saved nothing and their cursors did not move; run again to finish",

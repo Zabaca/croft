@@ -21,14 +21,14 @@
 // runs the project's croft, so the launcher has nothing to decide.
 import { type ChildProcess, spawn } from "node:child_process";
 import { closeSync, existsSync, mkdirSync, openSync } from "node:fs";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { CroftError, problem } from "../core/errors.ts";
+import { CroftError, exitCodeFor, problem } from "../core/errors.ts";
 import { defaultOutputRedactor, keepFdsCaptured } from "../core/output.ts";
 import { bootId, procStart, type ProcessIdentity, recordAlive, UNKNOWN_START } from "../core/proc.ts";
 import type { Problem, StepResult } from "../core/types.ts";
 import {
-  follow, logDir, NOT_STARTED_RECORD, PROCESS_RECORD, processLogPath, readRunRecord, tail, writeRunRecord,
+  follow, LAKE_LOST_RECORD, logDir, NOT_STARTED_RECORD, PROCESS_RECORD, processLogPath, readRunRecord, tail, writeRunRecord,
 } from "../history/logs.ts";
 import { isRunId, newRunId, RunsDb, type RunRecord, type StepRecord } from "../history/runs-db.ts";
 import { ProjectEnv } from "../project/env.ts";
@@ -201,23 +201,28 @@ function stepFromRecord(s: StepRecord, attempts: number, runEnd: string | null):
   };
 }
 
-/** A run's result when it has no stored summary (it crashed): rebuilt from its step records. */
-export function summaryFromRecords(run: RunRecord, steps: StepRecord[]): RunSummary {
+/** A run's result when it has no stored summary (it crashed): rebuilt from its step records. `lost`: why, when it had lost
+ *  the lake (D215). */
+export function summaryFromRecords(run: RunRecord, steps: StepRecord[], lost?: Problem | null): RunSummary {
   const last = new Map<string, StepRecord>();
   for (const s of steps) {
     const had = last.get(s.asset);
     if (!had || s.attempt > had.attempt) last.set(s.asset, s);
   }
-  const results = [...last.values()].map((s) => stepFromRecord(s, s.attempt, run.finishedAt));
+  const why = run.status === "crashed" ? lost : null;
+  // A step the lost run left unfinished says why the run stopped, not only that it did.
+  const results = [...last.values()].map((s) => stepFromRecord(s, s.attempt, run.finishedAt))
+    .map((r) => (why && r.error?.code === "RUN_CRASHED" ? { ...r, error: { ...why, asset: r.asset } } : r));
   const problems: Problem[] = results.flatMap((r) => (r.error ? [{ ...r.error, runId: run.id }] : []));
-  if (run.status === "crashed" && !problems.some((p) => p.code === "RUN_CRASHED")) {
+  if (why && !problems.some((p) => p.code === why.code)) problems.push(why);
+  if (run.status === "crashed" && !why && !problems.some((p) => p.code === "RUN_CRASHED")) {
     problems.push(problem("RUN_CRASHED", {
       runId: run.id, message: `run ${run.id} (pid ${run.pid ?? "?"}) stopped before it finished`,
       hint: "what a step committed before the crash stays; steps that had not committed saved nothing; run the assets again",
       retryable: true,
     }));
   }
-  const exit = run.status === "succeeded" ? 0 : run.status === "interrupted" ? 130 : 1;
+  const exit = run.status === "succeeded" ? 0 : run.status === "interrupted" ? 130 : why ? exitCodeFor(problems) : 1;
   const next = run.status === "succeeded" ? [] : results.filter((r) => r.status === "failed").map((r) => ({ command: `croft logs ${r.asset} --failed`, reason: `see why ${r.asset} failed` }));
   return { data: { runId: run.id, status: run.status, steps: results }, problems, next, exit, ok: run.status === "succeeded" };
 }
@@ -226,7 +231,7 @@ export function summaryFromRecords(run: RunRecord, steps: StepRecord[]): RunSumm
 export function finishedSummary(db: RunsDb, run: RunRecord): RunSummary {
   const s = run.summary as Partial<RunSummary> | null;
   if (s && typeof s === "object" && s.data && Array.isArray(s.problems) && typeof s.exit === "number") return s as RunSummary;
-  return summaryFromRecords(run, db.stepsFor(run.id));
+  return summaryFromRecords(run, db.stepsFor(run.id), readRunRecord<Problem>(dirname(db.path), run.id, LAKE_LOST_RECORD));
 }
 
 /** The "still running" result: exit 6, what the run is doing, and the command to keep waiting. */
@@ -397,7 +402,7 @@ if (import.meta.main) {
     return (text) => env.redact(text);
   });
   const { main } = await import("../cli/main.ts");
-  const code = await main(process.argv.slice(2));
+  const code = await main(process.argv.slice(2), { endStuck: true });
   // The run is recorded and its after-run work done: exit now, with every warehouse closed first. Asset code may leave
   // a timer or a socket open (a client's keep-alive pool), which would keep this process alive with nothing to do and
   // its parent waiting out the grace for its exit. Nothing is cut off: stdout and stderr are _process.log, a file,

@@ -5,6 +5,7 @@
 // everything in a crash-safe order; the same command again finishes a rename that stopped. croft never edits user
 // code: the references come back in data.references and as file:line lines. Spec in commands/index.ts.
 import { fillMirror } from "../../history/lake-mirror.ts";
+import { lakeWaitText } from "../../db/lake-lease.ts";
 import { CroftError } from "../../core/errors.ts";
 import type { LockHolder } from "../../core/types.ts";
 import { applyRename, planRename, type RenameReference, type RenameResult } from "../../project/rename.ts";
@@ -46,7 +47,7 @@ export const rename: CommandImpl<RenameData> = {
     const result = await applyRename(project.root, plan, {
       project, env: ctx.env, now: () => ctx.now(), interactive: ctx.isTTY.stdin && ctx.isTTY.stdout,
       ...(fault ? { fault } : {}),
-      onWait: (h) => ctx.render.progress(`waiting for the warehouse: ${holderWords(h)} holds it`),
+      onWait: (h, ms) => ctx.render.progress(h.host ? lakeWaitText(h, ms) : `waiting for the warehouse: ${holderWords(h)} holds it`),
     });
     const { problems, ...data } = result;
     return { data, problems, next: renameNext(result) };

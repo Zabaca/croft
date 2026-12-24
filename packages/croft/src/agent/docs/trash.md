@@ -74,7 +74,7 @@ spent too, and a token minted before the table was written, rebuilt or restored 
 
 ## In a lake
 
-The trash is the same local files, on the writing machine. A lake also keeps its own history, a second way back:
+The trash is the same local files, on the machine that deleted or rebuilt. A lake also keeps its own history, a second way back:
 every snapshot of the last 30 days and each table's 5 newest versions can be read as they were (`SELECT ... FROM t AT
 (VERSION => <n>)` in DuckDB; croft docs lake). The lake's maintenance (croft maintain, run by croft itself) expires
 snapshots only outside that promise. A trashed version in a lake records the lake's snapshot it was taken from
