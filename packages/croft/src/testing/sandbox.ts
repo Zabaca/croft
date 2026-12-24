@@ -81,11 +81,10 @@ type Method = (this: unknown, ...args: unknown[]) => unknown;
 /** The functions this module put in place, so that each is put once, and again if a test replaced it. */
 const ours = new WeakSet<object>();
 
-/** Replace `target[name]` with one that refuses inside a build and passes through outside. */
-function guard(target: object, name: string, what: (self: unknown, args: unknown[]) => string | null): void {
-  const methods = target as Record<string, Method>;
-  const real = methods[name]!;
-  if (ours.has(real)) return;
+type What = (self: unknown, args: unknown[]) => string | null;
+
+/** `real`, refused inside a build and passed through outside. */
+function refusing(real: Method, what: What): Method {
   const guarded: Method = function (...args) {
     const store = requests.getStore();
     const refused = store ? what(this, args) : null;
@@ -93,7 +92,31 @@ function guard(target: object, name: string, what: (self: unknown, args: unknown
     return real.apply(this, args);
   };
   ours.add(guarded);
-  methods[name] = guarded;
+  return guarded;
+}
+
+/** Replace `target[name]` with one that refuses inside a build and passes through outside. */
+function guard(target: object, name: string, what: What): void {
+  const methods = target as Record<string, Method>;
+  const real = methods[name]!;
+  if (!ours.has(real)) methods[name] = refusing(real, what);
+}
+
+/**
+ * Guard what is assigned to `name` on an object that inherits from `target`, too. Bun 1.3.14 gives each ClientRequest a
+ * write, an end and a flushHeaders of its own as it is made, over the prototype's, and those are what send. An accessor
+ * on the prototype is handed each as the constructor assigns it, and puts a guarded one on the request.
+ */
+function guardAssigned(target: object, name: string, what: What): void {
+  if (Object.getOwnPropertyDescriptor(target, name)?.set) return;
+  const inherited = (target as Record<string, Method>)[name]!;
+  Object.defineProperty(target, name, {
+    configurable: true,
+    get: () => inherited,
+    set(this: object, assigned: Method) {
+      Object.defineProperty(this, name, { configurable: true, enumerable: true, writable: true, value: refusing(assigned, what) });
+    },
+  });
 }
 
 function guardFetch(): void {
@@ -129,7 +152,10 @@ function socketTarget(_self: unknown, args: unknown[]): string | null {
 
 function guardNetwork(): void {
   guardFetch();
-  for (const name of ["write", "end", "flushHeaders"]) guard(ClientRequest.prototype, name, httpRequest);
+  for (const name of ["write", "end", "flushHeaders"]) {
+    guard(ClientRequest.prototype, name, httpRequest);
+    guardAssigned(ClientRequest.prototype, name, httpRequest);
+  }
   // Bun 1.4 builds node:http on sockets, as Node does: refused here, before a socket is given to the request, or an
   // agent with kept-alive sockets (the global one) is left holding it and fails what is asked of it outside a build.
   guard(Agent.prototype, "addRequest", (_self, args) => httpRequest(args[0]));
@@ -257,6 +283,9 @@ function cannotHide(cause?: unknown): CroftError {
 
 /** Names that say how a program runs and hold no key: a .env file may set them, and hiding them changes behaviour. */
 const NOT_KEYS = new Set(["TZ", "NODE_ENV", "PATH", "HOME"]);
+
+/** Whether `name` is one a build's code can be kept from reading: the few that are not keys are left as they are. */
+export const isKey = (name: string): boolean => !NOT_KEYS.has(name);
 
 /** Hide these names from the code of `store`'s build, from now on. */
 export function hideFrom(store: Requests, names: Iterable<string>): void {

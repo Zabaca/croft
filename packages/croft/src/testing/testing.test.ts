@@ -210,6 +210,45 @@ describe("code over a stubbed http, secrets, since and clock", () => {
     }
   });
 
+  test("no way of sending with node:http gets a byte to a server", async () => {
+    const arrived: string[] = [];
+    const server = Bun.listen({ hostname: "127.0.0.1", port: 0, socket: { data: (s, d) => { arrived.push(d.toString()); s.end("HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"); } } });
+    const ways = {
+      write: `r().write("key")`, end: `r().end("key")`, flushHeaders: `r().flushHeaders()`, "write, then end": `const x = r(); x.write("key"); x.end()`,
+      corked: `const x = r(); x.cork(); x.write("key"); x.uncork()`, "the prototype's write": `http.ClientRequest.prototype.write.call(r(), "key")`,
+      // pipe calls end() from an event of its own once the source is done, where nothing can catch the refusal: only
+      // what it writes, which is what would send, is looked at here.
+      piped: `const x = r(); x.end = () => x; Readable.from(["key"]).pipe(x)`, "made directly": `const x = new http.ClientRequest(url); x.on("error", () => {}); x.write("key")`,
+      https: `const x = https.request(url.replace("http:", "https:")); x.on("error", () => {}); x.write("key")`,
+      "the rest": `const x = r(); x.setNoDelay(); x.setSocketKeepAlive(); x.on("response", () => {}); x.on("socket", () => {}); x.abort(); x.destroy()`,
+    };
+    try {
+      const root = makeProject(Object.fromEntries(Object.values(ways).map((body, i) => [`assets/w${i}.ts`, `import { ingest } from "@zabaca/croft";
+import * as http from "node:http";
+import * as https from "node:https";
+import { Readable } from "node:stream";
+const url = "http://127.0.0.1:${server.port}/w${i}";
+const r = () => { const x = http.request(url, { method: "POST", headers: { authorization: "key" } }); x.on("error", () => {}); return x; };
+export default ingest({ async *rows() {
+  try { ${body}; } catch {}
+  // What a pipe writes, it writes a few turns on.
+  for (let turn = 0; turn < 3; turn++) await new Promise((next) => setImmediate(next));
+  yield [{ id: 1 }];
+} });
+`])));
+      for (const [i, way] of Object.keys(ways).entries()) {
+        const built = await build(`w${i}`, { root }).then(() => "built", (e) => String(e.message));
+        // Every way that sends is refused and said to be; the last only sets options and drops the request.
+        if (way !== "the rest") expect([way, built]).toEqual([way, expect.stringMatching(/made a request a test cannot answer/)]);
+      }
+      // One request of the test's own, awaited: had a build's been sent, it would have arrived before the answer to this.
+      expect((await fetch(`http://127.0.0.1:${server.port}/own`)).status).toBe(200);
+      expect(arrived.map((a) => a.split("\r\n")[0])).toEqual(["GET /own HTTP/1.1"]);
+    } finally {
+      server.stop(true);
+    }
+  });
+
   test("node:http and raw sockets are refused, and nothing is sent", async () => {
     let reached = 0;
     const closed = Promise.withResolvers<void>();
@@ -595,6 +634,72 @@ export default ingest({ async *rows({ http }) { yield [{ id: 1, token: await get
   });
 });
 
+describe("a secret whose name is not written where it is declared", () => {
+  /** Notes what its top level reads of `name` on every load, then what rows() reads. */
+  const asset = (keys: string, check = "") => `import { ingest } from "@zabaca/croft";
+${keys}
+const saw = ((globalThis as any).kitSaw ??= []);
+saw.push(process.env[KEY] ?? "none");
+${check}
+export default ingest({ secrets: [KEY], async *rows() { yield [{ id: 1, v: process.env[KEY] ?? "none" }]; } });
+`;
+  const run = async (files: Record<string, string>, secrets: Record<string, string>) => {
+    const kit = globalThis as { kitSaw?: string[] };
+    kit.kitSaw = [];
+    const built = await build("a", { root: makeProject(files), secrets });
+    return { v: (built.rows("a")[0] as Record<string, string>).v, saw: kit.kitSaw };
+  };
+  const withReal = async (name: string, work: () => Promise<void>) => {
+    process.env[name] = "real";
+    try {
+      await work();
+    } finally {
+      delete process.env[name];
+    }
+  };
+
+  test("through a constant, here or in lib/: no load reads the real one", async () => {
+    await withReal("CROFT_KIT_CONST", async () => {
+      for (const files of <Record<string, string>[]>[
+        { "assets/a.ts": asset(`const KEY = "CROFT_KIT_CONST";`) },
+        { "assets/a.ts": asset(`import { KEY } from "../lib/keys.ts";`), "lib/keys.ts": `export const KEY = 'CROFT_KIT_CONST';\n` },
+      ]) {
+        const { v, saw } = await run(files, { CROFT_KIT_CONST: "test" });
+        expect([v, saw.includes("real")]).toEqual(["test", false]);
+      }
+    });
+  });
+
+  test("through a constant, by code that will not load without a key of the right form", async () => {
+    await withReal("CROFT_KIT_FORM", async () => {
+      const { v, saw } = await run({ "assets/a.ts": asset(`const KEY = "CROFT_KIT_FORM";`, `if (!process.env[KEY]?.startsWith("sk_")) throw new Error("no key");`) }, { CROFT_KIT_FORM: "sk_test" });
+      expect([v, saw.includes("real")]).toEqual(["sk_test", false]);
+    });
+  });
+
+  test("put together as the code runs: refused while the real one is set, and built when it is not", async () => {
+    const files = { "assets/a.ts": asset(`const KEY = ["CROFT", "KIT", "MADE"].join("_");`) };
+    await withReal("CROFT_KIT_MADE", async () => {
+      await expect(run(files, { CROFT_KIT_MADE: "test" })).rejects.toThrow(/ASSET_INVALID.*a declares the secret CROFT_KIT_MADE.*write its name/s);
+    });
+    expect((await run(files, { CROFT_KIT_MADE: "test" })).v).toBe("test");
+  });
+
+  test("a secret croft.json's own settings name is not read either", async () => {
+    await withReal("CROFT_KIT_ALERT", async () => {
+      const { v, saw } = await run({
+        "croft.json": `{ "timezone": "UTC", "notify": { "webhookSecret": "CROFT_KIT_ALERT" } }`,
+        "assets/a.ts": `import { ingest } from "@zabaca/croft";
+const name = ["CROFT", "KIT", "ALERT"].join("_");
+((globalThis as any).kitSaw ??= []).push(process.env[name] ?? "none");
+export default ingest({ async *rows() { yield [{ id: 1, v: process.env[name] ?? "none" }]; } });
+`,
+      }, {});
+      expect([v, saw.includes("real")]).toEqual(["none", false]);
+    });
+  });
+});
+
 describe("the environment around a build (a Bun that takes an accessor on process.env, and one that does not)", () => {
   /** Reads every way there is: now, after an await, and once the test opens the gate, after the build has ended. */
   const WAYS = `import { ingest } from "@zabaca/croft";
@@ -664,6 +769,32 @@ export default ingest({ secrets: ["CROFT_KIT_WAYS"], async *rows() {
     } finally {
       process.env = environment;
       delete process.env.CROFT_KIT_WAYS;
+    }
+  });
+
+  test("a test that puts back a copy of process.env, taken before a build or after one, reads, lists and deletes it as before", async () => {
+    const root = makeProject({ "assets/a.ts": `import { ingest } from "@zabaca/croft";\nexport default ingest({ secrets: ["CROFT_KIT_COPY"], async *rows() { yield [{ id: 1, v: [process.env.CROFT_KIT_COPY, Bun.env.CROFT_KIT_COPY, import.meta.env.CROFT_KIT_COPY].join() }]; } });\n` });
+    const environment = process.env;
+    process.env.CROFT_KIT_COPY = "real";
+    const again = () => build("a", { root, secrets: { CROFT_KIT_COPY: "test" } }).then((b) => (b.rows("a")[0] as Record<string, string>).v);
+    const child = () => execFileSync(process.execPath, ["--no-env-file", "-e", "process.stdout.write(process.env.CROFT_KIT_COPY ?? 'none')"], { env: process.env }).toString();
+    try {
+      const before = { ...process.env };
+      expect(await again()).toBe("test,test,test");
+      const after = { ...process.env };
+      for (const copy of [before, after]) {
+        process.env = { ...copy };
+        expect([process.env.CROFT_KIT_COPY, child()]).toEqual(["real", "real"]);
+        expect(await again()).toBe("test,test,test");
+        expect([process.env.CROFT_KIT_COPY, { ...process.env }.CROFT_KIT_COPY, child()]).toEqual(["real", "real", "real"]);
+        delete process.env.CROFT_KIT_COPY;
+        expect([process.env.CROFT_KIT_COPY, "CROFT_KIT_COPY" in process.env, child()]).toEqual([undefined, false, "none"]);
+        expect(await again()).toBe("test,test,test");
+        expect(process.env.CROFT_KIT_COPY).toBeUndefined();
+      }
+    } finally {
+      process.env = environment;
+      delete process.env.CROFT_KIT_COPY;
     }
   });
 

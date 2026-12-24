@@ -41,7 +41,7 @@ import type { StepInput, StepOutcome } from "../run/step.ts";
 import { runTransform } from "../run/transform.ts";
 import type { FileIngest, IngestContext, RowsIngest, RowSource, TransformConfig, TransformContext } from "../types.ts";
 import type { BuildOptions, Built, ColumnPin, GivenRows, Row, TestCheck, TestColumn } from "./api.d.ts";
-import { awaitRefusal, dotenvNames, importAnew, type Imported, type ProjectCode, projectCode } from "./code.ts";
+import { awaitRefusal, dotenvNames, importAnew, type Imported, inEnvironment, type ProjectCode, projectCode, refuseUnseen } from "./code.ts";
 import { atTime, hideFrom, newRequests, type Requests, withClock, withRequests } from "./sandbox.ts";
 
 export type * from "./api.d.ts";
@@ -131,6 +131,8 @@ async function buildIn(dir: string, project: Project, targets: string[], options
   // TypeScript that did not load for the kept plan, as code that checks a key's form will not with a stand-in for it:
   // planned again from how it loads in this build, until no more of it is needed.
   const unloaded = new Set(plan.steps.filter((s) => s.kind !== "sql" && loadErrors(s).length).map((s) => s.asset));
+  // Their declarations are not known yet, and their top level runs again below: what the sources spell is hidden for them.
+  if (unloaded.size) hideFrom(requests, inEnvironment(code.spelled));
   let imported = new Map<string, Imported>();
   for (let done = new Set<string>(); ;) {
     for (const name of needed) {
@@ -149,6 +151,7 @@ async function buildIn(dir: string, project: Project, targets: string[], options
     const loaded = await importAnew(project, code, wanted.map((n) => byName.get(n)!), requests, time, replan);
     imported = loaded.imported;
     if (!loaded.plan) break;
+    refuseUnseen(loaded.plan, requests.hidden);
     plan = await withProjectChecks(loaded.plan, project, env);
     byName = new Map(plan.steps.map((s) => [s.asset, s]));
     needed = closure(byName, plan.problems, targets, given, options);

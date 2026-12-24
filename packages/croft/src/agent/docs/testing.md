@@ -132,13 +132,23 @@ files import `node-fetch`, `undici`, `cross-fetch`, `isomorphic-fetch`, `ws` or 
 runs. Once a build has ended, what its code left running (a worker still paging, a timer) can send nothing.
 
 Asset code also gets no real key from the environment, although `bun test` loads .env itself: the secrets the
-project's assets declare, and every name in the .env files of the project and of the folder bun was started in,
-read as unset in `process.env` and `Bun.env` unless the test passes them in `secrets`. (TZ, NODE_ENV, PATH and
-HOME are left as they are.) Your test's own code, outside build(), reads and requests as it always does.
-On Bun 1.4, `Bun.env`, `import.meta.env` and a `process.env` you kept in a variable read those names, but listing
-them (a spread, `Object.keys`) leaves the names out and `delete` through them does not remove one, in your tests too
-once a build has run: list and delete through `process.env`. A kept one that you put back as `process.env` lists them
-again from the next build().
+project's assets declare (through a constant too), those croft.json's own settings name, and every name in the .env
+files of the project and of the folder bun was started in, read as unset in `process.env` and `Bun.env` unless the
+test passes them in `secrets`. (TZ, NODE_ENV, PATH and HOME are left as they are.) While the project is loaded, a
+variable of yours whose name the code spells as a string reads as a stand-in. A secret whose name the code puts
+together as it runs, or takes from a package, is not known in time: the build fails and says to write the name out.
+Your test's own code, outside build(), reads and requests as it always does.
+
+On Bun 1.4 a hidden name is not one of the environment object's own keys. Reading it by name is right everywhere,
+but through `Bun.env`, `import.meta.env` or a `process.env` you kept in a variable:
+
+- listing them (a spread, `Object.keys`) leaves the name out, in your tests too once a build has run. This can hide a
+  bug: an asset that copies `{ ...Bun.env }` into its rows or its log shows no key in a test and the real one in a
+  run. Pick the names you need, or copy `process.env`;
+- `delete` does not remove the name: delete through `process.env`;
+- `"KEY" in Bun.env` is true in a build that was not given KEY, where `process.env` says false.
+
+A kept `process.env` that you put back lists the names again from the next build().
 
 These routes stay open:
 
@@ -151,11 +161,8 @@ These routes stay open:
 - a package with a top-level await that any asset of the project imports: the first build loads it before the
   kit's stand-ins are in place, even a build that does not use it. It reads your real keys and its requests are
   really sent, then and from anything it leaves running;
-- a key your shell exports that no asset declares and no .env file names, code that reads .env from disk, a
-  package that read a key when it was first imported, and a file imported by a path made at run time;
-- a key your shell exports, that no .env file names and an asset declares only through a constant (`secrets: [KEY]`),
-  when the top of a file reads it: the project is first loaded before the constant's value is known. Write the name
-  out in `secrets`;
+- a key your shell exports that no asset declares and no .env file or croft.json setting names, code that reads .env
+  from disk, a package that read a key when it was first imported, and a file imported by a path made at run time;
 - your test's own code deleting a name and setting it again, or replacing `process.env`, while a build runs: that
   build reads the new value.
 
