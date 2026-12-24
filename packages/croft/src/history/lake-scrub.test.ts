@@ -133,7 +133,7 @@ describe("a record's own fields", () => {
     const samples = [{ row: 1, value: "2026-12" }, { row: 2, value: "failed" }, { row: 3, value: "orders" }, { row: 4, value: "nightly" }];
     const record = scrubRecord({
       run, steps: [{ ...step, error: { severity: "error", code: "TYPE_PIN_VIOLATION", message, hint: "h", details: { samples } } }],
-      logs: { orders: ["got 2026-12", "nightly failed"] }, requests: [["2026-12.test", "2026-12-24T12:00", 1]],
+      logs: { orders: ["got 2026-12", "nightly failed", "2026-12-24T21:26:03Z read 40 rows of 2026-12, to 2026-12-31"] }, requests: [["2026-12.test", "2026-12-24T12:00", 1]],
     });
     expect(record.run).toEqual(run);
     expect({ ...record.steps[0]!, error: null }).toEqual({ ...step, error: null });
@@ -141,7 +141,7 @@ describe("a record's own fields", () => {
     expect(Object.keys(record.logs)).toEqual(["orders"]);
     expect(record.steps[0]!.error.code).toBe("TYPE_PIN_VIOLATION");
     expect(record.steps[0]!.error.message).not.toContain("2026-12");
-    expect(record.logs.orders).toEqual(["got [redacted]", "[redacted] [redacted]"]);
+    expect(record.logs.orders).toEqual(["got [redacted]", "[redacted] [redacted]", "2026-12-24T21:26:03Z read 40 rows of [redacted], to 2026-12-31"]);
   });
 });
 

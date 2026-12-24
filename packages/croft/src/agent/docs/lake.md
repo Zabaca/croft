@@ -148,7 +148,7 @@ whose machine stopped holding the lake without saying how it ended, noted by the
 
 A run that could not send its record tries again at the machine's next command that writes the lake, and unless
 another machine just held the lake or the command was stopped, warns LAKE_HISTORY_UNSENT. One record the lake will
-not take is left behind with that warning, and the rest is sent. A confirmation asked for while another machine holds
+not take is left behind with that warning, and tried once a day; the rest is sent. A confirmation asked for while another machine holds
 the lake (croft waits 5 s for it) is sent the same way: until then only the machine that asked can confirm it.
 The lake keeps 90 days of history and always the last 20 runs of each job; the maintenance pass removes the rest.
 

@@ -14,7 +14,7 @@ import { signal, tree } from "../db/lease-machines-testkit.ts";
 import { until } from "../run/testkit.ts";
 import { writeChildRecord } from "./logs.ts";
 import { RunsDb } from "./runs-db.ts";
-import { applyHistory, ensureHistory, KEEP_HISTORY, type LakeRun, pruneHistory, putConfirmations, putRuns, readHistory, syncHistory } from "./lake-history.ts";
+import { applyHistory, ensureHistory, KEEP_HISTORY, type LakeRun, pruneHistory, putConfirmations, putRuns, readHistory, syncHistory, syncProject } from "./lake-history.ts";
 import { takeUnsent } from "./lake-unsent.ts";
 import { CroftError } from "../core/errors.ts";
 import { ProjectEnv } from "../project/env.ts";
@@ -167,10 +167,23 @@ describe("a lake's history on a second machine", () => {
     const done = await croft(b, ["confirm", asked.json.confirmation.token]);
     expect([done.exit, done.json.data?.outcome], done.stdout).toEqual([0, "used"]);
 
-    // Once it can be written it is, and nothing more is said.
+    // It costs a write of its own each time, so it is tried once a day, and said to be unsent meanwhile.
     local("UPDATE runs SET finished_at = ? WHERE id = ?", finished_at, bad);
-    expect(codes(await run(a))).toEqual([]);
-    expect((await croft(b, ["logs", "--runs"])).json.data.runs.map((r: { runId: string }) => r.runId)).toContain(bad);
+    const meanwhile = await run(a);
+    expect([codes(meanwhile), meanwhile.json.problems[0].details.runIds], meanwhile.stdout).toEqual([["LAKE_HISTORY_UNSENT"], [bad]]);
+    const unsent = () => {
+      const db = new Database(join(a.stateDir, "runs.sqlite"), { readonly: true });
+      try {
+        return (db.query("SELECT id FROM runs WHERE lake IS NULL").all() as { id: string }[]).map((r) => r.id);
+      } finally {
+        db.close();
+      }
+    };
+    expect(unsent()).toEqual([bad]);
+    // Once it can be written it is, and nothing more is said.
+    const tomorrow = await own(a, ["run", "--foreground"], { CROFT_NOW: new Date(Date.now() + 25 * 3_600_000).toISOString() });
+    expect([tomorrow.exit, codes(tomorrow)], tomorrow.stdout).toEqual([0, []]);
+    expect(unsent()).toEqual([]);
   }, 180_000);
 
   test("a send that fails as a whole is said, and one that only waits for another machine is not", async () => {
@@ -190,6 +203,24 @@ describe("a lake's history on a second machine", () => {
       await send(new Error("permission denied for table ducklake_snapshot"));
       expect(takeUnsent()).toMatchObject([{ code: "LAKE_HISTORY_UNSENT", severity: "warning", message: expect.stringContaining("permission denied") }]);
       expect(runs.unsentRuns().map((r) => r.id)).toEqual([run.id]);
+    } finally {
+      runs.close();
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  test("a command with nothing to send but a record the lake refused today opens no lake and says it is unsent", async () => {
+    const root = mkdtempSync(join(tmpdir(), "croft-unsent-"));
+    const runs = RunsDb.open(join(root, ".croft"));
+    try {
+      const run = runs.createRun({ trigger: "manual", human: true, argv: ["run"], timeZone: "UTC" });
+      runs.finishRun(run.id, "succeeded", null);
+      runs.setSetting("lake_refused", { [run.id]: { at: runs.now().toISOString(), why: "not a time" } });
+      takeUnsent();
+      // A project whose lake cannot be opened: opening it would fail the send.
+      const project = { config: { lake: { kind: "sqlite" } }, paths: { stateDir: join(root, ".croft") } } as never;
+      expect(await syncProject(project, ProjectEnv.load(root, {}), { runId: run.id })).toBe(false);
+      expect(takeUnsent()).toMatchObject([{ code: "LAKE_HISTORY_UNSENT", details: { runIds: [run.id], reason: "not a time" } }]);
     } finally {
       runs.close();
       rmSync(root, { recursive: true, force: true });

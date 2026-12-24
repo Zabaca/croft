@@ -39,6 +39,8 @@ const CLOCK_KEY = "maintenance.clock";
 /** Settings of runs.sqlite: how far its copy of the history reaches (Seen), and the maintenance clock it last gave the lake. */
 export const SEEN_SETTING = "lake_history";
 const CLOCK_SENT_SETTING = "lake_clock_sent";
+/** The runs the lake would not take, by id, with when and why. */
+const REFUSED_SETTING = "lake_refused";
 /** A run's record is kept this long, and the newest of each job however old (the maintenance pass prunes). */
 export const KEEP_HISTORY = { days: 90, runs: 20 };
 /** What travels of a failed step's log. */
@@ -152,8 +154,13 @@ export async function sendHistory(o: SendOptions): Promise<() => void> {
     const confirmations = new Confirmations(o.runs);
     const tokens = shared(confirmations, o.env);
     const ending = o.ending ? o.runs.getRun(o.ending.runId) : null;
-    const ended = [...o.runs.unsentRuns(), ...(ending && o.ending ? [{ ...ending, status: o.ending.status, summary: o.ending.summary, finishedAt: (o.now ?? o.runs.now()).toISOString() }] : [])];
-    if (!ended.length && !tokens.length && !o.clock) return nothing;
+    const unsent = o.runs.unsentRuns();
+    const waiting = refusedToday(o.runs, unsent);
+    const ended = [...unsent.filter((r) => !waiting.has(r.id)), ...(ending && o.ending ? [{ ...ending, status: o.ending.status, summary: o.ending.summary, finishedAt: (o.now ?? o.runs.now()).toISOString() }] : [])];
+    if (!ended.length && !tokens.length && !o.clock) {
+      sayRefused(waiting);
+      return nothing;
+    }
     // What cannot even be made into a record is left behind like one the lake refuses.
     const refused: { id: string; why: unknown }[] = [];
     const records: Sending["records"] = [];
@@ -165,11 +172,20 @@ export async function sendHistory(o: SendOptions): Promise<() => void> {
       }
     }
     const sent: Sending = { records: [], dead: [], tokens: [], clock: false };
+    const unmade = refused.length;
     try {
       await put(o, { records, tokens }, sent, refused);
-    } finally {
+    } catch (e) {
       if (refused.length) sayUnsent(reason(o.env, refused[0]!.why), refused.map((r) => r.id));
+      throw e;
     }
+    // A record the lake refused while it took others waits a day for its next try. Where it took none, the fault may
+    // as well be the lake's, so nothing is put off.
+    const at = o.runs.now().toISOString();
+    const wait = sent.records.length ? refused : refused.slice(0, unmade);
+    const kept = new Map([...waiting, ...wait.map((r) => [r.id, { at, why: reason(o.env, r.why) }] as const)]);
+    if (kept.size || o.runs.getSetting(REFUSED_SETTING)) o.runs.setSetting(REFUSED_SETTING, Object.fromEntries(kept));
+    sayRefused(kept, refused.map((r) => ({ id: r.id, why: reason(o.env, r.why) })));
     return () => {
       try {
         for (const r of sent.records) o.runs.markSent(r.record.run.id, r.rev);
@@ -192,6 +208,28 @@ function note(runs: RunsDb, lake: string, sent: { base: number; unread: boolean 
   if (seen?.lake !== lake) return;
   if (sent.unread) runs.setSetting(SEEN_SETTING, { ...seen, unread: true });
   else if (wrote && (held || seen.snapshot === sent.base)) runs.setSetting(SEEN_SETTING, { ...seen, snapshot: sent.base + 1 });
+}
+
+/** A record the lake would not take is tried again after this long: each try costs a write of its own. */
+const RETRY_REFUSED_MS = DAY_MS;
+
+interface Refused { at: string; why: string }
+
+/** Of the runs not sent, those the lake refused less than a day ago. */
+function refusedToday(runs: RunsDb, unsent: readonly { id: string }[]): Map<string, Refused> {
+  const all = runs.getSetting<Record<string, Refused>>(REFUSED_SETTING) ?? {};
+  const now = runs.now().getTime();
+  return new Map(unsent.flatMap(({ id }) => {
+    const was = all[id];
+    const age = was ? now - Date.parse(was.at) : -1;
+    return was && age >= 0 && age < RETRY_REFUSED_MS ? [[id, was] as const] : [];
+  }));
+}
+
+/** One warning for every record that stays behind: those waiting for tomorrow, and `now`, refused just now. */
+function sayRefused(waiting: ReadonlyMap<string, Refused>, now: readonly { id: string; why: string }[] = []): void {
+  const all = new Map([...[...waiting].map(([id, r]) => [id, r.why] as const), ...now.map((r) => [r.id, r.why] as const)]);
+  if (all.size) sayUnsent(all.values().next().value!, [...all.keys()]);
 }
 
 const ours = (e: unknown): CroftError | null => (e instanceof CroftError ? e : null);
@@ -291,7 +329,12 @@ export async function syncProject(project: Project, env: ProjectEnv,
   try {
     const runs = RunsDb.open(project.paths.stateDir);
     try {
-      if (!runs.unsentRuns(1).length && !shared(new Confirmations(runs), env).length) return true;
+      const unsent = runs.unsentRuns();
+      const waiting = refusedToday(runs, unsent);
+      if (unsent.length === waiting.size && !shared(new Confirmations(runs), env).length) {
+        sayRefused(waiting);
+        return o.runId === undefined || !waiting.has(o.runId);
+      }
       const { openWarehouse } = await import("../db/warehouse.ts");
       const { lakeOption } = await import("../db/lake.ts");
       const warehouse = openWarehouse({
