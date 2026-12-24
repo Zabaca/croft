@@ -5,7 +5,7 @@ import { blobValue, type DuckDBConnection, type DuckDBValue, listValue } from "@
 import { CroftError } from "../core/errors.ts";
 import type { Row } from "../types.ts";
 import { mapSandboxError, type Profile } from "../db/connect.ts";
-import { lakeFileMissing } from "../db/lake.ts";
+import { lakeFileMissing } from "../db/lake-file-missing.ts";
 import { storeTlsError } from "../db/store-tls.ts";
 import { renderRows } from "../db/values.ts";
 import { assertOneSelect } from "../sql/gate.ts";

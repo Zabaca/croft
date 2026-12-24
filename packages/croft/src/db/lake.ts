@@ -110,24 +110,6 @@ function lakeMode(lake: LakeConfig, project: Project, access: "write" | "read", 
  *  pg_terminate_backend or a network drop leaves [V: 2.0.0, a real Postgres, option 07's spike and this slice's tests]. */
 const CONNECTION = /server closed the connection|no connection to the server|connection to server .*failed|connection .*(?:was )?(?:reset|lost|timed out|closed)|Connection refused|Unable to connect to Postgres|terminating connection|SSL SYSCALL|broken pipe|could not (?:connect|receive|send)|EOF detected|the database system is (?:shutting down|starting up|in recovery|not yet accepting)|Failed to prepare COPY/i;
 
-/** DuckLake names each file `ducklake-<uuid>.parquet`, with `-delete` for the rows deleted from one. */
-const LAKE_FILE = /[^'"\s]*ducklake-[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}(?:-delete)?\.parquet/;
-/** DuckDB's words for a file that is not there: the disk's, and the store's. */
-const NOT_THERE = /No such file or directory|HTTP 404\b|NoSuchKey/;
-
-/** A statement that could not read a file of the lake because there is none, as an error that names it; else null. */
-export function lakeFileMissing(e: unknown): CroftError | null {
-  const text = String((e as { message?: unknown } | null)?.message ?? "");
-  const file = NOT_THERE.test(text) ? LAKE_FILE.exec(text)?.[0] : undefined;
-  if (!file) return null;
-  return new CroftError("LAKE_FILE_MISSING", {
-    message: `a file of the lake is not there: ${file}`,
-    hint: "check with croft doctor that this is the lake's own store and that it is reached. If it is, the file is lost and waiting does not bring it back: put it back at the same path from an earlier backup or the bucket's versions (croft docs LAKE_FILE_MISSING)",
-    retryable: false, details: { file },
-    fix: { kind: "manual", description: "put the file back at the same path from the lake-data/ of an earlier backup or the bucket's versions", requiresHuman: true },
-  });
-}
-
 /** A catalog or store that went away for a moment: the next statement reconnects by itself. */
 export function isConnectionError(e: unknown): boolean {
   const text = messageOf(e);

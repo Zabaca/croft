@@ -39,8 +39,9 @@ import { hasSourcesToShare, SOURCE_KEY, sourcesToShare } from "../project/source
 import { lostLeases } from "./lease-lost.ts";
 import { testPause } from "./test-pause.ts";
 import {
-  isCommitFailure, isConflict, isConnectionError, lakeFileMissing, LAKE_RETRY, type LakeConnection, lakeBackoffMs, landedTag, LakeWriteLock, newCommitTag, TX_VARIABLE, WRITER_PREFIX, writerKey, writerRecord, type Crossing,
+  isCommitFailure, isConflict, isConnectionError, LAKE_RETRY, type LakeConnection, lakeBackoffMs, landedTag, LakeWriteLock, newCommitTag, TX_VARIABLE, WRITER_PREFIX, writerKey, writerRecord, type Crossing,
 } from "./lake.ts";
+import { lakeFileMissing } from "./lake-file-missing.ts";
 import { LAKE_ALIAS, modeSecrets, scrub, scrubThrown } from "./modes.ts";
 import { storeTlsError } from "./store-tls.ts";
 import { now as clockNow } from "../core/time.ts";
