@@ -46,6 +46,7 @@ export const JOB_KINDS: JobKind[] = [
   { label: "the log run", name: /^ubuntu-24\.04 · bun 1\.3\.14 · bookkeeping as a log · shard \d+\/2$/, count: 2 },
   { label: "the journeys on a local lake", name: /^ubuntu-24\.04 · bun 1\.3\.14 · journeys on a local lake · shard \d+\/4$/, count: 4 },
   { label: "the journeys on a Postgres lake", name: /^ubuntu-24\.04 · bun 1\.3\.14 · journeys on a Postgres lake · shard \d+\/5$/, count: 5 },
+  { label: "the two machines on one lake", name: /^ubuntu-24\.04 · bun 1\.3\.14 · two machines, one lake$/, count: 1 },
   { label: "the platform smokes", name: /^ubuntu-24\.04(?:-arm)? · bun (?:1\.3\.14|latest) · smoke$/, count: 3 },
   { label: "the Alpine smoke", name: /^alpine smoke$/, count: 1 },
   { label: "the Windows smoke", name: /^windows smoke$/, count: 1 },

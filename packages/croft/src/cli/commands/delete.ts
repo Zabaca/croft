@@ -35,6 +35,7 @@ import type { AssetKind, Confirmation, Impact, LockHolder, Problem, StepResult }
 import { lakeOption } from "../../db/lake.ts";
 import { refreshReadCopy } from "../../db/readcopy.ts";
 import { type DuckWarehouse, openWarehouse } from "../../db/warehouse.ts";
+import { type Lease, lakeWaitText } from "../../db/lake-lease.ts";
 import { baseFrom, type CatalogAsset, getCatalog, putCatalog, readCatalogEntry } from "../../history/catalog.ts";
 import { fillMirror } from "../../history/lake-mirror.ts";
 import { acquire, release } from "../../history/leases.ts";
@@ -144,6 +145,11 @@ export interface Session {
   problems: Problem[];
 }
 
+/** The line said while the warehouse is waited for: another machine's lake, or a holder on this one. */
+export function warehouseWaitText(h: LockHolder, waitedMs: number): string {
+  return h.host ? lakeWaitText(h, waitedMs) : `waiting for the warehouse: ${holderWords(h)} holds it (${Math.round(waitedMs / 1000)} s so far)`;
+}
+
 function holderWords(h: LockHolder): string {
   if (h.runId) return `croft (${h.runId})`;
   return `${h.program ?? "another program"}${h.pid !== null ? ` (PID ${h.pid})` : ""}`;
@@ -168,7 +174,7 @@ export async function openSession(ctx: Ctx, label: string): Promise<Session> {
       },
       onWait: (h, ms) => {
         runs.registerWaiter(label);
-        ctx.render.progress(`waiting for the warehouse: ${holderWords(h)} holds it (${Math.round(ms / 1000)} s so far)`);
+        ctx.render.progress(warehouseWaitText(h, ms));
       },
     });
     const rec = await reconcile({ db: runs, warehouse });
@@ -245,7 +251,8 @@ export interface CarryOut<T> {
   shown: HashedImpact | null;
   /** The impact now, under the asset's lease. */
   impact(): Promise<HashedImpact>;
-  act(runId: string): Promise<T>;
+  /** `lost` aborts if this command loses the lake (D215): every write of the action takes it. */
+  act(runId: string, lost: AbortSignal | undefined): Promise<T>;
   record(value: T): StepRecord;
 }
 
@@ -259,7 +266,12 @@ export async function carryOut<T>(ctx: Ctx, s: Session, a: CarryOut<T>): Promise
   const stateDir = s.project.paths.stateDir;
   const run = s.runs.createRun({ trigger: s.token !== undefined ? "confirm" : "manual", human: true, argv: a.argv, timeZone: s.project.timezone });
   const runId = run.id;
+  /** A lake on Postgres: held across the record of what is taken away and the change (D215). */
+  let lake: Lease | null = null;
   try {
+    lake = await s.warehouse.holdLease({ what: `croft ${a.argv[0]}`, runId });
+    // What another machine wrote while this command asked or waited: the impact is computed from it.
+    if (lake) await fillMirror(s.project, () => ctx.env, { writes: true, warehouse: s.warehouse, required: true });
     await acquire(s.runs, [a.asset], runId, {
       waitMs: s.ask ? MAINTAIN_WAITS.ttyMs : MAINTAIN_WAITS.offTtyMs,
       onWait: (busy) => ctx.render.progress(`waiting for ${a.asset}: run ${busy.map((b) => b.runId).join(", ")} holds it`),
@@ -271,7 +283,7 @@ export async function carryOut<T>(ctx: Ctx, s: Session, a: CarryOut<T>): Promise
     s.runs.setLockHolder({ runId, asset: a.asset, action: a.action });
     let value: T;
     try {
-      value = await a.act(runId);
+      value = await a.act(runId, lake?.signal);
     } finally {
       s.runs.clearLockHolder();
     }
@@ -317,6 +329,7 @@ export async function carryOut<T>(ctx: Ctx, s: Session, a: CarryOut<T>): Promise
     throw e;
   } finally {
     release(s.runs, runId);
+    await lake?.release();
   }
 }
 
@@ -500,21 +513,23 @@ export const del: CommandImpl<DeleteData> = {
         shown = impact;
       }
       const prev = getCatalog(s.runs, asset);
-      // The rows the person agreed to (the impact counted under the lease, which the consent was checked against).
-      let agreed: number | undefined;
+      // What the person agreed to (the impact counted under the lease, which the consent was checked against).
+      let agreed: DeleteImpact | undefined;
       // A whole-table delete: the code hash the scheduler was allowed to run, cleared before the table goes.
       let approved: string | null = null;
       const { value: r, runId } = await carryOut<DeleteResult>(ctx, s, {
         asset, command, action: "delete", shown,
         argv: ["delete", ...ctx.argv.filter((a) => a !== "--json")],
         impact: async () => {
-          const i = toImpact(project, await deleteImpact(s.warehouse, asset, where), ctx.now());
-          agreed = i.rows;
-          return i;
+          agreed = await deleteImpact(s.warehouse, asset, where);
+          return toImpact(project, agreed, ctx.now());
         },
-        act: async (id) => {
-          const o = { runId: id, now: ctx.now(), ...(ctx.processEnv.CROFT_FAULT ? { fault: ctx.processEnv.CROFT_FAULT } : {}) };
-          if (where !== null) return deleteWhere(s.warehouse, asset, where, { ...o, ...(agreed !== undefined ? { expectRows: agreed } : {}) });
+        act: async (id, signal) => {
+          const o = {
+            runId: id, now: ctx.now(), ...(signal ? { signal } : {}), ...(ctx.processEnv.CROFT_FAULT ? { fault: ctx.processEnv.CROFT_FAULT } : {}),
+            ...(agreed ? { expectRows: agreed.rows, expectGeneration: agreed.generation } : {}),
+          };
+          if (where !== null) return deleteWhere(s.warehouse, asset, where, o);
           // Held first: no scheduled fire may build the asset again from scratch once its table is gone. A delete that
           // fails gives the approval back; a crash leaves the asset held, which only asks for a run by hand.
           approved = s.runs.approvedCode(asset);

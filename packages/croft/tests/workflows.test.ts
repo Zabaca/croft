@@ -70,7 +70,7 @@ describe("which workflows can publish", () => {
 
   test("every job of ci.yml, the log run of the suite (test-log) and the smoke included, publishes nothing, mints no token and holds no secret", () => {
     const { doc } = load("ci.yml");
-    expect(Object.keys(doc.jobs)).toEqual(["changes", "test", "smoke", "test-bun", "test-log", "test-lake-local", "test-lake-postgres", "alpine", "windows", "site"]);
+    expect(Object.keys(doc.jobs)).toEqual(["changes", "test", "smoke", "test-bun", "test-log", "test-lake-local", "test-lake-postgres", "test-two-machines", "alpine", "windows", "site"]);
     // ci.yml does not run on the release tag: the commit was tested by the push to main, and publish-npm.yml refuses without that run (D196).
     expect(doc.on.push.tags).toEqual(["phase-*"]);
     for (const [name, job] of Object.entries<any>(doc.jobs)) {
@@ -109,7 +109,7 @@ describe("which workflows can publish", () => {
     expect(onPullRequest(job)).toBe(true);
     expect(job.name).toContain(`bun ${BUN_TESTED} ·`);
     expect(job.steps.find((st: any) => /oven-sh\/setup-bun/.test(st.uses ?? "")).with["bun-version"]).toBe(BUN_TESTED);
-    expect(job.steps.map((st: any) => st.run ?? "").join("\n")).toMatch(/bun test --timeout 60000 src\/testing src\/history\/lake-mark\.test\.ts$/m);
+    expect(job.steps.map((st: any) => st.run ?? "").join("\n")).toMatch(/bun test --timeout 60000 src\/testing src\/history\/lake-mark\.test\.ts src\/db\/lake-lease-keeper\.test\.ts$/m);
   });
 
   test("the other platforms and Bun versions run the smoke and, on BUN_TESTED, the tests of D217; there is a daily run of what a push runs (D191, D206, D217)", () => {

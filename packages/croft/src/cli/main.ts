@@ -9,6 +9,7 @@ import { fileURLToPath } from "node:url";
 import { isHookArgv } from "../agent/hook.ts";
 import { CODES, CroftError, EXIT, exitCodeFor, problem } from "../core/errors.ts";
 import type { Envelope, Problem } from "../core/types.ts";
+import { armEnder, forgetLostLeases } from "../db/lease-lost.ts";
 import { didYouMean } from "../project/suggest.ts";
 import { listenForStop } from "../run/stop.ts";
 import type { Command, CommandResult, OptionSpec } from "./command.ts";
@@ -31,6 +32,8 @@ export interface MainIO {
   bunVersion?: string;
   /** Set only when croft runs one of its own commands in this process (croft confirm); see Dispatch. */
   dispatch?: Dispatch;
+  /** This process is the command: it may be ended when the command lost the lake and cannot end (db/lease-lost.ts). */
+  endStuck?: boolean;
 }
 
 /**
@@ -120,6 +123,23 @@ export async function main(argv: readonly string[], io: MainIO = {}): Promise<nu
   let cmd: Command | undefined;
   let result: CommandResult | undefined;
   let failure: { problem: Problem; exit: number } | undefined;
+  // A lake a command before this one lost is taken again by this one (db/lease-lost.ts).
+  forgetLostLeases();
+  /** The exit code once the command's output is out: a process still running then is only waiting on a stuck call. */
+  let emitted: number | undefined;
+  // croft serve answers on after anything it loses, and takes no lake itself.
+  if (io.endStuck && pre.name !== "serve") {
+    armEnder({
+      end: (error) => void (async () => {
+        if (emitted === undefined) {
+          const lost = toFailure(error);
+          if (stop) await alertStopped(ctx, argv, lost);
+          emitted = emit(ctx, render, name, cmd, undefined, lost);
+        }
+        process.exit(emitted);
+      })(),
+    });
+  }
   // Listening before anything runs, and until the alert is out: a run nobody watches is stopped by signals (D213).
   const stop = name === "run" && wantsUnattended(argv) ? listenForStop() : undefined;
   ctx.stop = stop?.signal;
@@ -166,10 +186,10 @@ export async function main(argv: readonly string[], io: MainIO = {}): Promise<nu
   }
 
   try {
-    return emit(ctx, render, name, cmd, result, failure);
+    return (emitted = emit(ctx, render, name, cmd, result, failure));
   } catch (e) {
     // Data that cannot be serialized (a cycle, say) is croft's bug; report it rather than crash.
-    return emit(ctx, render, name, cmd, undefined, toFailure(e));
+    return (emitted = emit(ctx, render, name, cmd, undefined, toFailure(e)));
   }
 }
 
@@ -434,7 +454,7 @@ export function trimStack(stack: string | undefined, max = 8): string[] {
 /** The croft bin (bin/croft.mjs): the launcher decides first, since inside a project it may hand the
  *  invocation to the pinned copy (§2); otherwise this copy runs it. Returns the exit code. */
 export function cli(): Promise<number> {
-  return launch({ main: (argv) => main(argv), commandNames: COMMANDS.map((c) => c.name) });
+  return launch({ main: (argv) => main(argv, { endStuck: true }), commandNames: COMMANDS.map((c) => c.name) });
 }
 
 if (import.meta.main) {

@@ -82,7 +82,9 @@ export interface Envelope<T> { schemaVersion: 1; ok: boolean; command: string; c
   database: string; timezone: string; durationMs: number; data: T; problems: Problem[];
   next: { command: string; reason: string }[]; confirmation?: Confirmation }
 export interface LockHolder { pid: number | null; program: string | null; runId?: string; asset?: string;
-  action?: string; since?: string }
+  action?: string; since?: string;
+  /** A lake held by another machine (db/lake-lease.ts): its host, and what holds it ("a scheduled run"). */
+  host?: string; what?: string }
 export interface Sql { all<T = Row>(sql: string, params?: unknown[]): Promise<T[]>;
   exec(sql: string, params?: unknown[]): Promise<void> }   // always prepare(): one statement per call
 export interface Warehouse {

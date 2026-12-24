@@ -92,7 +92,9 @@ export function tryAcquire(db: RunsDb, assets: string | string[], runId: string,
   });
 }
 
-function interrupted(assets: string[]): CroftError {
+/** What ends a wait: an interrupt, or the loss of the lake the run holds (D215), which is said as itself. */
+function interrupted(assets: string[], signal?: AbortSignal): CroftError {
+  if (signal?.reason instanceof CroftError && signal.reason.code === "LAKE_LEASE_LOST") return signal.reason;
   return new CroftError("INTERRUPTED", {
     message: `stopped while waiting for ${assets.join(", ")}`, hint: "nothing was changed; run the command again",
   });
@@ -102,7 +104,7 @@ async function pause(ms: number, signal: AbortSignal | undefined, assets: string
   try {
     await sleep(ms, undefined, signal ? { signal } : undefined);
   } catch (e) {
-    if ((e as { name?: string }).name === "AbortError") throw interrupted(assets);
+    if ((e as { name?: string }).name === "AbortError") throw interrupted(assets, signal);
     throw e;
   }
 }
@@ -119,7 +121,7 @@ export async function acquire(db: RunsDb, assets: string | string[], runId: stri
   let delay = 25;
   let told = false;
   for (;;) {
-    if (o.signal?.aborted) throw interrupted(wanted);
+    if (o.signal?.aborted) throw interrupted(wanted, o.signal);
     const r = tryAcquire(db, wanted, runId, o.identity);
     if (r.ok) return r.leases;
     const waited = Date.now() - started;
@@ -176,7 +178,7 @@ export async function waitFor(db: RunsDb, asset: string,
   const timeoutMs = o.timeoutMs ?? DEFAULT_WAIT_MS;
   const started = Date.now();
   for (;;) {
-    if (o.signal?.aborted) throw interrupted([asset]);
+    if (o.signal?.aborted) throw interrupted([asset], o.signal);
     const h = holderOf(db, asset);
     const left = timeoutMs - (Date.now() - started);
     if (!h || left <= 0) return h;

@@ -100,6 +100,7 @@ export const CODES = {
   DB_BUSY: { category: "coordination", severity: "error", exit: 4 },
   DB_HELD_BY_OTHER_PROGRAM: { category: "coordination", severity: "error", exit: 4 },
   ASSET_BUSY: { category: "coordination", severity: "error", exit: 4 },
+  LAKE_LEASE_LOST: { category: "coordination", severity: "error", exit: 4 },
   SCHEDULE_HELD: { category: "coordination", severity: "warning", exit: 0 },
   HTTP_WAIT: { category: "coordination", severity: "warning", exit: 0 },
   SERVE_UNAVAILABLE: { category: "coordination", severity: "error", exit: 4 },
