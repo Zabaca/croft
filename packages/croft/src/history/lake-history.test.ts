@@ -6,7 +6,7 @@ import { cpSync, existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, wri
 import { hostname, tmpdir } from "node:os";
 import { join } from "node:path";
 import { cli, cleanup, makeProject, type CliResult, writeFiles } from "../cli/commands/inspect-testkit.ts";
-import { lakeRigReady, type LakeRig, type RigLake, startLakeRig, useLake } from "../db/lake-testkit.ts";
+import { lakeRigReady, type LakeRig, rigConnection, type RigLake, startLakeRig, useLake } from "../db/lake-testkit.ts";
 import { closeAllWarehouses, openWarehouse } from "../db/warehouse.ts";
 import { currentIdentity } from "../core/proc.ts";
 import { signal, tree } from "../db/lease-machines-testkit.ts";
@@ -81,6 +81,11 @@ async function own(m: Machine, argv: string[], env: Record<string, string> = {})
 /** A process of its own where CROFT_NOW is the clock of everything it does. */
 const at = (m: Machine, hours: number, argv: string[]): Promise<CliResult> =>
   own(m, argv, { CROFT_NOW: new Date(Date.parse("2026-03-01T00:00:00Z") + hours * 3_600_000).toISOString() });
+
+/** A process of a machine whose own clock is wrong by `hours`: the clock of everything it does. */
+const wrongBy = (m: Machine, hours: number, argv: string[]): Promise<CliResult> => own(m, argv, {
+  CROFT_TEST_HARNESS: "1", CROFT_NOW: new Date(Date.now() + hours * 3_600_000).toISOString(), CROFT_TEST_CLOCK_SKEW_MS: String(hours * 3_600_000),
+});
 
 /** Every file under a lake's folder, relative to it. */
 function lakeFiles(lake: RigLake): string[] {
@@ -177,6 +182,72 @@ export default ingest({ key: "id", async *rows({ http }) { yield await (await ht
       const held = await croft(b, ["run", "--foreground"]);
       expect(hits, held.stdout).toBe(2);
       expect(codes(held).join()).toContain("HTTP");
+    } finally {
+      api.stop(true);
+    }
+  }, 180_000);
+
+  maybe("budgets, tokens and the maintenance clock go by the lake's clock, not by a machine whose own is days behind", async () => {
+    let hits = 0;
+    const api = Bun.serve({ port: 0, hostname: "127.0.0.1", fetch: () => (hits++, Response.json([{ id: hits }])) });
+    try {
+      const files = {
+        "assets/paid.ts": `import { ingest } from "@zabaca/croft";
+export default ingest({ key: "id", async *rows({ http }) { yield await (await http.get("http://127.0.0.1:${api.port}/")).json(); } });
+`,
+      };
+      const config = { http: { budgets: { "127.0.0.1": { perDay: 2 } } } };
+      // Spent by a machine three days behind: it counts on one whose clock is right.
+      const spent = await rig.lake();
+      const late = machine(spent, "machine-late", { files, config });
+      for (const _ of [1, 2]) expect((await wrongBy(late, -72, ["run", "--foreground"])).exit).toBe(0);
+      const held = await croft(machine(spent, "machine-b", { from: late, config }), ["run", "--foreground"]);
+      expect([hits, codes(held).join().includes("HTTP")], held.stdout).toEqual([2, true]);
+      // And spent by a right one: it counts on a machine three days behind.
+      const other = await rig.lake();
+      const a = machine(other, "machine-a", { files, config });
+      for (const _ of [1, 2]) await run(a);
+      await wrongBy(machine(other, "machine-late", { from: a, config }), -72, ["run", "--foreground"]);
+      expect(hits).toBe(4);
+    } finally {
+      api.stop(true);
+    }
+
+    const lake = await rig.lake();
+    const a = machine(lake, "machine-a");
+    await run(a);
+    expect((await own(a, ["maintain"])).exit).toBe(0);
+    const passed = (await croft(a, ["status"])).json.data.lake.maintenance.lastOkAt;
+    expect(passed).not.toBeNull();
+    // A machine behind writes the lake: the pass stays on record.
+    const behind = machine(lake, "machine-late", { from: a });
+    expect((await wrongBy(behind, -72, ["run", "--foreground"])).exit).toBe(0);
+    const seen = (await croft(machine(lake, "machine-c", { from: a }), ["status"])).json.data.lake.maintenance;
+    expect(seen.lastOkAt).toBe(passed);
+    // A token asked for two hours behind is a token of now.
+    const asked = await wrongBy(behind, -2, ["delete", "noisy"]);
+    expect(asked.exit, asked.stdout).toBe(5);
+    const done = await croft(machine(lake, "machine-d", { from: a }), ["confirm", asked.json.confirmation.token]);
+    expect([done.exit, done.json.data?.outcome], done.stdout).toEqual([0, "used"]);
+  }, 180_000);
+
+  maybe("a machine whose clock is 400 days ahead expires no snapshot that the lake's clock keeps", async () => {
+    let hits = 0;
+    const api = Bun.serve({ port: 0, hostname: "127.0.0.1", fetch: () => Response.json([{ id: 1, n: ++hits }]) });
+    try {
+      const lake = await rig.lake();
+      const a = machine(lake, "machine-a", { files: {
+        "assets/counts.ts": `import { ingest } from "@zabaca/croft";
+export default ingest({ key: "id", async *rows({ http }) { yield await (await http.get("http://127.0.0.1:${api.port}/")).json(); } });
+`,
+      } });
+      // More versions than are kept however old, so that only their age keeps the oldest.
+      for (let i = 0; i < 8; i++) await run(a);
+      const planned = await wrongBy(a, 400 * 24, ["maintain", "--dry-run"]);
+      expect([planned.exit, planned.json.data.plan.expire], planned.stdout).toEqual([0, 0]);
+      const passed = await wrongBy(a, 400 * 24, ["maintain"]);
+      expect(passed.exit, passed.stdout).toBe(0);
+      expect(passed.json.data.report.steps.find((s: any) => s.step === "expire")?.did, passed.stdout).toEqual({ snapshots: 0 });
     } finally {
       api.stop(true);
     }
@@ -514,6 +585,25 @@ describe("the records themselves", () => {
       rmSync(stateDir, { recursive: true, force: true });
     }
   });
+
+  // A statement of more rows than the lake inlines writes them as a file of the bucket, read at every machine's next look.
+  maybe("many records at once stay in the catalog, in statements no longer than the lake inlines", async () => {
+    const lake = await rig.lake();
+    const dir = mkdtempSync(join(tmpdir(), "croft-history-"));
+    const stateDir = join(dir, ".croft");
+    const warehouse = openWarehouse({ path: join(dir, "w.duckdb"), mode: "read_write", timezone: "UTC", root: dir, stateDir, isTTY: false, register: false, lake: rigConnection(rig, lake, { stateDir, extensionDir: ready.dir }) });
+    try {
+      await warehouse.write("test", async (tx) => {
+        await ensureHistory(tx);
+        await putRuns(tx, Array.from({ length: 45 }, (_, i) => record(`r-${i}`, null, i)));
+      }, { runId: "x" });
+      const rows = await warehouse.read((sql) => sql.all<{ n: number | bigint }>("SELECT count(*) AS n FROM _croft.history"), { purpose: "test" });
+      expect([Number(rows[0]!.n), lakeFiles(lake).filter((f) => f.endsWith(".parquet"))]).toEqual([45, []]);
+    } finally {
+      await warehouse.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  }, 120_000);
 
   // A machine killed just after its record landed finds its run unfinished when it next runs, and calls it crashed.
   test("a crash found later replaces no record of how a run ended", async () => {

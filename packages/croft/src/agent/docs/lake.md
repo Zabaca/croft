@@ -126,7 +126,9 @@ redacted). That is all of a log that leaves its machine, and it is rows of the c
 confirmation asked for on one machine is confirmed on another, once. A `restore` is confirmed where the trash is: each
 machine keeps its own, the asking names the machine, and confirming elsewhere is refused with that name. Request budgets
 (`croft docs HTTP_BUDGET_SPENT`) count what every machine sent, to the minute; a run that was killed leaves its count on
-its own machine. Maintenance has one clock.
+its own machine. Maintenance has one clock. Those times, and the ages snapshots are expired by, are judged by the
+lake's Postgres clock: a machine whose own clock is wrong spends the same budget, ends the same tokens and expires no
+snapshot early.
 
 The lake is read by others, so beyond the .env values croft redacts everywhere, a run's record loses what reads as a
 secret: the user and password of a URL (percent-encoded too) and its signature and token parameters, Authorization,
@@ -156,7 +158,8 @@ run id.
 
 With the catalog unreachable:
 
-- a run does nothing: LAKE_UNREAD (croft docs LAKE_UNREAD), after trying again as a failed step would;
+- a run does nothing: LAKE_UNREAD (croft docs LAKE_UNREAD), after trying again as a failed step would. An address
+  that answers nothing is not tried again, since attaching has already waited for it: about a minute and a half;
 - `run --dry-run` answers LAKE_UNREAD too: it cannot tell what a run would do;
 - `status`, `context`, `describe` and `validate` show what this machine last saw, with a warning that says when that
   was; a machine that never read the lake shows what it did not build itself as `unknown`. They give up after 5 s on an

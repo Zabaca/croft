@@ -11,7 +11,7 @@ import { existsSync, mkdirSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { bookkeepingOf, inliningLimit, inLake, stateObjects } from "../db/bookkeeping.ts";
 import { METADATA_ALIAS } from "../db/lake-alias.ts";
-import { believable, isAhead, mergeClock, readState, sharedClock, type SharedClock, writeState } from "../db/lake-maintenance-state.ts";
+import { believable, CLOCK_SKEW_MS, isAhead, mergeClock, readState, sharedClock, type SharedClock, writeState } from "../db/lake-maintenance-state.ts";
 import { ensureState, hasState } from "../db/state.ts";
 import type { DeadHolder } from "../db/lake-lease.ts";
 import type { DuckWarehouse } from "../db/warehouse.ts";
@@ -56,7 +56,39 @@ export interface LakeHistory {
   runs: { rev: string; record: LakeRun }[];
   confirmations: StoredConfirmation[];
   clock: SharedClock | null;
+  /** How far the lake's clock is ahead of this machine's (skewOf). The times above are the lake's. */
+  skewMs?: number;
 }
+
+// ---- One clock --------------------------------------------------------------------------------------------------------
+// The times a lake holds that another machine goes by (requests to budgets, tokens' ends, the maintenance's stamps) are
+// its Postgres's, whatever the clock of the machine that wrote them: written moved by how far that machine's is off,
+// and read moved back by how far the reader's is. A lake with no server is one machine's folder.
+
+/** This machine's own clock. Not CROFT_NOW, which says what time a command takes it to be, not that the clock is wrong. */
+export function machineClock(env: ProjectEnv): number {
+  const wrong = env.lookup("CROFT_TEST_HARNESS")?.value === "1" ? Number(env.lookup("CROFT_TEST_CLOCK_SKEW_MS")?.value ?? 0) : 0;
+  return Date.now() + wrong;
+}
+
+/** The lake's Postgres's time, and how far it is from `machineMs`, to the minute: nothing within what two clocks differ by. */
+async function lakeClock(sql: Sql, machineMs: number): Promise<{ nowMs: number; skewMs: number }> {
+  const [row] = await sql.all<{ ms: number | bigint }>(`SELECT * FROM postgres_query('${METADATA_ALIAS}', 'SELECT (extract(epoch FROM clock_timestamp()) * 1000)::bigint AS ms')`);
+  const nowMs = Number(row!.ms);
+  const off = nowMs - machineMs;
+  return { nowMs, skewMs: Math.abs(off) > CLOCK_SKEW_MS ? Math.round(off / 60_000) * 60_000 : 0 };
+}
+
+const moved = <T extends string | null>(at: T, ms: number): T => (at === null || !ms ? at : new Date(Date.parse(at) + ms).toISOString() as T);
+/** Requests are counted by the minute: `YYYY-MM-DDTHH:MM`. */
+const movedRequests = (requests: LakeRun["requests"], ms: number): LakeRun["requests"] =>
+  (ms ? requests.map(([host, at, n]) => [host, moved(`${at}:00.000Z`, ms).slice(0, 16), n]) : requests);
+const movedToken = (t: StoredConfirmation, ms: number): StoredConfirmation =>
+  ({ ...t, created_at: moved(t.created_at, ms), expires_at: moved(t.expires_at, ms), used_at: moved(t.used_at, ms) });
+const movedClock = (c: SharedClock, ms: number): SharedClock => (ms ? {
+  baselineAt: moved(c.baselineAt, ms), lastAttemptAt: moved(c.lastAttemptAt, ms), lastOkAt: moved(c.lastOkAt, ms),
+  last: c.last && { ...c.last, startedAt: moved(c.last.startedAt, ms) }, lastError: c.lastError && { ...c.lastError, at: moved(c.lastError.at, ms) },
+} : c);
 
 // ---- To the lake ------------------------------------------------------------------------------------------------------
 
@@ -100,10 +132,13 @@ export async function sendHistory(o: SendOptions): Promise<() => void> {
       const dead = lease ? (await lease.dead()).filter((d) => isRunId(d.runId)) : [];
       await o.warehouse.write("record the history", async (tx) => {
         await ensureHistory(tx);
-        await putRuns(tx, records);
+        const postgres = o.project.config.lake!.kind === "postgres";
+        const clock = postgres ? await lakeClock(tx, machineClock(o.env)) : null;
+        const skew = clock?.skewMs ?? 0;
+        await putRuns(tx, records.map((r) => ({ rev: r.rev, record: { ...r.record, requests: movedRequests(r.record.requests, skew) } })));
         await putRuns(tx, dead.map((d) => ({ rev: randomUUID(), record: unrecorded(d, o.runs.now()) })), { onlyNew: true });
-        await putConfirmations(tx, tokens, o.runs.now(), o.project.config.lake!.kind === "postgres");
-        await putClock(tx, o.runs, o.env, o.now ?? o.runs.now());
+        await putConfirmations(tx, tokens.map((t) => movedToken(t, skew)), o.runs.now(), postgres);
+        await putClock(tx, o.runs, o.env, o.now ?? o.runs.now(), clock);
       }, { runId: o.ending?.runId ?? "", unrecorded: true, ...stop });
       if (dead.length) await lease!.buried();
     } finally {
@@ -297,13 +332,15 @@ async function readClock(sql: Sql): Promise<SharedClock | null> {
   return row ? JSON.parse(row.value) as SharedClock : null;
 }
 
-async function putClock(tx: Sql, runs: RunsDb, env: ProjectEnv, now: Date): Promise<void> {
+async function putClock(tx: Sql, runs: RunsDb, env: ProjectEnv, now: Date, clock: { nowMs: number; skewMs: number } | null): Promise<void> {
+  const skew = clock?.skewMs ?? 0;
   const read = await readClock(tx);
-  const there = read && believable(read, now);
+  // Judged by the lake's clock: a machine that is behind takes no stamp of the lake's for one from the future.
+  const there = read && believable(read, new Date(Math.max(now.getTime() + skew, clock?.nowMs ?? 0)));
   const local = readState(runs);
   // A failed pass quotes what the store or the catalog answered.
-  const merged = mergeClock(there, local ? mapStrings(sharedClock(local), (t) => scrubText(env.redact(t)))
-    : { baselineAt: now.toISOString(), lastAttemptAt: null, lastOkAt: null, last: null, lastError: null });
+  const merged = mergeClock(there, local ? movedClock(mapStrings(sharedClock(local), (t) => scrubText(env.redact(t))), skew)
+    : { baselineAt: moved(now.toISOString(), skew), lastAttemptAt: null, lastOkAt: null, last: null, lastError: null });
   // The row is rewritten only when the clock moved, which a run that made no pass does not do.
   if (there && sameClock(read!, merged)) return;
   await (await bookkeepingOf(tx)).upsert("meta", { key: "$1", value: "$2" }, [CLOCK_KEY, JSON.stringify(merged)]);
@@ -313,7 +350,8 @@ async function putClock(tx: Sql, runs: RunsDb, env: ProjectEnv, now: Date): Prom
 
 /** What the lake has that runs.sqlite lacks. `have`: its runs' revisions (RunsDb lakeRevisions); one this machine has not
  *  sent, or keeps to itself, is not asked for. */
-export async function readHistory(sql: Sql, have: ReadonlyMap<string, string | null>): Promise<LakeHistory> {
+export async function readHistory(sql: Sql, have: ReadonlyMap<string, string | null>,
+  o: { postgres?: boolean; machineMs?: number } = {}): Promise<LakeHistory> {
   const out: LakeHistory = { runs: [], confirmations: [], clock: null };
   if (!(await hasState(sql))) return out;
   out.clock = await readClock(sql);
@@ -331,6 +369,9 @@ export async function readHistory(sql: Sql, have: ReadonlyMap<string, string | n
       `SELECT rev, record FROM _croft.history WHERE run_id IN (${chunk.map((_, i) => `$${i + 1}`).join(", ")})`, chunk.map((w) => w.run_id))) {
       out.runs.push({ rev: r.rev, record: JSON.parse(r.record) as LakeRun });
     }
+  }
+  if (o.postgres && (out.clock || out.confirmations.length || out.runs.some((r) => r.record.requests.length))) {
+    out.skewMs = (await lakeClock(sql, o.machineMs ?? Date.now())).skewMs;
   }
   return out;
 }
@@ -357,8 +398,8 @@ function atLatestNow(record: LakeRun, now: Date): LakeRun {
 }
 
 /** `now`, or the catalog's clock where it is a Postgres and this machine's is far ahead of it: what is removed for its
- *  age is every machine's. */
-async function lakeNow(sql: Sql, now: Date, postgres: boolean): Promise<Date> {
+ *  age is every machine's (records and tokens here, snapshots in db/lake-maintenance.ts). */
+export async function lakeNow(sql: Sql, now: Date, postgres: boolean): Promise<Date> {
   if (!postgres) return now;
   const [row] = await sql.all<{ ms: number | bigint }>(`SELECT * FROM postgres_query('${METADATA_ALIAS}', 'SELECT (extract(epoch FROM clock_timestamp()) * 1000)::bigint AS ms')`);
   const theirs = new Date(Number(row!.ms));
@@ -367,6 +408,7 @@ async function lakeNow(sql: Sql, now: Date, postgres: boolean): Promise<Date> {
 
 /** Put what was read into runs.sqlite and the run logs' folder. */
 export function applyHistory(db: RunsDb, stateDir: string, h: LakeHistory, now: Date = db.now()): void {
+  const back = -(h.skewMs ?? 0);
   db.transaction(() => {
     const have = db.lakeRevisions();
     for (const { rev, record } of h.runs) {
@@ -375,15 +417,15 @@ export function applyHistory(db: RunsDb, stateDir: string, h: LakeHistory, now: 
       // Another machine took the lake from a run that had not recorded itself yet, and noted that. This one knows better
       // while that run's process is alive here; its own record replaces the note when it is sent.
       if (record.run.status === "unrecorded" && aliveHere(stateDir, record.run.id)) continue;
-      const { run, steps, requests } = atLatestNow(record, now);
+      const { run, steps, requests } = atLatestNow({ ...record, requests: movedRequests(record.requests, back) }, now);
       db.putLakeRun(run, steps, rev);
       db.putRunRequests(run.id, requests, new Date(now.getTime() - DAY_MS).toISOString());
     }
-    new Confirmations(db).receive(h.confirmations);
+    new Confirmations(db).receive(h.confirmations.map((t) => movedToken(t, back)));
     if (h.clock) {
       const local = readState(db);
       // This machine's own stamps stay as they are (maintenanceDue reads past one that is ahead); the lake's are filtered.
-      const merged = mergeClock(believable(h.clock, now), local ? sharedClock(local) : null);
+      const merged = mergeClock(believable(movedClock(h.clock, back), now), local ? sharedClock(local) : null);
       writeState(db, { running: null, spawnedAt: null, ...local, ...merged });
     }
   });

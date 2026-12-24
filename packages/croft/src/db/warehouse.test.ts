@@ -8,6 +8,7 @@ import { CroftError } from "../core/errors.ts";
 import type { LockHolder } from "../core/types.ts";
 import { connect, openInstance } from "./connect.ts";
 import { heldCount, listIntents, liveIntents } from "./intent.ts";
+import { until } from "../run/testkit.ts";
 import { backoffMs, closeAllWarehouses, DuckWarehouse, openWarehouse, type WarehouseOptions, warehouseFor } from "./warehouse.ts";
 
 const children: ChildProcess[] = [];
@@ -436,13 +437,12 @@ describe("lock conflicts", () => {
     const p = project();
     const foreign = spawnForeign(p.path);
     await foreign.waitFor("acquired");
-    const w = wh(p, { waits: { offTtyMs: 600 }, foreignWithdrawMs: 100, foreignReannounceMs: 60_000 });
+    // A wait long enough that a stalled machine still finds it going when it looks.
+    const w = wh(p, { waits: { offTtyMs: 5000 }, foreignWithdrawMs: 300, foreignReannounceMs: 60_000 });
     const pending = rejection(w.write("blocked", async () => {}, { runId: "r_parent" }));
-    await sleep(40);
-    expect(listIntents(p.stateDir)).toHaveLength(1); // announced at first: the holder might honor it
-    await sleep(260);
-    expect(heldCount(p.stateDir)).toBe(1); // still wants the file...
-    expect(listIntents(p.stateDir)).toHaveLength(0); // ...but croft serve is not asked to step aside
+    await until(() => listIntents(p.stateDir).length === 1); // announced at first: the holder might honor it
+    await until(() => listIntents(p.stateDir).length === 0); // then croft serve is no longer asked to step aside...
+    expect(heldCount(p.stateDir)).toBe(1); // ...while the file is still wanted
     const e = await pending;
     expect(e.code).toBe("DB_HELD_BY_OTHER_PROGRAM");
     expect(e.message).toContain(`(PID ${foreign.proc.pid})`);

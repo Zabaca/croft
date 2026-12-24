@@ -39,7 +39,7 @@ The first 0.7 command in a project upgrades its state folder, and croft 0.6 then
 ```sh
 mkdir .croft/before-0.6 && cp .croft/runs.sqlite* .croft/before-0.6/
 bun add @zabaca/croft@0.6.0
-bun -e 'new (require("bun:sqlite").Database)(".croft/runs.sqlite").run("PRAGMA user_version = 4")'
+bun -e 'new (require("bun:sqlite").Database)(".croft/runs.sqlite", {readwrite: true}).run("PRAGMA user_version = 4")'
 ```
 
 If `croft.json` sets `stateDir`, or `croft init` moved the state folder out of a synced folder, use that folder in place of `.croft` in both commands. 0.7 added columns that 0.6 does not read, so nothing is lost, and upgrading again needs nothing.

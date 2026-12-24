@@ -630,6 +630,24 @@ export default ingest({ secrets: ["CHARGES_KEY", "CHARGES_ACCOUNT"], async *rows
     }
   }, 120_000);
 
+  // An attach that waited out its connect timeouts has waited: a run does not then wait as long again, twice.
+  maybe("a run does not try again an attach that already waited its connect timeout", async () => {
+    let connects = 0;
+    // Takes the connection and answers nothing.
+    const silent = Bun.listen({ hostname: "127.0.0.1", port: 0, socket: { open() { connects++; }, data() {} } });
+    try {
+      const m = machine(through(await rig.lake(), silent.port), "machine-a");
+      const child = Bun.spawn([process.execPath, "--no-env-file", join(import.meta.dir, "../../bin/croft.mjs"), "run", "--foreground", "--json"],
+        { cwd: m.root, env: { PATH: process.env.PATH!, HOME: process.env.HOME!, ...m.env, PGCONNECT_TIMEOUT: "2", CROFT_RETRY_DELAYS: "100,100" }, stdout: "pipe", stderr: "ignore" });
+      const [out] = await Promise.all([new Response(child.stdout).text(), child.exited]);
+      expect((JSON.parse(out).problems as { code: string }[]).map((p) => p.code), out).toContain("LAKE_UNREAD");
+      // One attach with its own tries (six connections); a run that tried again made eighteen.
+      expect(connects).toBeLessThanOrEqual(8);
+    } finally {
+      silent.stop(true);
+    }
+  }, 120_000);
+
   // Last: the bucket stays off.
   maybe("needs Postgres alone to start, plan and show: the bucket is off, and no _croft table has a file there", async () => {
     const lake = await rig.lake();

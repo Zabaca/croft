@@ -1,3 +1,4 @@
+import { AFTER_PENDING_RECORD, writeRunRecord } from "./logs.ts";
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { Database } from "bun:sqlite";
 import { existsSync, mkdtempSync, rmSync } from "node:fs";
@@ -83,6 +84,20 @@ describe("schema", () => {
     db.close();
     db = RunsDb.open(dir);
     expect([db.schemaVersion(), db.getRun(run.id)?.id]).toEqual([SCHEMA_VERSION, run.id]);
+  });
+
+  // The record an unattended run keeps until its after command has ended (run/runner.ts): killed meanwhile, it stays.
+  test("a run whose after command has not ended is no good run of its job", () => {
+    const made = (finished: boolean) => {
+      const run = db.createRun({ trigger: "unattended", human: false, argv: ["run"], job: "nightly" });
+      db.finishRun(run.id, "succeeded", {});
+      if (!finished) writeRunRecord(dir, run.id, AFTER_PENDING_RECORD, {});
+      return db.getRun(run.id)!;
+    };
+    const good = made(true);
+    db.sqlite.query("UPDATE runs SET finished_at = '2026-01-01T00:00:00.000Z' WHERE id = ?").run(good.id);
+    made(false);
+    expect(db.jobTimes("nightly")!.lastGood).toBe("2026-01-01T00:00:00.000Z");
   });
 
   test("a file from a newer croft is refused with DB_NEWER_FORMAT", () => {

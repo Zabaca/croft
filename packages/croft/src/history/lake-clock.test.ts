@@ -60,3 +60,21 @@ test("a run, its requests and a token from a machine far ahead count as of now",
     rmSync(stateDir, { recursive: true, force: true });
   }
 });
+
+test("what another machine wrote is read by this one's clock: a request and a token from the lake's, moved by how far this one is off", () => {
+  const stateDir = mkdtempSync(join(tmpdir(), "croft-clock-"));
+  // This machine is two hours behind the lake.
+  const mine = new Date(NOW.getTime() - 2 * 3_600_000);
+  const db = RunsDb.open(stateDir, { now: () => mine });
+  try {
+    const ago = (minutes: number) => new Date(NOW.getTime() - minutes * 60_000).toISOString();
+    const token = (name: string, minutes: number) => ({ token: name, command: `croft delete ${name}`, impact: "{}", impact_hash: "h", created_at: ago(minutes), expires_at: ago(minutes - 15), used_at: null });
+    applyHistory(db, stateDir, { runs: [], confirmations: [token("c_01d01d", 20), token("c_0ee0ee", 5)], clock: null, skewMs: 2 * 3_600_000 });
+    const left = (name: string) => Date.parse(new Confirmations(db).get(name)!.expiresAt) - mine.getTime();
+    // timing-gap: minutes left on a token, computed from stamps.
+    expect([left("c_01d01d") < 0, left("c_0ee0ee")]).toEqual([true, 10 * 60_000]);
+  } finally {
+    db.close();
+    rmSync(stateDir, { recursive: true, force: true });
+  }
+});

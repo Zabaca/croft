@@ -25,7 +25,7 @@
 // snapshot a trashed version was taken from), or is the newest snapshot. Everything else is expired.
 import type { Sql } from "../core/types.ts";
 import { TRASH_RETENTION } from "../safety/trash.ts";
-import { pruneHistory } from "../history/lake-history.ts";
+import { lakeNow, pruneHistory } from "../history/lake-history.ts";
 import { ASSET_TABLES, INLINE_MAX_ROWS, inliningLimit, kindOfObjects, STATE_SPECS, stateObjects } from "./bookkeeping.ts";
 import { isConnectionError } from "./lake.ts";
 import { METADATA_ALIAS } from "./lake-alias.ts";
@@ -538,7 +538,9 @@ export async function runPass(sql: Sql, o: PassOptions): Promise<PassReport> {
   await step("expire", async () => {
     // Planned again on every try: a try that failed halfway may have expired some, and the list must name snapshots that exist.
     const { snapshots, tables } = await readPlanInput(sql);
-    plan = planExpiry(snapshots, tables, { now: o.now, ...(o.pins ? { pins: o.pins } : {}) });
+    // Judged by the lake's clock: a machine far ahead would take the whole history of the data for old.
+    const now = await lakeNow(sql, o.now, o.postgres ?? false);
+    plan = planExpiry(snapshots, tables, { now, ...(o.pins ? { pins: o.pins } : {}) });
     let n = 0;
     const chunk = o.expireChunk ?? 2000;
     for (let i = 0; i < plan.expire.length; i += chunk) {
