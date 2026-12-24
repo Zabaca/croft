@@ -42,6 +42,7 @@ export interface JobKind {
 /** Every kind of croft job a full run has, with the jobs of each counted (tests/workflows.test.ts expands ci.yml's matrices and checks that its jobs are exactly these). A skipped matrix job keeps its unexpanded name, so it matches none of them, and a run missing a shard, a platform or a whole job is short of its count. */
 export const JOB_KINDS: JobKind[] = [
   { label: "the suite's shards", name: /^ubuntu-24\.04 · bun 1\.3\.14 · shard \d+\/7$/, count: 7 },
+  { label: "the tests on a newer Bun", name: /^ubuntu-24\.04 · bun 1\.4\.5 · what Bun versions change$/, count: 1 },
   { label: "the log run", name: /^ubuntu-24\.04 · bun 1\.3\.14 · bookkeeping as a log · shard \d+\/2$/, count: 2 },
   { label: "the journeys on a local lake", name: /^ubuntu-24\.04 · bun 1\.3\.14 · journeys on a local lake · shard \d+\/4$/, count: 4 },
   { label: "the journeys on a Postgres lake", name: /^ubuntu-24\.04 · bun 1\.3\.14 · journeys on a Postgres lake · shard \d+\/5$/, count: 5 },

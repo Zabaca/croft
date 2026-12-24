@@ -112,6 +112,16 @@ A failed blocking check is in `checks()`, its rows are still readable, and what 
 `rows()` of it throws. A failed `min_rows` keeps nothing back. Everything else that would fail a run makes
 build() reject, with croft's error code first in the message (`UNKNOWN_COLUMN: ...`).
 
+## Which Bun
+
+| Bun | croft 0.6.0 | croft 0.7.0 and later |
+|---|---|---|
+| 1.3.14 | works | works |
+| 1.4.0 and later | fails: a build of a project with a secret or a .env value ends with "'process.env' does not accept an accessor" | works (croft is tested on 1.4.5) |
+
+The tests of one real project crashed now and then inside Bun (SIGTRAP) on 1.3.14, and did not on 1.4.5. The cause is
+unknown, and it has not been reproduced elsewhere.
+
 ## No request leaves
 
 ctx.http and fetch go to `http`. A request it does not answer fails the build, even where the code catches the
@@ -122,9 +132,28 @@ files import `node-fetch`, `undici`, `cross-fetch`, `isomorphic-fetch`, `ws` or 
 runs. Once a build has ended, what its code left running (a worker still paging, a timer) can send nothing.
 
 Asset code also gets no real key from the environment, although `bun test` loads .env itself: the secrets the
-project's assets declare, and every name in the .env files of the project and of the folder bun was started in,
-read as unset in `process.env` and `Bun.env` unless the test passes them in `secrets`. (TZ, NODE_ENV, PATH and
-HOME are left as they are.) Your test's own code, outside build(), reads and requests as it always does.
+project's assets declare (through a constant too), those croft.json's own settings name, and every name in the .env
+files of the project and of the folder bun was started in, read as unset in `process.env` and `Bun.env` unless the
+test passes them in `secrets`. (TZ, NODE_ENV, PATH and HOME are left as they are.) Your test's own code, outside
+build(), reads and requests as it always does.
+
+A `secrets` list of plain strings is all the kit needs. Where one holds anything else (`secrets: [KEY]`), the names
+are looked for in what the code spells, and an ordinary variable whose name it spells is touched too: it reads as a
+stand-in while the project loads, and as unset at the top of a file that did not load with the stand-in, and in the
+other assets of that build. Pass it like a secret, `build("a", { secrets: { REGION: "eu" } })`, or write the lists as
+plain strings. A name the code puts together as it runs, or takes from a package, is not known in time: the build
+fails and says to write it out.
+
+On Bun 1.4 a hidden name is not one of the environment object's own keys. Reading it by name is right everywhere,
+but through `Bun.env`, `import.meta.env` or a `process.env` you kept in a variable:
+
+- listing them (a spread, `Object.keys`) leaves the name out, in your tests too once a build has run. This can hide a
+  bug: an asset that copies `{ ...Bun.env }` into its rows or its log shows no key in a test and the real one in a
+  run. Pick the names you need, or copy `process.env`;
+- `delete` does not remove the name: delete through `process.env`;
+- `"KEY" in Bun.env` is true in a build that was not given KEY, where `process.env` says false.
+
+A kept `process.env` that you put back lists the names again from the next build().
 
 These routes stay open:
 
@@ -137,8 +166,10 @@ These routes stay open:
 - a package with a top-level await that any asset of the project imports: the first build loads it before the
   kit's stand-ins are in place, even a build that does not use it. It reads your real keys and its requests are
   really sent, then and from anything it leaves running;
-- a key your shell exports that no asset declares and no .env file names, code that reads .env from disk, a
-  package that read a key when it was first imported, and a file imported by a path made at run time.
+- a key your shell exports that no asset declares and no .env file or croft.json setting names, code that reads .env
+  from disk, a package that read a key when it was first imported, and a file imported by a path made at run time;
+- your test's own code deleting a name and setting it again, or replacing `process.env`, while a build runs: that
+  build reads the new value.
 
 ## Limits
 

@@ -34,6 +34,7 @@ import { findRoot, loadProject, notFound, type Project, runResources } from "../
 import { didYouMean } from "../project/suggest.ts";
 import type { LoadedTsAsset, TsAssetSpec } from "../project/ts-asset.ts";
 import { croftError, runIngest, StepProgress } from "../run/ingest.ts";
+import { scanImportGraph } from "../project/ts-asset.ts";
 import { loadErrors, type PlannedStep } from "../run/plan.ts";
 import { withProjectChecks } from "../run/runner.ts";
 import { runSqlStep } from "../run/sql.ts";
@@ -41,8 +42,8 @@ import type { StepInput, StepOutcome } from "../run/step.ts";
 import { runTransform } from "../run/transform.ts";
 import type { FileIngest, IngestContext, RowsIngest, RowSource, TransformConfig, TransformContext } from "../types.ts";
 import type { BuildOptions, Built, ColumnPin, GivenRows, Row, TestCheck, TestColumn } from "./api.d.ts";
-import { awaitRefusal, dotenvNames, importAnew, type Imported, type ProjectCode, projectCode } from "./code.ts";
-import { atTime, hideFrom, newRequests, type Requests, withClock, withRequests } from "./sandbox.ts";
+import { awaitRefusal, dotenvNames, importAnew, type Imported, inEnvironment, type ProjectCode, projectCode, refuseUnseen, spelledIn } from "./code.ts";
+import { atTime, hideFrom, isKey, newRequests, type Requests, withClock, withRequests } from "./sandbox.ts";
 
 export type * from "./api.d.ts";
 
@@ -131,6 +132,13 @@ async function buildIn(dir: string, project: Project, targets: string[], options
   // TypeScript that did not load for the kept plan, as code that checks a key's form will not with a stand-in for it:
   // planned again from how it loads in this build, until no more of it is needed.
   const unloaded = new Set(plan.steps.filter((s) => s.kind !== "sql" && loadErrors(s).length).map((s) => s.asset));
+  // Their declarations are not known until they load, and their top level runs again below. Where a secret may be
+  // declared through something other than a string, what their own files spell is hidden when it does.
+  const spelled = new Map(!code.indirect ? [] : [...unloaded].map((name) =>
+    [name, inEnvironment(spelledIn(scanImportGraph(byName.get(name)!.path, project.root).files))] as const));
+  /** Those of them that a file of `name` may have read as unset for that alone. */
+  const unsetFor = (name: string) => (spelled.get(name) ?? []).filter((n) =>
+    isKey(n) && !code.declared.includes(n) && !Object.hasOwn(options.secrets ?? {}, n));
   let imported = new Map<string, Imported>();
   for (let done = new Set<string>(); ;) {
     for (const name of needed) {
@@ -143,12 +151,15 @@ async function buildIn(dir: string, project: Project, targets: string[], options
     // The code this build runs, run for it. Planned again, the given assets' too: the plan reads each as it last
     // ran, which was for another build.
     const replan = [...needed].some((n) => unloaded.has(n));
+    // A build that needs none of them does not run them, and reads everything else as it would without them.
+    if (replan) hideFrom(requests, [...spelled.values()].flat());
     const wanted = plan.order.filter((n) => needed.has(n) && byName.get(n)!.kind !== "sql" && (replan || !Object.hasOwn(given, n)));
     if (wanted.every((n) => done.has(n))) break;
     done = new Set(wanted);
     const loaded = await importAnew(project, code, wanted.map((n) => byName.get(n)!), requests, time, replan);
     imported = loaded.imported;
     if (!loaded.plan) break;
+    refuseUnseen(loaded.plan, requests.hidden);
     plan = await withProjectChecks(loaded.plan, project, env);
     byName = new Map(plan.steps.map((s) => [s.asset, s]));
     needed = closure(byName, plan.problems, targets, given, options);
@@ -158,7 +169,7 @@ async function buildIn(dir: string, project: Project, targets: string[], options
     const step = byName.get(name)!;
     const { loaded, output, unstubbable } = imported.get(name)!;
     const broken = loaded.problems.find((p) => p.severity === "error");
-    if (broken) throw new BuildError(didNotLoad(broken, step));
+    if (broken) throw new BuildError(didNotLoad(broken, step, unsetFor(name)));
     if (unstubbable) {
       fail("HTTP_ERROR", `${name} imports ${unstubbable.package} (in ${unstubbable.file}), whose requests a test cannot stub`,
         "use ctx.http or fetch there, or give this asset's rows in `given`. Nothing was run", { asset: name, file: step.file });
@@ -188,7 +199,7 @@ async function buildIn(dir: string, project: Project, targets: string[], options
         continue;
       }
       const broken = isGiven && step.kind === "sql" ? undefined : loadErrors(step)[0];
-      if (broken) throw new BuildError(step.kind === "sql" ? { ...broken, asset: name, file: broken.file ?? step.file } : didNotLoad(broken, step));
+      if (broken) throw new BuildError(step.kind === "sql" ? { ...broken, asset: name, file: broken.file ?? step.file } : didNotLoad(broken, step, unsetFor(name)));
 
       const logFile = join(dir, "logs", `${name}.log`);
       const log = new LogWriter(logFile, { redact: (t) => env.redact(t) });
@@ -239,8 +250,11 @@ async function buildIn(dir: string, project: Project, targets: string[], options
 }
 
 /** A TypeScript asset's load error, saying that the keys its top level reads are the test's to pass. */
-function didNotLoad(broken: Problem, step: PlannedStep): Problem {
-  const hint = `${broken.hint ? `${broken.hint}. ` : ""}A test hides real keys and .env values from process.env: pass one its top level needs to build(), in secrets`;
+function didNotLoad(broken: Problem, step: PlannedStep, unset: readonly string[]): Problem {
+  const also = unset.length
+    ? `. A secret of this project is declared through something other than a string, so ${unset.join(", ")} read as unset here too: pass an ordinary variable the same way, as secrets: { ${unset[0]}: "..." }`
+    : "";
+  const hint = `${broken.hint ? `${broken.hint}. ` : ""}A test hides real keys and .env values from process.env: pass one its top level needs to build(), in secrets${also}`;
   return { ...broken, hint, asset: step.asset, file: broken.file ?? step.file };
 }
 

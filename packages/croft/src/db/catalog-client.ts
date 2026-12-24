@@ -21,6 +21,11 @@ export interface CatalogClient {
 
 type PostgresLake = Extract<LakeConfig, { kind: "postgres" }>;
 
+/** The codes that say nothing answered: the connection was not made, or nothing came back on it. Where 1.3.14 said
+ *  CLOSED, Bun 1.4 says REFUSED for a port that refuses, a host with no address and a socket that is not there, and
+ *  FAILED, after the whole connection timeout, for a connection dropped before it was made. */
+export const UNREACHED_CODES: ReadonlySet<string> = new Set(["ERR_POSTGRES_CONNECTION_TIMEOUT", "ERR_POSTGRES_CONNECTION_CLOSED", "ERR_POSTGRES_CONNECTION_REFUSED", "ERR_POSTGRES_CONNECTION_FAILED"]);
+
 export function catalogClient(project: Project, env: ProjectEnv, lake: PostgresLake, access: "read" | "write"): CatalogClient {
   const { host, port, database, sslMode, writer, reader } = lake.catalog;
   const login = access === "write" ? writer : reader;

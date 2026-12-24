@@ -12,7 +12,7 @@ croft init my-data && cd my-data
 croft query "from example_sales limit 5"
 ```
 
-croft needs [Bun](https://bun.sh) 1.3.14 or newer, on macOS or Linux (WSL works).
+croft needs [Bun](https://bun.sh) 1.3.14 or newer, on macOS or Linux (WSL works). The test kit (`@zabaca/croft/test`) of croft 0.6.0 works on Bun 1.3.14 only; on Bun 1.4 it needs croft 0.7.0 or later.
 
 ## Why croft
 
