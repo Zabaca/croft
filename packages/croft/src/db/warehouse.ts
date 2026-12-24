@@ -34,6 +34,7 @@ import type { Row } from "../types.ts";
 import { type AccessMode, canonicalPath, connect, type LockConflict, lockConflict, openInstance, openMemoryInstance, type SandboxSpec, startFailure } from "./connect.ts";
 import { bookkeepingOf, seqResetSql } from "./bookkeeping.ts";
 import * as intents from "./intent.ts";
+import { FENCE_KEY, holdLease, type Lease } from "./lake-lease.ts";
 import {
   isCommitFailure, isConflict, isConnectionError, LAKE_RETRY, type LakeConnection, lakeBackoffMs, landedTag, LakeWriteLock, newCommitTag, TX_VARIABLE, WRITER_PREFIX, writerKey, writerRecord,
 } from "./lake.ts";
@@ -99,6 +100,9 @@ export interface WriteOptions {
   /** A write that does not write the lake (`transaction: false` bodies that write a trash file, with the lake only read): no commit tag,
    *  no record of the writer, no second try. Default true; a file warehouse ignores it. */
   touchesLake?: boolean;
+  /** The write by which a new holder of the lake's lease puts its number there (holdLease): nothing else is written, not even the
+   *  record of which machine wrote. */
+  fenceOnly?: true;
   /** Tests only: the tag the lake commit carries, in place of a fresh one. */
   commitTag?: string;
   /** Ends the wait for the file (and for this process's earlier writes) at once: the signal's CroftError
@@ -656,14 +660,20 @@ export class DuckWarehouse implements Warehouse {
    * landed without its answer, so that is said as LAKE_COMMIT_UNCERTAIN (landed: true) and not retried.
    */
   private async lakeWrite<T>(conn: DuckDBConnection, label: string, fn: (tx: LeaseSql) => Promise<T>, o: WriteOptions | undefined): Promise<T> {
-    const release = await this.writeLock!.acquire({
-      waitMs: o?.waitMs ?? this.waitCap("write"), runId: o?.runId ?? null, ...(o?.asset ? { asset: o.asset } : {}), label, ...(o?.signal ? { signal: o.signal } : {}),
-      noticeAfterMs: this.o.noticeAfterMs ?? 2000, onWait: (h, ms) => this.o.onWait?.(h, ms),
-      busy: (h, waited) => this.busyError(h ?? { pid: null, program: "croft" }, true, waited, "write"),
-      aborted: () => waitAborted(o!.signal!),
-    });
+    const own = o?.transaction === false;
+    // Another machine's writes are kept out by the lake's lease (D215): taken, or joined when the command holds it
+    // already, before this machine's lock, so that a wait for another machine holds no local write back.
+    const lease = this.lake!.lease && !(own && o?.touchesLake === false)
+      ? await this.takeLease({ what: "a write", runId: o?.runId, ...(o?.waitMs !== undefined ? { waitMs: o.waitMs } : {}), ...(o?.signal ? { signal: o.signal } : {}) })
+      : null;
+    let release: (() => void) | undefined;
     try {
-      const own = o?.transaction === false;
+      release = await this.writeLock!.acquire({
+        waitMs: o?.waitMs ?? this.waitCap("write"), runId: o?.runId ?? null, ...(o?.asset ? { asset: o.asset } : {}), label, ...(o?.signal ? { signal: o.signal } : {}),
+        noticeAfterMs: this.o.noticeAfterMs ?? 2000, onWait: (h, ms) => this.o.onWait?.(h, ms),
+        busy: (h, waited) => this.busyError(h ?? { pid: null, program: "croft" }, true, waited, "write"),
+        aborted: () => waitAborted(o!.signal!),
+      });
       if (own && o?.touchesLake === false) return await fn(this.sqlOver(conn, null));
       const tagged = (tag: string) => `CALL ${LAKE_ALIAS}.set_commit_message('croft', '${tag}')`;
       const reset = async (tag: string) => {
@@ -686,7 +696,9 @@ export class DuckWarehouse implements Warehouse {
         /** Just before the commit: this machine's record, the tag. */
         const beforeCommit = async () => {
           ran = true;
-          await this.recordWriter(tx, o?.runId);
+          if (lease?.signal.aborted) throw lease.signal.reason;
+          if (!o?.fenceOnly) await this.recordWriter(tx, o?.runId, lease !== null);
+          if (lease) await this.fence(tx, lease);
           await this.o.beforeLakeCommit?.({ attempt, tag });
           await conn.run(tagged(tag));
         };
@@ -709,6 +721,7 @@ export class DuckWarehouse implements Warehouse {
             await beforeCommit();
             await conn.run("COMMIT");
           }
+          if (lease) lease.stamped = true;
           await this.o.afterLakeCommit?.();
           return result as T;
         } catch (e) {
@@ -719,7 +732,10 @@ export class DuckWarehouse implements Warehouse {
           const unsure = ran && (isCommitFailure(e) || lostConnection);
           const conflict = isConflict(e) && !lostConnection;
           if (!lostConnection && !unsure && !conflict) throw e;
-          if (unsure) maybe.push({ tag, result });
+          if (unsure) {
+            maybe.push({ tag, result });
+            lease?.unsettle();
+          }
           if (maybe.length) {
             let landed: string | null;
             try {
@@ -728,6 +744,7 @@ export class DuckWarehouse implements Warehouse {
               throw uncertain(`write "${label}" was committing when croft lost its connection to the lake, and croft could not find out whether it landed: ${(check instanceof Error ? check.message : String(check)).split("\n")[0]!.slice(0, 200)}`);
             }
             if (landed) {
+              if (lease) lease.stamped = true;
               if (!own) return maybe.find((m) => m.tag === landed)!.result as T;
               throw uncertain(`write "${label}" landed (its commit was found in the lake by its tag), but croft lost the answer and cannot report what it did`, { landed: true });
             }
@@ -738,8 +755,55 @@ export class DuckWarehouse implements Warehouse {
         }
       }
     } finally {
-      release();
+      release?.();
+      await lease?.release();
     }
+  }
+
+  /**
+   * A lake on Postgres: hold its lease (D215), for as long as what it returns is not released. Where the holder before
+   * did not give it up cleanly, its number is written into the lake before anything else, so that no transaction of an
+   * earlier holder can commit from then on. A command calls it before it reads anything it will decide from, and
+   * releases it when it has written the last of it. Null on any other warehouse. Waits up to `waitMs` (else as a write waits) while another machine holds it.
+   */
+  async holdLease(o: { what: string; runId?: string | null; waitMs?: number; signal?: AbortSignal }): Promise<Lease | null> {
+    if (!this.lake?.lease) return null;
+    const lease = await this.takeLease(o);
+    try {
+      // After a clean holder nothing can still land, and the first write carries the number.
+      if (!lease.stamped && !lease.clean) await this.write("take the lake", async () => {}, { runId: o.runId ?? "", fenceOnly: true, ...(o.signal ? { signal: o.signal } : {}), ...(o.waitMs !== undefined ? { waitMs: o.waitMs } : {}) });
+    } catch (e) {
+      await lease.release();
+      throw e;
+    }
+    return lease;
+  }
+
+  private takeLease(o: { what: string; runId?: string | null; waitMs?: number; signal?: AbortSignal }): Promise<Lease> {
+    return holdLease(this.lake!.lease!(), {
+      what: o.what, runId: o.runId || null, waitMs: o.waitMs ?? this.waitCap("write"), ...(o.signal ? { signal: o.signal } : {}),
+      ...(this.o.noticeAfterMs !== undefined ? { noticeAfterMs: this.o.noticeAfterMs } : {}),
+      onWait: (h, ms) => this.o.onWait?.({ pid: null, program: "croft", action: "write", since: h.since, host: h.host, what: h.what, ...(h.runId ? { runId: h.runId } : {}) }, ms),
+    });
+  }
+
+  /**
+   * The lease's number in the lake, read and rewritten in the transaction of every write (lake-lease.ts). Reading it is
+   * not enough: a transaction that only read the row commits although a new holder has rewritten it meanwhile, while two
+   * that rewrite it conflict, and the one tried again reads the higher number. A holder's first write may raise its own
+   * number above the lake's, having asked that it still holds the lease; after that a higher one means it does not.
+   */
+  private async fence(tx: LeaseSql, lease: Lease): Promise<void> {
+    // The first write of a new lake: its _croft state is made with it.
+    if (!(await hasState(tx))) await ensureState(tx, { bookkeeping: "log" });
+    const [row] = await tx.all<{ value: string }>(`SELECT value FROM _croft.meta WHERE key = '${FENCE_KEY}'`);
+    const stored = Number(row?.value ?? 0);
+    if (!lease.stamped && !lease.joined && stored >= lease.fence) await lease.raise(stored + 1);
+    else if (stored > lease.fence) {
+      await lease.check(); // says who has it
+      throw lease.lose({ holder: null });
+    }
+    await (await bookkeepingOf(tx)).upsert("meta", { key: "$1", value: "$2" }, [FENCE_KEY, String(lease.fence)]);
   }
 
   /**
@@ -747,11 +811,11 @@ export class DuckWarehouse implements Warehouse {
    * write does not hide another's), which also says whether this write found that another machine had written since the one before it.
    * It is a row every write of the machine updates, so two attempts of one step that overlap conflict on it instead of both landing.
    */
-  private async recordWriter(tx: LeaseSql, runId: string | undefined): Promise<void> {
+  private async recordWriter(tx: LeaseSql, runId: string | undefined, leased: boolean): Promise<void> {
     // A write that commits with no _croft state (a body that made none) gets it here, so it is recorded like the rest.
     if (!(await hasState(tx))) await ensureState(tx, { bookkeeping: "log" });
     const rows = await tx.all<{ key: string; value: string }>(`SELECT key, value FROM _croft.meta WHERE key LIKE '${WRITER_PREFIX}%'`);
-    const record = writerRecord(runId ?? null, clockNow(), rows);
+    const record = writerRecord(runId || null, clockNow(), rows, { lease: leased });
     await (await bookkeepingOf(tx)).upsert("meta", { key: "$1", value: "$2" }, [writerKey(record.machine), JSON.stringify(record)]);
   }
 

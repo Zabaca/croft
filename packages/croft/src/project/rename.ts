@@ -53,6 +53,8 @@ import { type StateTableName, bookkeepingOf } from "../db/bookkeeping.ts";
 import { newerStorage } from "../db/connect.ts";
 import { lakeOption } from "../db/lake.ts";
 import type { DuckWarehouse, LeaseSql } from "../db/warehouse.ts";
+import type { Lease } from "../db/lake-lease.ts";
+import { fillMirror } from "../history/lake-mirror.ts";
 import type { CatalogAsset } from "../history/catalog.ts";
 import { newRunId, RUNS_DB_FILE, RunsDb } from "../history/runs-db.ts";
 import { type DiscoveredAsset, discoverAssets, nameProblem, sqlKeywordNames } from "./discover.ts";
@@ -1215,6 +1217,8 @@ export async function applyRename(root: string, plan: RenamePlan, o: ApplyRename
   const { openWarehouse } = await import("../db/warehouse.ts");
   const { busyError, release, tryAcquire } = await import("../history/leases.ts");
   let warehouse: DuckWarehouse | null = null;
+  /** A lake on Postgres: held for the whole rename (D215). */
+  let lake: Lease | null = null;
   let runId: string | null = null;
   let committed = false;
   let journaled = false;
@@ -1231,6 +1235,9 @@ export async function applyRename(root: string, plan: RenamePlan, o: ApplyRename
         },
         ...(o.onWait ? { onWait: o.onWait } : {}),
       });
+      lake = await warehouse.holdLease({ what: "croft rename" });
+      // What another machine wrote while this one waited for the lake.
+      if (lake) await fillMirror(project, () => o.env ?? ProjectEnv.load(project.root), { writes: true, warehouse, required: true });
       // Every command that writes starts with reconcile() (§5 "Crash recovery"): dead runs' leases go first.
       const { reconcile } = await import("../history/reconcile.ts");
       const rec = await reconcile({ db: runs, warehouse });
@@ -1313,6 +1320,7 @@ export async function applyRename(root: string, plan: RenamePlan, o: ApplyRename
   } finally {
     if (runId) release(runs, runId);
     runs.close();
+    await lake?.release();
     await warehouse?.close();
   }
 }

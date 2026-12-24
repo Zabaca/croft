@@ -207,14 +207,21 @@ A way a DuckDB instance is opened beyond the plain file, each with its own exten
 A DuckDB extension file whose size and sha256 croft knows. croft fetches it from DuckDB's own servers on first need, checks it, and loads it by absolute path; it never runs `INSTALL` ([ADR 0008](docs/adr/0008-duckdb-extensions-are-pinned-checked-and-loaded-by-path.md)).
 
 **Lake**:
-A warehouse kept in a DuckLake instead of a file: a Postgres **Catalog** and a bucket folder, named by a `lake` block in `croft.json`. A lake has one **Writing machine** ([ADR 0009](docs/adr/0009-a-lake-is-a-warehouse-with-one-writing-machine.md)).
+A warehouse kept in a DuckLake instead of a file: a Postgres **Catalog** and a bucket folder, named by a `lake` block in `croft.json`. A lake has one **Writing machine** at a time ([ADR 0009](docs/adr/0009-a-lake-is-a-warehouse-with-one-writing-machine.md), [ADR 0011](docs/adr/0011-machines-take-turns-writing-a-lake-by-a-lease-its-commits-check.md)).
 _Avoid_: Data lake, cloud warehouse
 
 **Catalog**:
 The Postgres database that holds a **Lake**'s table definitions, snapshots and (as logs) croft's **Bookkeeping**.
 
 **Writing machine**:
-The one machine that writes a **Lake**. croft's own lock orders writers on that machine; a second machine writing is recorded and reported, not prevented.
+The machine that is writing a **Lake** now: the holder of its **Lake lease**, or, for a lake with a SQLite catalog, the one machine that ever writes it. croft's own lock orders writers on that machine.
+
+**Lake lease**:
+One machine's claim to write a Postgres **Lake**, a row beside the **Catalog** that its holder renews and that runs out when it stops. Its number goes up with every holder, the lake carries the newest (the **Fence**), and a commit of an older holder is refused. Not the **Lease** of an asset.
+_Avoid_: Lock, leader
+
+**Fence**:
+The **Lake lease**'s number as the **Lake** records it. Every commit reads and rewrites it.
 
 **Maintenance pass**:
 The once-a-day, named-step cleanup of a lake (`croft maintain`): expire old snapshots outside the **Trash**'s promise, flush small inserts into files, prune the bookkeeping log. It never calls `CHECKPOINT`.

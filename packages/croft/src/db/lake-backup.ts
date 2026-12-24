@@ -32,6 +32,7 @@ import {
   notWritten, PARTIAL_PREFIX, type ProjectBackup, type ProjectBackupOptions, removePartials, TRASH_FOLDER, vacuumInto,
 } from "./backup.ts";
 import { lakeOption, markBackupRunning } from "./lake.ts";
+import { holdBackupRow } from "./lake-lease.ts";
 import { lakeExists } from "./lake-pass.ts";
 import { type ModeSpec, scrub, TLS_REFUSED } from "./modes.ts";
 import { downloadObject, listObjects, type S3Access, S3Failure } from "./s3-mirror.ts";
@@ -91,6 +92,8 @@ export async function backupLake(project: Project, env: ProjectEnv, o: LakeBacku
   const readMode = connection.mode("read");
   const secrets = readMode.kind === "lake" ? [readMode.lake.catalog.password, readMode.lake.data.keyId, readMode.lake.data.secretKey, ...(readMode.lake.data.sessionToken ? [readMode.lake.data.sessionToken] : [])] : [];
   let unmark: (() => void) | null = null;
+  /** The same mark for maintenance on another machine (D215), in the catalog. */
+  let row: (() => Promise<void>) | null = null;
   try {
     mkdirSync(staging);
     const warehouse = (await import("./warehouse.ts")).openWarehouse({
@@ -100,6 +103,8 @@ export async function backupLake(project: Project, env: ProjectEnv, o: LakeBacku
     });
     let leased: { createdAt: Date; heldMs: number; snapshot: number; formatVersion: string | null; catalogTool: string; runs: boolean; trash: boolean };
     try {
+      // The row needs the writer's login: a backup on a machine that has the reader's alone goes on without it.
+      if (connection.lease) row = await (async () => holdBackupRow(connection.lease!()))().catch(() => null);
       // The lease is the dump, run history and the trash: one moment. The bucket is copied after it.
       leased = await warehouse.write("lake backup", async (sql) => {
         const started = Date.now();
@@ -179,6 +184,7 @@ export async function backupLake(project: Project, env: ProjectEnv, o: LakeBacku
     throw notWritten(parent, e);
   } finally {
     (unmark as (() => void) | null)?.();
+    await (row as (() => Promise<void>) | null)?.();
   }
 }
 

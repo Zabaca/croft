@@ -9,7 +9,7 @@ nothing is loaded, nothing changes.
 You use croft as before: `croft run`, `query`, `status`, `describe`, `delete`, `restore`, `rename`, `preview`, `backup`,
 the scheduler, `croft serve`; `croft maintain` for the lake's housekeeping; and `croft move-to-lake` to move a project
 that keeps a file into a lake. Writes stay all-or-nothing with their bookkeeping, checks run before saving, and the trash
-stays on the writing machine as local files. What lake mode adds is a setup that is more than "a first warehouse in
+stays as local files on the machine that made it. What lake mode adds is a setup that is more than "a first warehouse in
 minutes": a Postgres, a bucket folder, two logins and two bucket keys. Turning it on is the user's decision.
 
 ## Setting it up (shared lake)
@@ -136,18 +136,41 @@ Run the same croft version on every machine of a project: an older croft on a st
 read the lake's record of an ingest's cursor field, and its `croft validate` may report INGEST_CONFIG_CHANGED for an
 ingest another machine built.
 
-## One writing machine
+## One writing machine at a time
 
-One machine writes a lake, one write at a time. croft takes a lock of its own on the machine (`.croft/lake-write.lock`)
-in place of the file's lock: a second `croft run` waits for the first, then gets DB_BUSY naming the holder; a writer
-that was killed is reclaimed by the next. Every write records which machine made it (`_croft.meta`, one row `writer.<machine>` each),
-and `croft doctor` warns with LAKE_OTHER_WRITER when another machine has written since this machine's last write. Writing from two machines is not
-supported: neither sees a run the other has in progress. Every machine keeps a record of its own, ordered by a counter that follows the
-lake's commit order (never by a machine's clock, which may run behind), so one machine's write does not hide another's.
-The warning stays for 7 days after the other machine's write (or after the write of this machine that found it), however
-many clean writes this machine makes meanwhile, and names the other machine and when it wrote. A machine is told apart by the platform's machine id; where that changes at every start (some
-containers), set CROFT_MACHINE_ID to a fixed name in the environment that runs croft. Two copies of one project folder on
-one machine are one machine to croft: they share the id, and neither the lock nor the warning tells them apart.
+One machine writes a lake at a time, one write at a time on it. Any machine with the writer's login and key may be that
+machine: a laptop by hand today, a server on a schedule tonight. On the machine, croft takes a lock of its own
+(`.croft/lake-write.lock`) in place of the file's lock: a second `croft run` waits for the first, then gets DB_BUSY
+naming the holder; a writer that was killed is reclaimed by the next.
+
+Between machines, a lake with a Postgres catalog has a **lease**: a row of the table `public.croft_lease` in the
+catalog's database, which croft makes with the writer's login (and grants the reader's SELECT on, so that `pg_dump`
+and `croft backup` keep working). A run takes it before it reads what is built and holds it to its end, so two machines
+never run the project's pipeline at once and never ask an API for the same page twice; `delete`, `restore`, `rename` and
+`maintain` hold it while they change the lake. The processes of one machine that share a state folder share one lease.
+
+- **What you see.** A command that has to wait says who holds the lake, on which host and since when. A run by hand
+  waits as long as it waits for the file (off a terminal 90 s, on one 10 minutes), a scheduled or unattended run 30
+  minutes, `--no-wait` not at all; then DB_BUSY with the same words. Stop waiting with Ctrl-C.
+- **Times.** The holder renews every 20 s and a lease lasts 120 s past its last renewal. All times are the database's, so
+  a machine with a wrong clock changes nothing. A machine that is killed, switched off or cut off gives the lake up by
+  itself within 120 s. A run that was killed does not hold up its own machine: the next run in the same project folder
+  takes the lake back at once.
+- **A late holder writes nothing.** The lake carries the number of the newest holder (`_croft.meta`, `lease.fence`), and
+  every commit reads and rewrites it. A run whose lease another machine took (a laptop's lid was shut, the network went
+  away) fails with LAKE_LEASE_LOST: it stops fetching and no write of it commits. A request it had in flight may still
+  have reached the API, and the next holder asks again.
+- **Poolers.** croft asks for the lease with single statements, so a pooler in transaction mode serves it.
+- **Limits.** Run history, schedules and crash recovery stay each machine's own. Maintenance waits while a backup
+  copies, on any machine that has the writer's login. A lake with a SQLite catalog (one machine's folder) has no lease:
+  one machine writes it. A croft older than the lease ignores it, so upgrade every machine that writes a lake; `croft
+  doctor` names one that has not (LAKE_OTHER_WRITER).
+
+Every write records which machine made it (`_croft.meta`, one row `writer.<machine>` each), ordered by a counter that
+follows the lake's commit order (never by a machine's clock). A machine is told apart by the platform's machine id;
+where that changes at every start (some containers), set CROFT_MACHINE_ID to a fixed name in the environment that runs
+croft. Two copies of one project folder on one machine are one machine to croft: they share the id, though each has its
+own lease.
 
 A lost connection is mended by croft: a read whose catalog connection dropped is tried again, and a write is tried again
 as a whole after croft checks by the tag its commit carries whether the commit landed (a landed commit is never run

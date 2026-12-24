@@ -152,6 +152,20 @@ describe("which machine wrote", () => {
     expect(parseWriter(undefined)).toBeNull();
     expect(parseWriter('{"x":1}')).toBeNull();
   });
+
+  // Under the lake's lease (D215) machines take turns, so only a write made without it can have crossed another.
+  test("a write made under the lease is no crossing; one without it, as an older croft makes, is", () => {
+    const me = machineId();
+    const t = Date.parse("2026-11-02T12:00:00.000Z");
+    const row = (machine: string, n: number, lease: boolean) => ({ key: `writer.${machine}`, value: JSON.stringify({ machine, host: machine, at: new Date(t).toISOString(), run: null, croft: "x", n, crossed: null, ...(lease ? { lease: true } : {}) }) });
+    const meta = (other: boolean) => Object.fromEntries([row(me, 1, true), row("other", 2, other)].map((r) => [r.key, r.value]));
+    expect(writerReport(meta(true), t).crossing).toBeNull();
+    expect(writerReport(meta(false), t).crossing).toMatchObject({ machine: "other" });
+    expect(writerRecord("r", new Date(t), [row(me, 1, true), row("other", 2, true)], { lease: true }).crossed).toBeNull();
+    const after = writerRecord("r", new Date(t), [row(me, 1, true), row("other", 2, false)], { lease: true });
+    expect(after.crossed).toMatchObject({ machine: "other" });
+    expect(parseWriter(JSON.stringify(after))).toEqual(after);
+  });
 });
 
 const busy = (h: unknown, waited: number) => new CroftError("DB_BUSY", { message: `busy ${JSON.stringify(h)} ${waited}`, hint: "" });

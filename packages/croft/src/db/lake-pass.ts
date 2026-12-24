@@ -29,6 +29,7 @@ import { markerStatement } from "./modes.ts";
 import { ensureState, MAINTENANCE_RETRY, maintenanceDue, type MaintenanceState, type PassSummary, writeState } from "./lake-maintenance-state.ts";
 import { storeTlsProblem } from "./store-tls.ts";
 import { openWarehouse } from "./warehouse.ts";
+import type { Lease } from "./lake-lease.ts";
 
 // ---- Running a pass ------------------------------------------------------------------------------------------------
 
@@ -111,7 +112,17 @@ export async function maintainProject(project: Project, env: ProjectEnv, o: Main
       path: project.paths.database, mode: "read_write", timezone: project.timezone, root: project.root, stateDir, ...lakeOption(project, env),
       ...runResources(project.config), isTTY: o.isTTY, register: false, ...(o.onWait ? { onWait: o.onWait } : {}),
     });
+    /** A lake on Postgres: held for the pass, so that it runs while no other machine writes (D215). */
+    let held: Lease | null = null;
     try {
+      held = await warehouse.holdLease({ what: "lake maintenance", ...(o.waitMs !== undefined ? { waitMs: o.waitMs } : {}) });
+      // Its steps are not fenced as a write is, so the lease is asked about before each, and so is a backup copying on
+      // another machine, which names files a step would delete.
+      const before = async (step: StepName) => {
+        await held?.check();
+        if (held && await held.backups()) throw backupBusy();
+        await o.onStep?.(step);
+      };
       // Pruned first, and the pins asked for after: a version the trash lets go no longer holds a snapshot.
       try {
         pruneTrash(stateDir, { now: o.now });
@@ -123,9 +134,9 @@ export async function maintainProject(project: Project, env: ProjectEnv, o: Main
       // now, and a pass would delete files it has yet to copy (a backup marks itself under the lock, so this cannot miss one).
       const lake = project.config.lake;
       const report = await warehouse.write(MAINTENANCE_LOCK_LABEL, async (sql) => {
-        if (backupRunning(stateDir)) return null;
+        if (backupRunning(stateDir) || (held && await held.backups())) return null;
         if (lake?.kind === "postgres") await markFolder(sql, runs, o.now, bucketPath(lake.bucket));
-        return runPass(sql, { now: o.now, pins, ...(o.retry ? { retry: o.retry } : {}), ...(o.onStep ? { onStep: o.onStep } : {}) });
+        return runPass(sql, { now: o.now, pins, ...(o.retry ? { retry: o.retry } : {}), onStep: before });
       }, { runId: "maintenance", transaction: false, touchesLake: false, ...(o.waitMs !== undefined ? { waitMs: o.waitMs } : {}) });
       if (report === null) {
         attempted = false;
@@ -158,6 +169,7 @@ export async function maintainProject(project: Project, env: ProjectEnv, o: Main
         outcome = { status: "failed", problem: p };
       }
     } finally {
+      await held?.release();
       await warehouse.close();
       finish(runs, o.now, outcome, attempted);
     }
@@ -166,6 +178,10 @@ export async function maintainProject(project: Project, env: ProjectEnv, o: Main
     if (ownRuns) runs.close();
   }
 }
+
+const backupBusy = (command = "croft maintain") => new CroftError("DB_BUSY", {
+  message: "a backup of the lake is copying its bucket now", hint: `run ${command} again when it has finished`, retryable: true,
+});
 
 /** A lake made before the marker, or whose creation stopped short of it, gets it here: the pass has attached the lake with this folder
  *  and the catalog took it, so the folder is this lake's own. Once for each folder, so that a pass makes no request for it again; a
@@ -334,21 +350,25 @@ export async function listOrphansOf(project: Project, env: ProjectEnv, cutoff: D
  *  with the same cutoff are not exactly those. */
 export async function deleteOrphansOf(project: Project, env: ProjectEnv, shown: readonly string[], cutoff: Date, o: { isTTY: boolean; waitMs?: number; retry?: RetryPolicy }): Promise<string[] | null> {
   const stateDir = project.paths.stateDir;
-  const busy = () => new CroftError("DB_BUSY", { message: "a backup of the lake is copying its bucket now", hint: "run croft maintain --orphans again when it has finished", retryable: true });
+  const busy = () => backupBusy("croft maintain --orphans");
   if (backupRunning(stateDir)) throw busy();
   const warehouse = openWarehouse({
     path: project.paths.database, mode: "read_write", timezone: project.timezone, root: project.root, stateDir, ...lakeOption(project, env, { listsBucket: true }), ...runResources(project.config), isTTY: o.isTTY, register: false,
   });
+  let held: Lease | null = null;
   try {
+    held = await warehouse.holdLease({ what: "lake maintenance", ...(o.waitMs !== undefined ? { waitMs: o.waitMs } : {}) });
     const done = await warehouse.write(MAINTENANCE_LOCK_LABEL, async (sql) => {
       // Looked for again under the lock, as a pass does.
-      if (backupRunning(stateDir)) throw busy();
+      if (backupRunning(stateDir) || (held && await held.backups())) throw busy();
+      await held?.check();
       return deleteOrphans(sql, shown, cutoff, o.retry);
     }, {
       runId: "maintenance", transaction: false, touchesLake: false, ...(o.waitMs !== undefined ? { waitMs: o.waitMs } : {}),
     });
     return done ? done.files : null;
   } finally {
+    await held?.release();
     await warehouse.close();
   }
 }

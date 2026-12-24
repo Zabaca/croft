@@ -21,6 +21,7 @@ import { CroftError, problem } from "../../core/errors.ts";
 import type { LockHolder, Problem } from "../../core/types.ts";
 import { RunsDb, RUNS_DB_FILE } from "../../history/runs-db.ts";
 import { deleteOrphansOf, listOrphansOf, type MaintenancePlan, maintainIfDue, maintainProject, type PassOutcome, planProject, retryKnob } from "../../db/lake-pass.ts";
+import { lakeWaitText } from "../../db/lake-lease.ts";
 import { orphanCutoff } from "../../db/lake-maintenance.ts";
 import { type MaintenanceView, maintenanceView, readState } from "../../db/lake-maintenance-state.ts";
 import type { LakeStats, PassReport, StepReport } from "../../db/lake-maintenance.ts";
@@ -87,7 +88,8 @@ export const maintain: CommandImpl<MaintainData> = {
     const input = {
       now: ctx.now(), isTTY: ctx.isTTY.stdin && ctx.isTTY.stdout, ...retryKnob(ctx.processEnv),
       onStep: (step: string) => ctx.render.progress(`lake maintenance: ${step}`),
-      onWait: (h: LockHolder, ms: number) => ctx.render.progress(`waiting for the lake: ${h.action === "maintenance" ? "another pass" : `croft run ${h.runId ?? h.pid}`} holds it (${Math.round(ms / 1000)} s so far)`),
+      onWait: (h: LockHolder, ms: number) => ctx.render.progress(h.host ? lakeWaitText(h, ms)
+        : `waiting for the lake: ${h.action === "maintenance" ? "another pass" : `croft run ${h.runId ?? h.pid}`} holds it (${Math.round(ms / 1000)} s so far)`),
     };
     const outcome = ctx.values.due === true ? await maintainIfDue(project, ctx.env, input) : await maintainProject(project, ctx.env, input);
     if (outcome === null) return { data: data(ctx, "not_due"), problems: [], next: [] };

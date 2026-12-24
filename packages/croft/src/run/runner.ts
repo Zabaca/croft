@@ -89,6 +89,7 @@ import { deletedByCroft } from "../safety/trash.ts";
 import { canonicalPath } from "../db/connect.ts";
 import { lakeOption } from "../db/lake.ts";
 import { openWarehouse, type DuckWarehouse } from "../db/warehouse.ts";
+import { type Lease, lakeWaitText } from "../db/lake-lease.ts";
 import { allCatalog, type CatalogAsset, cursorState, getCatalog } from "../history/catalog.ts";
 import { acquire, release, tryAcquire, holderOf } from "../history/leases.ts";
 import { logDir, logPath, NOT_STARTED_RECORD, openLog, type LogWriter, writeRunRecord } from "../history/logs.ts";
@@ -322,7 +323,7 @@ export function eventsPath(stateDir: string, runId: string): string {
 export function lockWaitEvent(holder: LockHolder, waitedMs: number, runId?: string): RunEvent {
   return {
     type: "waiting", ...(runId ? { runId } : {}), holder, waitedMs,
-    message: `waiting for the warehouse: ${holderText(holder)} holds it (${Math.round(waitedMs / 1000)} s so far)`,
+    message: holder.host ? lakeWaitText(holder, waitedMs) : `waiting for the warehouse: ${holderText(holder)} holds it (${Math.round(waitedMs / 1000)} s so far)`,
   };
 }
 
@@ -610,7 +611,8 @@ async function afterRun(o: RunnerOptions, out: RunOutcome): Promise<void> {
     await quietly(async () => {
       if (o.hooks?.maintainLake) return o.hooks.maintainLake(o.project, o.env, now);
       const { maintainIfDue, retryKnob } = await import("../db/lake-pass.ts");
-      return maintainIfDue(o.project, o.env, { now, isTTY: false, ...retryKnob(process.env) });
+      // A lake another machine holds by now is left to a later pass: a run does not wait for it here.
+      return maintainIfDue(o.project, o.env, { now, isTTY: false, waitMs: 0, ...retryKnob(process.env) });
     });
   };
   const scheduled = o.trigger === "schedule";
@@ -633,20 +635,31 @@ async function afterRun(o: RunnerOptions, out: RunOutcome): Promise<void> {
 }
 
 /**
- * Fill the mirror from the lake through the run's own warehouse, trying again as a failed step would when trying can
- * help (a catalog that restarts). Returns why it could not be read, or null.
+ * Take the lake's lease (D215), then fill the mirror from the lake, through the run's own warehouse, trying again as a
+ * failed step would when trying can help (a catalog that restarts). Returns why it could not be read, or the lease,
+ * which the run holds to its end (none on a lake that has none). A lake another machine holds for longer than the run
+ * waits is not such a failure: it is thrown, and the command is refused before the run exists, as a held file refuses one.
  */
-async function readTheLake(o: RunnerOptions, warehouse: DuckWarehouse, events: EventLog | undefined, redact: <T>(v: T) => T): Promise<CroftError | null> {
+async function readTheLake(o: RunnerOptions, warehouse: DuckWarehouse, events: EventLog | undefined, redact: <T>(v: T) => T): Promise<{ why: CroftError } | { lease: Lease | null }> {
   const delays = o.noWait ? [] : o.retryDelaysMs ?? RETRY_DELAYS_MS;
   for (let attempt = 0; ; attempt++) {
+    let lease: Lease | null = null;
     try {
+      // Attached first, so that a catalog that is away, a login or a certificate refused is said as every command says it.
+      await warehouse.read(async () => {}, { purpose: "read what the lake records", attachOnly: true, ...(o.signal ? { signal: o.signal } : {}) });
+      lease = await warehouse.holdLease({
+        what: o.unattended ? "an unattended run" : o.trigger === "schedule" ? "a scheduled run" : "a run by hand",
+        runId: o.runId ?? null, ...(o.noWait ? { waitMs: 0 } : {}), ...(o.signal ? { signal: o.signal } : {}),
+      });
+      // Read with the lease held: what is read is what the run decides from, and nothing else writes meanwhile.
       await fillMirror(o.project, () => o.env, { writes: true, warehouse, required: true, always: true });
-      return null;
+      return { lease };
     } catch (e) {
+      await lease?.release();
       const err = croftError(e);
-      if (!err) throw e;
+      if (!err || err.code === "DB_BUSY" || err.code === "LAKE_LEASE_LOST" || err.code === "INTERRUPTED") throw e;
       const delay = delays[attempt];
-      if (!err.problem.retryable || delay === undefined) return err;
+      if (!err.problem.retryable || delay === undefined) return { why: err };
       const event: RunEvent = { type: "retry", asset: "the lake", code: err.code, nextRetryAt: formatInstant(new Date(Date.now() + delay), o.project.timezone) };
       if (events) events.emit(event);
       else if (o.onEvent) {
@@ -729,6 +742,8 @@ async function runSteps(o: RunnerOptions): Promise<RunOutcome> {
   let warehouse: DuckWarehouse | undefined;
   /** A lake project, once the run has read what the lake records. */
   let lakeRead = false;
+  /** A lake on Postgres: held from before that read to the run's end. */
+  let lease: Lease | null = null;
   const redact = <T>(v: T): T => redactValue(v, env);
   // Where the run's events go. A detached run's id is known before the run exists, so its first lock wait (reconcile
   // opens the file) already reaches its events.ndjson, which its parent follows; a run in this process without an
@@ -771,8 +786,9 @@ async function runSteps(o: RunnerOptions): Promise<RunOutcome> {
       // A lake project reads what the lake records before anything is decided from the mirror (D212), through the
       // warehouse the run writes with. One that cannot read it does nothing.
       if (project.config.lake) {
-        const why = await readTheLake(o, warehouse, eventLog, redact);
-        if (why) return await ranNothing(o, runs, why, eventLog, redact);
+        const read = await readTheLake(o, warehouse, eventLog, redact);
+        if ("why" in read) return await ranNothing(o, runs, read.why, eventLog, redact);
+        lease = read.lease;
         lakeRead = true;
       }
       // --only and --upstream are the planner's; they go through as they are (plan.ts PlanInput).
@@ -805,6 +821,11 @@ async function runSteps(o: RunnerOptions): Promise<RunOutcome> {
     if (o.signal?.aborted) onOuterAbort();
     else o.signal?.addEventListener("abort", onOuterAbort, { once: true });
     const runSignal = runAc.signal;
+    // A run that loses the lake stops fetching and writes nothing more (D215).
+    const onLeaseLost = () => runAc.abort(lease!.signal.reason);
+    if (lease?.signal.aborted) onLeaseLost();
+    else lease?.signal.addEventListener("abort", onLeaseLost, { once: true });
+    await lease?.tag(runId);
 
     const reserved = stateDirProblem(project);
     const problems: Problem[] = [...(reserved ? [reserved] : []), ...rec.problems, ...plan.problems];
@@ -845,6 +866,9 @@ async function runSteps(o: RunnerOptions): Promise<RunOutcome> {
       const steps = order.map((n) => results.get(n)).filter((r): r is StepResult => r !== undefined);
       const interrupted = runSignal.aborted && (croftError(runSignal.reason)?.code ?? "INTERRUPTED") === "INTERRUPTED";
       if (interrupted && !problems.some((p) => p.code === "INTERRUPTED")) problems.push({ ...(croftError(runSignal.reason) ?? interruptedError()).problem, runId });
+      // Also when no step was running as the lease went: the run did not end as one that held the lake.
+      const lost = lease?.signal.aborted ? croftError(lease.signal.reason) : undefined;
+      if (lost && !problems.some((p) => p.code === lost.code && p.asset === undefined)) problems.push({ ...lost.problem, runId });
       // An allowed failure (usingLastGood) is a warning: it does not fail the run.
       const failed = steps.some((s) => s.status === "failed" && !s.usingLastGood) || problems.some((p) => p.severity === "error" && p.code !== "CONFIRMATION_REQUIRED");
       const status: RunStatus = interrupted ? "interrupted" : failed ? "failed" : "succeeded";
@@ -1306,7 +1330,7 @@ async function runSteps(o: RunnerOptions): Promise<RunOutcome> {
           return `input ${asset} failed (${runId})`;
         }
         const interrupted = () => {
-          skipped(step, "the run was interrupted before this step started");
+          skipped(step, lease?.signal.aborted ? "the run lost its hold on the lake before this step started" : "the run was interrupted before this step started");
           return null;
         };
         if (runSignal.aborted) return interrupted();
@@ -1381,6 +1405,8 @@ async function runSteps(o: RunnerOptions): Promise<RunOutcome> {
   } finally {
     // What this run wrote, and any other machine meanwhile, so that the next command need not read it again.
     if (lakeRead && warehouse) await fillMirror(project, () => env, { writes: true, warehouse }).catch(() => {});
+    // Given up once the run has written the last of it; its maintenance takes it again.
+    await lease?.release();
     // A run refused before it existed may have waited for the file too.
     try {
       runs.unregisterWaiter();

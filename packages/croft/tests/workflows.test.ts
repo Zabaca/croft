@@ -69,7 +69,7 @@ describe("which workflows can publish", () => {
 
   test("every job of ci.yml, the log run of the suite (test-log) and the smoke included, publishes nothing, mints no token and holds no secret", () => {
     const { doc } = load("ci.yml");
-    expect(Object.keys(doc.jobs)).toEqual(["changes", "test", "smoke", "test-log", "test-lake-local", "test-lake-postgres", "alpine", "windows", "site"]);
+    expect(Object.keys(doc.jobs)).toEqual(["changes", "test", "smoke", "test-log", "test-lake-local", "test-lake-postgres", "test-two-machines", "alpine", "windows", "site"]);
     // ci.yml does not run on the release tag: the commit was tested by the push to main, and publish-npm.yml refuses without that run (D196).
     expect(doc.on.push.tags).toEqual(["phase-*"]);
     for (const [name, job] of Object.entries<any>(doc.jobs)) {
