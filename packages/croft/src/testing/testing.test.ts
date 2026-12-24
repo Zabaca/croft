@@ -683,7 +683,7 @@ export default ingest({ secrets: [KEY], async *rows() { yield [{ id: 1, v: proce
   test("put together as the code runs: refused while the real one is set, and built when it is not", async () => {
     const files = { "assets/a.ts": asset(`const KEY = ["CROFT", "KIT", "MADE"].join("_");`) };
     await withReal("CROFT_KIT_MADE", async () => {
-      await expect(run(files, { CROFT_KIT_MADE: "test" })).rejects.toThrow(/ASSET_INVALID.*a declares the secret CROFT_KIT_MADE.*write its name/s);
+      await expect(run(files, { CROFT_KIT_MADE: "test" })).rejects.toThrow(/ASSET_INVALID.*a declares the secret CROFT_KIT_MADE.*secrets: \["CROFT_KIT_MADE"\]/s);
     });
     expect((await run(files, { CROFT_KIT_MADE: "test" })).v).toBe("test");
   });
@@ -749,6 +749,24 @@ export default ingest({ secrets: [KEY], async *rows() { yield [{ id: 1 }]; } });
         "assets/c.ts": BY_CONSTANT,
       });
       expect(await value(root)).toBe("eu");
+    });
+  });
+
+  test("a quoted key, an assignment and a getter are read as a secrets list, with a form check at the top too", async () => {
+    await withReal("CROFT_KIT_KEYED", async () => {
+      const form = `const KEY = "CROFT_KIT_KEYED";\nif (!process.env.CROFT_KIT_KEYED?.startsWith("sk_")) throw new Error("no key");`;
+      const base = `import { ingest } from "@zabaca/croft";\n${form}\n((globalThis as any).kitSaw ??= []).push(process.env[KEY] ?? "none");\nconst rows = async function* () { yield [{ id: 1, v: process.env[KEY] ?? "none" }]; };\n`;
+      const forms = {
+        quoted: `export default ingest({ "secrets": ["CROFT_KIT_KEYED"], rows });`,
+        "quoted, a constant": `export default ingest({ 'secrets': [KEY], rows });`,
+        "assigned, strings": `const spec: any = { rows };\nspec["secrets"] = ["CROFT_KIT_KEYED"];\nexport default ingest(spec);`,
+        "assigned, a constant": `const spec: any = { rows };\nspec.secrets = [KEY];\nexport default ingest(spec);`,
+        "a getter": `export default ingest({ get secrets() { return [KEY]; }, rows });`,
+      };
+      for (const [form, body] of Object.entries(forms)) {
+        const { v, saw } = await run({ "assets/a.ts": `${base}${body}\n` }, { CROFT_KIT_KEYED: "sk_test" }).catch((e) => ({ v: String(e.message).split("\n")[0]!, saw: [] as string[] }));
+        expect([form, v, saw.includes("real")]).toEqual([form, "sk_test", false]);
+      }
     });
   });
 

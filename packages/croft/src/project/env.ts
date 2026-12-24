@@ -134,13 +134,14 @@ export function redactsInData(value: string, declared: boolean): boolean {
   return value.length >= MIN_DATA_REDACT && !/^\p{L}+$/u.test(value) && !/^\d+$/.test(value);
 }
 
-/** Secret names a TS file declares, read from its text: `secrets: ["A", 'B']` lists and `secret("C")` calls.
+/** Secret names a TS file declares, read from its text: `secrets: ["A", 'B']` lists, under a quoted key or assigned
+ *  (`spec["secrets"] = [...]`) too, and `secret("C")` calls.
  *  The fallback for a file that does not import, so its secrets are still known (and redacted), and what the
  *  scheduler reads, without importing, to hold assets that read secrets (D108). */
 export function staticSecrets(source: string): string[] {
   const names = new Set<string>();
   const literal = /(["'`])([A-Za-z_][\w.-]*)\1/g;
-  for (const m of source.matchAll(/\bsecrets\s*:\s*\[([^\]]*)\]/g)) {
+  for (const m of source.matchAll(/\bsecrets(?:["']\]?)?\s*[:=]\s*\[([^\]]*)\]/g)) {
     for (const l of m[1]!.matchAll(literal)) names.add(l[2]!);
   }
   for (const m of source.matchAll(/\bsecret\s*\(\s*(["'`])([A-Za-z_][\w.-]*)\1\s*\)/g)) names.add(m[2]!);

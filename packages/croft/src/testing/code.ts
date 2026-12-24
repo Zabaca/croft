@@ -146,8 +146,9 @@ function bare(file: string): string {
 
 /** A `secrets` list of plain strings, whose names are read off the text. */
 const PLAIN_SECRETS = /\bsecrets["']?\s*:\s*\[\s*(?:(["'`])[A-Za-z_][\w.-]*\1\s*,?\s*)*\](?=\s*[,}])/g;
-/** Any other place a spec's `secrets` could be set from: `secrets: KEYS`, `[KEY]`, `{ secrets }`, `.secrets =`. */
-const OTHER_SECRETS = /\bsecrets\b["'`]?\]?\s*[:,}=]/;
+/** Any other place a spec's `secrets` could be set from: `secrets: KEYS`, `[KEY]`, `{ secrets }`, `.secrets =`,
+ *  `get secrets()`. */
+const OTHER_SECRETS = /\bsecrets\b["'`]?\]?\s*[:,}=(]/;
 
 /** Those of `names` that the environment has a value under. */
 export const inEnvironment = (names: readonly string[]): string[] => names.filter((name) => process.env[name] !== undefined);
@@ -166,8 +167,8 @@ export function refuseUnseen(plan: RunPlan, hidden: ReadonlySet<string>): void {
     const name = inEnvironment(step.spec?.secrets ?? []).find((n) => isKey(n) && !hidden.has(n));
     if (name === undefined) continue;
     throw new CroftError("ASSET_INVALID", {
-      message: `${step.asset} declares the secret ${name} without its name being written in the project's code, so the file's top level ran before the test kit knew to hide it: it is not built`,
-      hint: `write its name as a string in assets/ or lib/, as secrets: ["${name}"] or const KEY = "${name}"`,
+      message: `${step.asset} declares the secret ${name}, and the test kit could not tell that from the code before the file's top level ran, so it is not built`,
+      hint: `write the list in the asset as plain strings: secrets: ["${name}"]`,
       asset: step.asset, file: step.file,
     });
   }
