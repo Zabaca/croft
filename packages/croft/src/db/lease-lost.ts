@@ -5,8 +5,15 @@
  *  read, and what a person said yes to, are from before another machine could write. */
 export const lostLeases = new Map<string, Error>();
 
+/** Set once a command stopped waiting for a lake that did not answer its stop (db/warehouse.ts, run/runner.ts): what it
+ *  waited for is left running, and only the process's end ends it. */
+export const leftBehind = { lake: false };
+
 /** A process that runs one command after another (croft's tests) forgets them as the next one starts. */
-export const forgetLostLeases = (): void => lostLeases.clear();
+export const forgetLostLeases = (): void => {
+  lostLeases.clear();
+  leftBehind.lake = false;
+};
 
 /**
  * What ends this process when a command that lost the lake has not ended by itself: a database step whose packets are
