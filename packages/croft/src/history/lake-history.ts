@@ -11,7 +11,9 @@ import { randomUUID } from "node:crypto";
 import { existsSync, mkdirSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { bookkeepingOf, inliningLimit, inLake, stateObjects } from "../db/bookkeeping.ts";
+import { TX_VARIABLE } from "../db/lake.ts";
 import { METADATA_ALIAS } from "../db/lake-alias.ts";
+import { FLUSH_TAG } from "../db/lake-maintenance.ts";
 import { LAKE_ALIAS } from "../db/modes.ts";
 import { believable, CLOCK_SKEW_MS, isAhead, mergeClock, readState, sharedClock, type SharedClock, writeState } from "../db/lake-maintenance-state.ts";
 import { ensureState, hasState } from "../db/state.ts";
@@ -21,6 +23,7 @@ import type { Sql } from "../core/types.ts";
 import type { ProjectEnv } from "../project/env.ts";
 import type { Project } from "../project/root.ts";
 import { recordAlive } from "../core/proc.ts";
+import { testPause } from "../db/test-pause.ts";
 import { AFTER_LOG_FILE } from "../run/after.ts";
 import { redactValue } from "../run/redact.ts";
 import { Confirmations, type StoredConfirmation } from "../safety/confirm.ts";
@@ -73,8 +76,12 @@ export interface LakeHistory {
  * Up to which snapshot of which lake runs.sqlite has the history, so that nothing reads it again while the lake stands
  * there: a command's own records are all that it adds. `unread`: the lake holds something this machine has not taken in,
  * whatever the snapshot says.
+ *
+ * A catalog restored from a backup, or made again, can reach a number again, so the number is not enough: `stamp` is the
+ * snapshot itself (stampOf), and `table` the database and the table DuckLake keeps its snapshots in, as of the last read
+ * ("" for a lake with no server).
  */
-export interface Seen { lake: string; snapshot: number; unread?: boolean }
+export interface Seen { lake: string; snapshot: number; stamp: string; table: string; unread?: boolean }
 
 // ---- One clock --------------------------------------------------------------------------------------------------------
 // The times a lake holds that another machine goes by (requests to budgets, tokens' ends, the maintenance's stamps) are
@@ -106,6 +113,30 @@ async function lakeClock(sql: Sql, machine: () => number): Promise<{ nowMs: numb
 async function snapshotOf(sql: Sql): Promise<number> {
   const [row] = await sql.all<{ id: number | bigint }>(`SELECT id FROM ducklake_current_snapshot('${LAKE_ALIAS}')`);
   return Number(row!.id);
+}
+
+/**
+ * What tells a snapshot from another of the same number: the tag its commit carried, which every croft write has and no
+ * two share, so that a command knows its own commit without asking; where a commit has none of its own, its time. One
+ * round trip to a Postgres catalog for the tag.
+ */
+async function stampOf(sql: Sql, snapshot: number, postgres: boolean): Promise<string> {
+  const ask = async (column: string, from: string): Promise<string> => {
+    const [row] = await sql.all<{ v: string | null }>(`SELECT ${column}::VARCHAR AS v FROM ${from} WHERE snapshot_id = ${snapshot}`);
+    return row?.v ?? "";
+  };
+  const [tags, times] = postgres
+    ? [`${METADATA_ALIAS}.public.ducklake_snapshot_changes`, `${METADATA_ALIAS}.public.ducklake_snapshot`]
+    : [`ducklake_snapshots('${LAKE_ALIAS}')`, `ducklake_snapshots('${LAKE_ALIAS}')`];
+  const tag = await ask("commit_message", tags);
+  return tag && tag !== FLUSH_TAG ? tag : ask("epoch(snapshot_time)", times);
+}
+
+/** Which database and which table hold a Postgres catalog's snapshots (history/lake-mark.ts keeps the same two). */
+async function tableOf(sql: Sql): Promise<string> {
+  const [row] = await sql.all<{ id: string }>(`SELECT * FROM postgres_query('${METADATA_ALIAS}',
+    'SELECT concat((SELECT oid FROM pg_database WHERE datname = current_database()), ''.'', ''public.ducklake_snapshot''::regclass::oid) AS id')`);
+  return row!.id;
 }
 
 const moved = <T extends string | null>(at: T, ms: number): T => (at === null || !ms ? at : new Date(Date.parse(at) + ms).toISOString() as T);
@@ -173,6 +204,7 @@ export async function sendHistory(o: SendOptions): Promise<() => void> {
     }
     const sent: Sending = { records: [], dead: [], tokens: [], clock: false };
     const unmade = refused.length;
+    await testPause("send", o.warehouse);
     try {
       await put(o, { records, tokens }, sent, refused);
     } catch (e) {
@@ -203,11 +235,11 @@ export async function sendHistory(o: SendOptions): Promise<() => void> {
 }
 
 /** What the send did to how far runs.sqlite's copy reaches: its own commit is the one after `base`, and adds only what is here. */
-function note(runs: RunsDb, lake: string, sent: { base: number; unread: boolean }, wrote: boolean, held: boolean): void {
+function note(runs: RunsDb, lake: string, sent: { base: number; unread: boolean; tag: string }, wrote: boolean, held: boolean): void {
   const seen = runs.getSetting<Seen>(SEEN_SETTING);
   if (seen?.lake !== lake) return;
   if (sent.unread) runs.setSetting(SEEN_SETTING, { ...seen, unread: true });
-  else if (wrote && (held || seen.snapshot === sent.base)) runs.setSetting(SEEN_SETTING, { ...seen, snapshot: sent.base + 1 });
+  else if (wrote && (held || seen.snapshot === sent.base)) runs.setSetting(SEEN_SETTING, { ...seen, snapshot: sent.base + 1, stamp: sent.tag });
 }
 
 /** A record the lake would not take is tried again after this long: each try costs a write of its own. */
@@ -263,15 +295,16 @@ async function put(o: SendOptions, what: Pick<Sending, "records" | "tokens">, se
     const postgres = o.project.config.lake!.kind === "postgres";
     const write = (part: Sending) => o.warehouse.write("record the history", async (tx) => {
       const base = await snapshotOf(tx);
+      const [{ tag } = { tag: "" }] = await tx.all<{ tag: string }>(`SELECT getvariable('${TX_VARIABLE}') AS tag`);
       await ensureHistory(tx);
       const clock = !postgres ? null : lease ? skewOf(Date.now() + lease.dbAheadMs, machineClock(o.env)) : await lakeClock(tx, () => machineClock(o.env));
       const skew = clock?.skewMs ?? 0;
       const kept = await putRuns(tx, part.records.map((r) => ({ rev: r.rev, record: { ...r.record, requests: movedRequests(r.record.requests, skew) } })));
       await putRuns(tx, part.dead.map((d) => ({ rev: randomUUID(), record: unrecorded(d, o.runs.now()) })), { onlyNew: true });
       const spent = await putConfirmations(tx, part.tokens.map((t) => movedToken(t, skew)), notAhead(o.runs.now(), clock && new Date(clock.nowMs)));
-      const theirClock = part.clock ? await putClock(tx, o.runs, o.env, o.now ?? o.runs.now(), clock) : null;
+      const theirClock = part.clock ? await putClock(tx, o.runs, o.project.databaseLabel, o.env, o.now ?? o.runs.now(), clock) : null;
       // Whether the lake now holds something of another machine's that this one has not taken in.
-      return { base, unread: kept > 0 || part.dead.length > 0 || spent || theirClock?.unread === true, clock: theirClock?.key ?? null };
+      return { base, tag, unread: kept > 0 || part.dead.length > 0 || spent || theirClock?.unread === true, clock: theirClock?.key ?? null };
     }, { runId: o.ending?.runId ?? "", unrecorded: true, ...stop });
     const took = (part: Sending, done: { clock: string | null }) => {
       if (done.clock !== null) o.runs.setSetting(CLOCK_SENT_SETTING, done.clock);
@@ -308,7 +341,7 @@ async function put(o: SendOptions, what: Pick<Sending, "records" | "tokens">, se
         throw first;
       }
       // Several commits: the next read takes everything in again, rather than count them.
-      note(o.runs, o.project.databaseLabel, { base: 0, unread: true }, false, false);
+      note(o.runs, o.project.databaseLabel, { base: 0, tag: "", unread: true }, false, false);
       if (other !== undefined) sayUnsent(reason(o.env, other));
     }
     if (dead.length && sent.dead.length === dead.length) await lease!.buried();
@@ -503,12 +536,14 @@ async function readClock(sql: Sql): Promise<SharedClock | null> {
 
 /** `unread`: the lake's clock says something this machine's does not. `key`: what was given, to keep once it is written
  *  (null: the lake has it already, and nothing was asked). */
-async function putClock(tx: Sql, runs: RunsDb, env: ProjectEnv, now: Date, clock: { nowMs: number; skewMs: number } | null): Promise<{ unread: boolean; key: string | null }> {
+async function putClock(tx: Sql, runs: RunsDb, lake: string, env: ProjectEnv, now: Date,
+  clock: { nowMs: number; skewMs: number } | null): Promise<{ unread: boolean; key: string | null }> {
   const skew = clock?.skewMs ?? 0;
   const local = readState(runs);
   // A failed pass quotes what the store or the catalog answered.
   const mine = local ? movedClock(mapStrings(sharedClock(local), (t) => scrubText(env.redact(t))), skew) : null;
-  const key = JSON.stringify(mine);
+  // Which lake was given it: another one, or a catalog restored or made again, has not had it.
+  const key = JSON.stringify([lake, runs.getSetting<Seen>(SEEN_SETTING)?.table ?? "", mine]);
   if (runs.getSetting<string>(CLOCK_SENT_SETTING) === key) return { unread: false, key: null };
   const read = await readClock(tx);
   // Judged by the lake's clock: a machine that is behind takes no stamp of the lake's for one from the future.
@@ -530,8 +565,13 @@ export async function readHistory(sql: Sql, have: ReadonlyMap<string, string | n
   if (!(await hasState(sql))) return out;
   if (o.lake !== undefined) {
     const snapshot = await snapshotOf(sql);
-    out.seen = { lake: o.lake, snapshot };
-    if (o.seen?.lake === o.lake && !o.seen.unread && o.seen.snapshot === snapshot) return out;
+    const now = { lake: o.lake, snapshot, stamp: await stampOf(sql, snapshot, o.postgres === true) };
+    const was = o.seen;
+    if (was && !was.unread && was.lake === now.lake && was.snapshot === now.snapshot && was.stamp === now.stamp) {
+      out.seen = { ...now, table: was.table };
+      return out;
+    }
+    out.seen = { ...now, table: o.postgres ? await tableOf(sql) : "" };
   }
   out.clock = await readClock(sql);
   const tables = await stateObjects(sql);
