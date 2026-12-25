@@ -823,6 +823,9 @@ export default ingest(spec);
         "destructured into an object": { "assets/a.ts": filled(`({ k: spec.secrets } = { k: [KEY] });`) },
         "parsed from text": { "assets/a.ts": filled(`Object.assign(spec, JSON.parse('{"secrets":["' + KEY + '"]}'));`) },
         "parsed from a template": { "assets/a.ts": filled("Object.assign(spec, JSON.parse(`{\"secrets\":[\"${KEY}\"]}`));") },
+        "parsed from text that begins at the key": { "assets/a.ts": filled(`const open = "{";\nObject.assign(spec, JSON.parse(open + '"secrets":["' + KEY + '"]}'));`) },
+        // With more of the other quotes in it than double ones, Bun prints the text with its escapes.
+        "parsed from escaped text": { "assets/a.ts": filled(`const o = JSON.parse("{\\"note\\":\\"${"'".repeat(12)}${"\\`".repeat(12)}\\",\\"secrets\\":[\\"" + KEY + "\\"]}");\ndelete o.note;\nObject.assign(spec, o);`) },
         "added under another name": { "assets/a.ts": filled(`Object.assign(spec, { secrets: [] });\nconst list = spec.secrets;\nlist.push(KEY);`) },
         "a list in a file beyond an import that does not resolve": { "assets/a.ts": spread("../../shared-more/common.ts"), "../shared-more/common.ts": `export const later = () => { try { return require("./gone.ts"); } catch { return null; } };\nimport list from "./list.ts";\nexport default list;\n`, "../shared-more/list.ts": `export default { secrets: ["CROFT_KIT_FORMS"] };\n` },
         "after a regular expression with a quote": { "assets/a.ts": filled(`const bare = (s: string) => s.replace(/"/g, ""); spec.secrets = [KEY]; const q = "x y";`) },

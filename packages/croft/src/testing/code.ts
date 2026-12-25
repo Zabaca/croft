@@ -189,13 +189,15 @@ const PLAIN_SECRETS = /\bsecrets["']?\s*:\s*\[\s*(?:(["'`])[A-Za-z_][\w.-]*\1\s*
 const OTHER_SECRETS = /(?:^|[{,;.[(*:]|\b(?:get|set|static|accessor|async|as|const|let|var|function|class|import)\b)\s*["'`]?secrets\b["'`]?\]?\s*(?:[:,;}=({]|\?\?=|\|\|=|&&=|from\b)/m;
 /** A list there already, added to: `.secrets.push(`, `["secrets"][0] =`, `for (spec.secrets of`. */
 const ADDED_TO = /(?:\.\s*secrets\b|\[\s*["'`]secrets["'`]\s*\])\s*(?:\[[^\]\n]*\]\s*=(?!=)|\+=|\??\.\s*(?:push|unshift|splice)\b|of\b)/;
+/** Text that holds the key in quotes, escaped or not, as JSON does: whatever comes before it. */
+const KEY_IN_TEXT = /["'`]secrets\\*["'`]\s*:/;
 /** The one narrowing: a constant that is a number is no list and no name, and cannot be given another value. */
 const NUMBER_CONSTANT = /\bconst secrets = \d+(?=;)/g;
 
 /** Whether this file may give a spec a secret that is not one of the plain strings read off the text. */
 export function maySetSecrets(source: string, file: string): boolean {
   const code = bare(source, file).replace(PLAIN_SECRETS, "");
-  return OTHER_SECRETS.test(code.replace(NUMBER_CONSTANT, "const n = 0")) || ADDED_TO.test(code);
+  return OTHER_SECRETS.test(code.replace(NUMBER_CONSTANT, "const n = 0")) || ADDED_TO.test(code) || KEY_IN_TEXT.test(code);
 }
 
 /** Those of `names` that the environment has a value under. */
