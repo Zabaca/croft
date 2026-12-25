@@ -371,7 +371,7 @@ async function restoreOne(ctx: Ctx, asset: string, at: string | undefined): Prom
 
 export const restore: CommandImpl<TrashListData | RestoreData> = {
   async run(ctx): Promise<CommandResult<TrashListData | RestoreData>> {
-    // A lake's trash is in the lake (D221): what any machine deleted is listed and restored here.
+    // A lake's trash is in the lake (D222): what any machine deleted is listed and restored here.
     const unread = await fillTrashMirror(ctx.project, () => ctx.env);
     const answer = (r: CommandResult<TrashListData | RestoreData>) => (unread ? { ...r, problems: [unread, ...r.problems] } : r);
     const at = typeof ctx.values.at === "string" ? ctx.values.at : undefined;

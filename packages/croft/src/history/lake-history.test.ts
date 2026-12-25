@@ -595,7 +595,7 @@ export default ingest({ key: "id", async *rows() {
     }
   }, 180_000);
 
-  maybe("a restore asked for on one machine is confirmed on another: the trash is in the lake (D221)", async () => {
+  maybe("a restore asked for on one machine is confirmed on another: the trash is in the lake (D222)", async () => {
     const lake = await rig.lake();
     const a = machine(lake, "machine-a");
     await run(a);

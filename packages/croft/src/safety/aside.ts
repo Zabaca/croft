@@ -1,4 +1,4 @@
-// The names of the tables a lake's trash sets aside (D221): `_croft_trash__<asset>__<n>`, in the schema the table was in.
+// The names of the tables a lake's trash sets aside (D222): `_croft_trash__<asset>__<n>`, in the schema the table was in.
 // No asset has such a name (names start with a letter). Nothing is imported here: the SQL gate (sql/gate-core.ts) reads
 // these too, and read.ts loads the gate.
 

@@ -147,7 +147,7 @@ describe("a table that was renamed", () => {
   });
 });
 
-describe("a table set aside for the trash (D221)", () => {
+describe("a table set aside for the trash (D222)", () => {
   test("is its asset's: what was written into it before is a version of the asset, and setting it aside is none, as a drop is none", () => {
     const tables = new Map<number, LakeTable>([[1, { id: 1, schema: "main", name: "_croft_trash__a__b__1" }]]);
     expect(assetsChanged({ tables_created: ["main.a__b"], tables_inserted_into: ["1"] }, tables)).toEqual(["a__b"]);

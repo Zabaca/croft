@@ -374,7 +374,7 @@ export function destructiveNext(env: Envelope): string[] {
 }
 
 /** The versions of `asset` in a project's trash, oldest first: .croft/trash/<asset>/*.duckdb, or on a lake what
- *  croft restore lists (the trash is in the lake, D221). */
+ *  croft restore lists (the trash is in the lake, D222). */
 export async function trashVersions(p: Project, asset: string): Promise<string[]> {
   if (LAKE) {
     const listed = await p.json(["restore"]);

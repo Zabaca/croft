@@ -218,7 +218,7 @@ describe("croft backup of a lake", () => {
       expect(p.message).toContain(file);
       expect(p.docs).toBe("croft docs LAKE_FILE_MISSING");
     }
-    // Dropping the whole table reads no file, so it goes (D221); the version it keeps holds the hole the table had.
+    // Dropping the whole table reads no file, so it goes (D222); the version it keeps holds the hole the table had.
     expect((await run(l, ["confirm", asked.json.confirmation.token])).exit).toBe(0);
     const back = await run(l, ["restore", "big"]);
     const confirmed = back.exit === 5 ? await run(l, ["confirm", back.json.confirmation.token]) : back;

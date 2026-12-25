@@ -232,7 +232,7 @@ export const STEP_WORDS: Record<string, (s: StepReport) => string> = {
   cleanup: (s) => `${plural(s.did.files ?? 0, "file")} deleted`,
 };
 
-/** What the undo copies hold (D221): a version dropped from the trash is no longer counted, although the snapshots before still hold it. */
+/** What the undo copies hold (D222): a version dropped from the trash is no longer counted, although the snapshots before still hold it. */
 function trashLine(t: TrashHeld): string {
   return t.versions === 0 ? "the trash holds no versions" : `the trash holds ${plural(t.versions, "version")}: ${plural(t.rows, "row")}, ${formatBytes(t.bytes)} in files`;
 }

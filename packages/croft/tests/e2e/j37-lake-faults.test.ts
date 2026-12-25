@@ -130,7 +130,7 @@ for (const kind of ["local", "postgres"] as const) {
       const killed = await p.croft(["confirm", asked.json.confirmation.token], { env: { ...EXT, CROFT_FAULT: "between_trash_and_drop" } });
       expect(killed.code).not.toBe(0);
       expect((await view(p)).rows).toBe(4);
-      expect(await versions(p)).toBe(0); // the version is written by the delete's own transaction (D221): no delete, no version
+      expect(await versions(p)).toBe(0); // the version is written by the delete's own transaction (D222): no delete, no version
       const again = await run(p, ["delete", "orders"]);
       expect(again.code, show(again)).toBe(5);
       expect((await run(p, ["confirm", again.json.confirmation.token])).code).toBe(0);

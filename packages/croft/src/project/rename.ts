@@ -912,7 +912,7 @@ async function renameInWarehouse(w: DuckWarehouse, runs: RunsDb, plan: RenamePla
         await renameLastGood(tx, from, to, clockNow().toISOString());
         await renameHistory(tx, from, to);
       }
-      // A lake's versions (D221) go by the new name in this transaction, with a table or without one (a deleted asset). A rename
+      // A lake's versions (D222) go by the new name in this transaction, with a table or without one (a deleted asset). A rename
       // taken up again after it has nothing left under the old name: what is under the new one is then the renamed asset's own.
       let trash: RenamedTrash = { versions: 0, earlier: null };
       if (w.isLake && (fromRel === "table" || !resume || (await readLakeTrash(tx)).some((r) => r.asset === from))) {
@@ -1275,7 +1275,7 @@ export async function applyRename(root: string, plan: RenamePlan, o: ApplyRename
 
     // 1. The warehouse (and the file, inside its transaction).
     let table: RenameResult["table"] = { renamed: false, rows: null };
-    /** A lake's versions, which followed in the table's own transaction (D221). */
+    /** A lake's versions, which followed in the table's own transaction (D222). */
     let inLake: RenamedTrash = { versions: 0, earlier: null };
     try {
       if (warehouse) {

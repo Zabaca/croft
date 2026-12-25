@@ -207,7 +207,7 @@ async function onLake<T>(project: Project, env: () => ProjectEnv, from: DuckWare
 
 /**
  * The lake's trash into this machine's copy (safety/lake-trash-mirror.ts), for `croft restore`: what any machine deleted is
- * listed and restored here (D221). Read from the lake every time, this machine's own deletes among them. The warning when
+ * listed and restored here (D222). Read from the lake every time, this machine's own deletes among them. The warning when
  * the lake could not be read: the copy is then what was last seen.
  */
 export async function fillTrashMirror(project: Project, env: () => ProjectEnv): Promise<Problem | null> {

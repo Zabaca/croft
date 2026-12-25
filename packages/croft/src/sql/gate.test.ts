@@ -644,7 +644,7 @@ test("lineColumn", () => {
   expect(lineColumn("a", 99)).toEqual({ line: 1, column: 2 });
 });
 
-describe("the tables a lake's trash sets aside (D221)", () => {
+describe("the tables a lake's trash sets aside (D222)", () => {
   let lake: Awaited<ReturnType<typeof openMemory>>;
   let c: DuckDBConnection;
   beforeAll(async () => {

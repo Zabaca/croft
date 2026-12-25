@@ -157,7 +157,7 @@ export const query: CommandImpl<QueryData> = {
 
 /** Gate, prepare and stream one SELECT: at most `limit` rows are converted, the rest counted chunk by chunk. */
 async function selectRows(conn: DuckDBConnection, sql: string, limit: number, tz: string, stateDir: string): Promise<Raw> {
-  // The gate's SQL: the query as written, but a listing of tables, which leaves out what the trash set aside (D221).
+  // The gate's SQL: the query as written, but a listing of tables, which leaves out what the trash set aside (D222).
   const gated = await gateSelect(conn, sql, { profile: "query", protect: [stateDir] });
   let stmt;
   try {

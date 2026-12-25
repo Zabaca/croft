@@ -1,4 +1,4 @@
-// A lake's trash as this machine last read it (safety/lake-trash.ts, D221): <state>/trash/lake.json, written when the
+// A lake's trash as this machine last read it (safety/lake-trash.ts, D222): <state>/trash/lake.json, written when the
 // mirror is filled from the lake (history/lake-mirror.ts) and read by listTrash. No DuckDB here: listing loads none.
 import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { join } from "node:path";

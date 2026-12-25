@@ -442,7 +442,7 @@ function keepsText(rebuild: readonly string[]): string {
   return `${names(rebuild)} ${one ? "keeps" : "keep"} what ${one ? "it" : "they"} made from the deleted rows: ${rebuildCommands(rebuild)} ${one ? "redoes it (it asks" : "redo it (they ask"} first)`;
 }
 
-/** What a delete that keeps no copy says before it is agreed to. It promises no erasure (D221). */
+/** What a delete that keeps no copy says before it is agreed to. It promises no erasure (D222). */
 function noCopyLines(asset: string, versions: number, lake: boolean): string[] {
   const older = versions ? `, and the ${plural(versions, "version")} of ${asset} already in the trash ${versions === 1 ? "is" : "are"} removed with them and cannot be restored either` : "";
   return [

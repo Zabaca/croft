@@ -153,7 +153,7 @@ if (!LAKE) {
       const gone = await confirmed(29, ["delete", "gone"]);
       expect(gone.json.data.result.status).toBe("deleted");
       before[8] = gone.id - 2;
-      // The trash holds a version for each deletion, in the lake (D221): no file is made on this machine.
+      // The trash holds a version for each deletion, in the lake (D222): no file is made on this machine.
       expect(await versionsOf("rowsdel")).toBe(7);
       expect(existsSync(join(p.stateDir, "trash", "rowsdel"))).toBe(false);
       // Nothing was expired by anything so far: every version still reads back.
@@ -163,7 +163,7 @@ if (!LAKE) {
       const plan = golden("maintain", await p.croft(["maintain", "--dry-run", "--json"], { env: { CROFT_NOW: iso(T) } }));
       expect(plan.data.status).toBe("planned");
       expect(plan.data.plan.expire).toBeGreaterThan(0);
-      // The trash holds its versions in tables of the lake (D221): no snapshot is pinned for it.
+      // The trash holds its versions in tables of the lake (D222): no snapshot is pinned for it.
       expect(plan.data.plan.pins).toEqual([]);
     }, 600_000);
 

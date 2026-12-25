@@ -11,7 +11,7 @@
 // own. Each step is run by name instead, in this order:
 //   0. prune    croft's own bookkeeping log loses the rows a newer row of the same key has superseded (D154), and croft's bookkeeping that an
 //               older pass moved into files is brought back into the catalog (D179);
-//   1. flush    the rows DuckLake held inside the catalog become files, for the assets' schema and the trash's copies (D221: a copy
+//   1. flush    the rows DuckLake held inside the catalog become files, for the assets' schema and the trash's copies (D222: a copy
 //               of a few rows would otherwise sit whole in the catalog for as long as it is kept). croft's own bookkeeping (`_croft`)
 //               stays in the catalog, because each read of it from a store costs a request or three once it is files (D162);
 //   2. expire   the snapshots outside the promise, by an explicit list of ids croft computes (planExpiry);
@@ -77,7 +77,7 @@ export function parseChanges(json: string | null | undefined): Record<string, st
   }
 }
 
-/** A table set aside for the trash counts as its asset's, as a dropped one does (D221): counted under its own name, which
+/** A table set aside for the trash counts as its asset's, as a dropped one does (D222): counted under its own name, which
  *  never has a newer version, what was written into it would be kept for good. */
 const assetNamed = (table: string): string => assetOfAside(table) ?? table;
 
@@ -534,7 +534,7 @@ export async function runPass(sql: Sql, o: PassOptions): Promise<PassReport> {
   await step("flush", async () => {
     // The assets' schema alone (D162): the rows of `_croft` are a few at a time, and read on every run, so they are kept where a read of them is
     // one round trip to the catalog, not a list and a range read of a Parquet file for each table in the store.
-    // The trash's copies are read by a restore alone, and are flushed too (D221); a lake with none has no such schema.
+    // The trash's copies are read by a restore alone, and are flushed too (D222); a lake with none has no such schema.
     const [copies] = await sql.all<{ n: unknown }>(`SELECT count(*) AS n FROM duckdb_schemas() WHERE database_name = '${LAKE_ALIAS}' AND schema_name = '${KEPT_SCHEMA}'`);
     const schemas = num(copies?.n) > 0 ? [ASSET_SCHEMA, KEPT_SCHEMA] : [ASSET_SCHEMA];
     const rows: { rows_flushed: unknown }[] = [];

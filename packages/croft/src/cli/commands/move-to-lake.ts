@@ -59,7 +59,7 @@ export interface MoveToLakeData {
   bookkeeping: { table: string; rows: number }[];
   /** What the file holds that a lake project has no place for; it stays in the file. */
   notMoved: NotMoved[];
-  /** The trash files stay where they are, and restore into the lake, until a maintenance pass imports them (D221); these versions hold columns a lake cannot store, or would store inexactly (D174), and would not restore as they are. */
+  /** The trash files stay where they are, and restore into the lake, until a maintenance pass imports them (D222); these versions hold columns a lake cannot store, or would store inexactly (D174), and would not restore as they are. */
   trash: { versions: number; cannotRestore: { asset: string; trashedAt: string; columns: string[] }[] };
   /** The backup made first (the file, run history and the trash), and what a move needs of it; null before the move runs. */
   backup: { path: string; bytes: number } | null;

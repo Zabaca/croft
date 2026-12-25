@@ -108,7 +108,7 @@ for (const kind of ["local", "postgres"] as const) {
       await confirmed(p, ["restore", "example_sales"]);
       const after = (await run(p, ["query", "select * from example_sales order by order_id", "--limit", "1000"])).json.data.rows;
       expect(after).toEqual(before);
-      // The trash is in the lake (D221): no file on this machine.
+      // The trash is in the lake (D222): no file on this machine.
       expect(existsSync(join(p.stateDir, "trash", "example_sales"))).toBe(false);
       const listed = (await run(p, ["restore"])).json.data.versions as { asset: string; path: string }[];
       expect(listed.map((v) => v.asset)).toContain("example_sales");
@@ -189,7 +189,7 @@ maybe("journey 36 (equal): a file and a lake given the same fixtures hold the sa
     const { project: file } = await initProject("equal-file");
     const lake = await lakeProject("postgres");
     const counts = async (p: Project) => {
-      // Not the tables a lake's trash has set aside (D221): a file keeps its trash outside the warehouse.
+      // Not the tables a lake's trash has set aside (D222): a file keeps its trash outside the warehouse.
       const tables = (await run(p, ["query", "select table_name from duckdb_tables() where schema_name = 'main' and not starts_with(table_name, '_croft_trash__') order by 1"])).json.data.rows;
       const rows = (await run(p, ["query", "select name, row_count::INT as row_count from _croft.assets order by name"])).json.data.rows;
       const writes = (await run(p, ["query", "select asset, mode, rows_in::INT as rows_in, added::INT as added, updated::INT as updated, unchanged::INT as unchanged, deleted::INT as deleted from _croft.writes order by loaded_at, asset"])).json.data.rows;

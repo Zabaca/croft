@@ -1,4 +1,4 @@
-// The trash of a lake (DESIGN.md D221). A version is data that is live in the lake, which no croft's maintenance removes,
+// The trash of a lake (DESIGN.md D222). A version is data that is live in the lake, which no croft's maintenance removes,
 // and a row of _croft.trash that names it, both made by the destructive change's own transaction: there is no undo without
 // its change and no change without its undo, and any machine can restore. Where the change drops or replaces the table, the
 // table itself is set aside (renamed `_croft_trash__<asset>__<n>`, in main: DuckDB moves no table between schemas); where

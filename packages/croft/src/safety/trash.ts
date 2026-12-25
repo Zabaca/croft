@@ -21,7 +21,7 @@
 //   every asset. Neither prunes the version just written, nor what the caller names in `keep` (the version a
 //   restore is about to read).
 // - All of this is a file warehouse's. A lake's version is a row in the lake, written with the change itself
-//   (safety/lake-trash.ts, D221); listTrash reads this machine's copy of those rows beside its own files.
+//   (safety/lake-trash.ts, D222); listTrash reads this machine's copy of those rows beside its own files.
 // Restore and delete are safety/restore.ts and safety/delete.ts. Listing and pruning load no DuckDB binding.
 import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmdirSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { join } from "node:path";

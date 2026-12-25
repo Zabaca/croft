@@ -197,7 +197,7 @@ export interface CatalogSnapshot {
   views: ReadonlySet<string>;
   others: ReadonlySet<string>;
   builtin: ReadonlySet<string>;
-  /** main holds a table a lake's trash set aside (D221): a listing then leaves such tables out. */
+  /** main holds a table a lake's trash set aside (D222): a listing then leaves such tables out. */
   setAside?: true;
 }
 
@@ -225,7 +225,7 @@ export function catalogOf(rows: readonly CatalogRow[], current: string): Catalog
     const name = asciiLower(r.name);
     if ((r.database === "system" || r.database === "temp") && (r.schema === "main" || r.schema === "pg_catalog")) builtin.add(name);
     const mine = r.schema === "main" && r.database === r.current && !r.temporary;
-    // A table of croft's own in main (a lake's trash sets tables aside there, D221) is none of the project's: the serve
+    // A table of croft's own in main (a lake's trash sets tables aside there, D222) is none of the project's: the serve
     // profile refuses it. No asset's name starts with an underscore.
     if (r.kind === "table" && mine && name.startsWith("_croft_")) {
       setAside ||= name.startsWith(ASIDE_PREFIX);
@@ -360,7 +360,7 @@ export function decide(i: GateInputs): GateVerdict {
 }
 
 /** A listing of tables asked for on its own (SHOW TABLES, SHOW ALL TABLES, a bare DESCRIBE), as the same listing without
- *  the tables a lake's trash has set aside (D221) and what it keeps about them; null for any other query, which may name
+ *  the tables a lake's trash has set aside (D222) and what it keeps about them; null for any other query, which may name
  *  one. */
 function withoutSetAside(stmt: SelectAst): string | null {
   if (!bareShow(stmt, ["SHOW_SPECIAL", "SHOW_FROM"])) return null;
