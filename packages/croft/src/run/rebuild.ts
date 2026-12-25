@@ -359,7 +359,7 @@ export class Rebuilds {
     }
     const counted = p;
     /** Asked in the transaction that drops the table: it is still the one that was counted and agreed to. */
-    const unchanged = (tx: Sql) => assertUnchanged(tx, asset, { rows: counted.rows, generation: counted.generation, trash: counted.trashed },
+    const unchanged = (tx: Sql) => assertUnchanged(tx, asset, { rows: counted.rows, generation: counted.generation, trash: counted.trashed, replaces: true },
       `croft run ${asset} --rebuild`);
     if (!p.reset && ingest) {
       // An ingest keeps its old table until the refetch commits: its first write drops it (swap at commit).

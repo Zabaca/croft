@@ -82,16 +82,17 @@ const counted = (n: number) => `${n.toLocaleString("en-US")} row${n === 1 ? "" :
 /**
  * Asked in the transaction that takes a table's rows away (D215): it must still be the table that was counted and
  * agreed to, and the copy made for the trash must hold that many. One another machine or program wrote since makes this
- * CONFIRMATION_STALE, and the transaction changes nothing. `again`: the command that counts it anew.
+ * CONFIRMATION_STALE, and the transaction changes nothing. `again`: the command that counts it anew. `replaces`: the
+ * change drops or replaces the table; a lake sets it aside here, so the caller then finds no table of that name.
  */
 export async function assertUnchanged(sql: Sql, asset: string,
-  was: { rows: number; generation: string | null; trash: TrashEntry | null }, again: string): Promise<void> {
+  was: { rows: number; generation: string | null; trash: TrashEntry | null; replaces?: boolean }, again: string): Promise<void> {
   const there = (await readTableSchema(sql, asset)) !== null;
   const rows = there ? Number((await sql.all<{ n: number | bigint }>(`SELECT count(*) AS n FROM main.${quoteIdent(asset)}`))[0]!.n) : 0;
   const kept = was.trash?.rows ?? was.rows;
   if (rows === was.rows && kept === was.rows && (!there || (await tableGeneration(sql, asset)) === was.generation)) {
     // Every change that takes rows away asks this in its own transaction: a lake's version is written there.
-    await keepVersion(sql, was.trash);
+    await keepVersion(sql, was.trash, { replaces: was.replaces === true });
     return;
   }
   // A lake's version is written with the change (keepVersion), so a change refused has left none.
@@ -300,10 +301,11 @@ export async function deleteTable(warehouse: DuckWarehouse, asset: string, o: De
   fault("between_trash_and_drop", o.fault);
   const gone = await warehouse.write(`delete ${asset}`, async (tx) => {
     if (!(await readTableSchema(tx, asset))) throw await unknownTable(tx, asset);
-    await assertUnchanged(tx, asset, { rows: o.expectRows ?? trashed.rows, generation, trash: trashed }, `croft delete ${asset}`);
+    await assertUnchanged(tx, asset, { rows: o.expectRows ?? trashed.rows, generation, trash: trashed, replaces: true }, `croft delete ${asset}`);
     const down = await downstreamOf(tx, asset);
     const kind = await recordedKind(tx, asset);
-    await tx.exec(`DROP TABLE main.${quoteIdent(asset)}`);
+    // A lake set it aside above.
+    await tx.exec(`DROP TABLE IF EXISTS main.${quoteIdent(asset)}`);
     if (await hasState(tx)) {
       const bk = await bookkeepingOf(tx);
       await bk.remove("assets", `name = $1`, [asset]);

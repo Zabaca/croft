@@ -86,13 +86,6 @@ export function defaultBookkeeping(env: NodeJS.ProcessEnv = process.env): Bookke
   return env.CROFT_BOOKKEEPING === "log" && env.CROFT_TEST_HARNESS === "1" ? "log" : "file";
 }
 
-/** A log's rows as the table they stand for: each key's newest, unless it closes the key. `from`: the log, as it is now or
- *  at a version of a lake. */
-export function foldSql(t: (typeof ASSET_TABLES)[number], from: string): string {
-  return `SELECT * EXCLUDE (seq, closed) FROM ${from}
-    QUALIFY row_number() OVER (PARTITION BY ${keyOf(t).join(", ")} ORDER BY seq DESC NULLS LAST, rowid DESC) = 1 AND NOT coalesce(closed, false)`;
-}
-
 /** CREATE statements of the file adapter: the tables as every warehouse has had them since format 1. */
 export function fileDdl(): string[] {
   return STATE_TABLE_NAMES.map((t) => `CREATE TABLE IF NOT EXISTS _croft.${t} (${STATE_SPECS[t].columns}, PRIMARY KEY (${keyOf(t).join(", ")}))`);
@@ -105,7 +98,11 @@ export function logDdl(): { name: string; ddl: string }[] {
     out.push({ name: `${t}_log`, ddl: `CREATE TABLE IF NOT EXISTS ${logOf(t)} (${STATE_SPECS[t].columns}, seq BIGINT, closed BOOLEAN)` });
   }
   for (const t of ASSET_TABLES) {
-    out.push({ name: t, ddl: `CREATE VIEW IF NOT EXISTS _croft.${t} AS ${foldSql(t, logOf(t))}` });
+    out.push({
+      name: t,
+      ddl: `CREATE VIEW IF NOT EXISTS _croft.${t} AS SELECT * EXCLUDE (seq, closed) FROM ${logOf(t)}
+    QUALIFY row_number() OVER (PARTITION BY ${keyOf(t).join(", ")} ORDER BY seq DESC NULLS LAST, rowid DESC) = 1 AND NOT coalesce(closed, false)`,
+    });
   }
   return out;
 }

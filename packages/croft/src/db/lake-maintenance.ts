@@ -25,7 +25,7 @@
 // snapshot a trashed version was taken from), or is the newest snapshot. Everything else is expired.
 import { CroftError } from "../core/errors.ts";
 import type { Sql } from "../core/types.ts";
-import { TRASH_RETENTION } from "../safety/trash.ts";
+import { assetOfAside, TRASH_RETENTION } from "../safety/trash.ts";
 import { lakeNow, pruneHistory } from "../history/lake-history.ts";
 import { ASSET_TABLES, INLINE_MAX_ROWS, inliningLimit, kindOfObjects, STATE_SPECS, stateObjects } from "./bookkeeping.ts";
 import { isConnectionError } from "./lake.ts";
@@ -74,24 +74,27 @@ export function parseChanges(json: string | null | undefined): Record<string, st
   }
 }
 
+/** A table set aside for the trash counts as its asset's, as a dropped one does (D221): counted under its own name, which
+ *  never has a newer version, what was written into it would be kept for good. */
+const assetNamed = (table: string): string => assetOfAside(table) ?? table;
+
 /**
  * The tables of the schema `main` (croft's assets) that a snapshot changed, by name: a table created, written to, deleted from or altered. A
- * drop is not a change of the table's contents. A table is named by its id in most kinds of change and by "schema.name" in the one that
- * creates it. An id the catalog no longer names (its table and every snapshot that saw it are gone) is no asset of the lake's.
+ * drop is not a change of the table's contents, and nor is setting a table aside for the trash, which a rename records as a table of the new
+ * name created. A table is named by its id in most kinds of change and by "schema.name" in the one that creates it. An id the catalog no
+ * longer names (its table and every snapshot that saw it are gone) is no asset of the lake's.
  */
 export function assetsChanged(changes: Record<string, string[]>, tables: ReadonlyMap<number, LakeTable>): string[] {
   const out = new Set<string>();
+  const created = (changes.tables_created ?? []).flatMap((v) => (v.startsWith(`${ASSET_SCHEMA}.`) ? [v.slice(ASSET_SCHEMA.length + 1)] : []));
+  const setAside = new Set(created.filter((name) => assetOfAside(name) !== null));
+  for (const name of created) if (!setAside.has(name)) out.add(name);
   for (const [kind, values] of Object.entries(changes)) {
-    if (NOT_A_VERSION.test(kind)) continue;
+    if (NOT_A_VERSION.test(kind) || kind === "tables_created") continue;
     for (const v of values) {
-      if (kind === "tables_created") {
-        const dot = v.indexOf(".");
-        if (dot > 0 && v.slice(0, dot) === ASSET_SCHEMA) out.add(v.slice(dot + 1));
-        continue;
-      }
       const id = Number(v);
       const t = Number.isInteger(id) ? tables.get(id) : undefined;
-      if (t && t.schema === ASSET_SCHEMA) out.add(t.name);
+      if (t && t.schema === ASSET_SCHEMA && !setAside.has(t.name)) out.add(assetNamed(t.name));
     }
   }
   return [...out];

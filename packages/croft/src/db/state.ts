@@ -16,9 +16,6 @@ export const FORMAT_VERSION = 3;
  *  that predates the log cannot use one: it makes `_croft.assets` a table and fails on the view. Stamped on a log warehouse
  *  from its first write, so that croft refuses it with DB_NEWER_FORMAT instead. Everything else about the format is 3's. */
 export const LOG_FORMAT_VERSION = 4;
-/** The format of a lake whose trash is in it (safety/lake-trash.ts, D221), stamped with the first version kept there. A croft
- *  that predates it cannot see which snapshots the trash keeps and would expire them, so it must not open the lake. */
-export const LAKE_TRASH_FORMAT = 5;
 export const CROFT_VERSION: string = pkg.version;
 
 // The file adapter's DDL (db/bookkeeping.ts holds the table specs, shared with the log adapter), each entry one
@@ -54,7 +51,7 @@ export interface FormatsRead { file: number; log: number | null }
 
 /** Refuse a database written by a newer croft rather than risk a downgrade (DB_NEWER_FORMAT). `reads` is what the croft
  *  checking reads (this one by default); a test gives it an older croft's. */
-export function assertFormat(meta: Meta, reads: FormatsRead = { file: FORMAT_VERSION, log: LAKE_TRASH_FORMAT }): void {
+export function assertFormat(meta: Meta, reads: FormatsRead = { file: FORMAT_VERSION, log: LOG_FORMAT_VERSION }): void {
   const v = meta.format_version === undefined ? undefined : Number(meta.format_version);
   const newest = meta.bookkeeping === "log" ? reads.log : reads.file;
   if (v !== undefined && (newest === null || !(v <= newest))) {
@@ -86,7 +83,7 @@ export async function lakeStamp(db: Sql): Promise<number | null> {
  *  and then the answer is the same as before the stamp (D144). */
 export async function checkFormat(db: Sql): Promise<Meta> {
   const stamp = await lakeStamp(db);
-  if (stamp !== null && stamp <= LAKE_TRASH_FORMAT) return { format_version: String(stamp), bookkeeping: "log" };
+  if (stamp !== null && stamp <= LOG_FORMAT_VERSION) return { format_version: String(stamp), bookkeeping: "log" };
   const meta = await readMeta(db);
   assertFormat(meta);
   return meta;

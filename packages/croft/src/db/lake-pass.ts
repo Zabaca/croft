@@ -19,8 +19,8 @@ import { RunsDb } from "../history/runs-db.ts";
 import type { ProjectEnv } from "../project/env.ts";
 import { bucketPath } from "../project/lake-config.ts";
 import { type Project, runResources } from "../project/root.ts";
-import { importLocalTrash, lakeTrashPins, pruneLakeTrash } from "../safety/lake-trash.ts";
-import { listTrash, pruneTrash } from "../safety/trash.ts";
+import { importLocalTrash, pruneLakeTrash } from "../safety/lake-trash.ts";
+import { listTrash, pinnedSnapshots, pruneTrash } from "../safety/trash.ts";
 import { backupRunning, lakeInexactColumns, lakeRefusedColumns, lakeOption, MAINTENANCE_LOCK_LABEL } from "./lake.ts";
 import {
   ageBasedExpiryOptions, countSuperseded, DEFAULT_RETRY, deleteOrphans, type ExpiryOption, lakeStats, type LakeStats, listOrphans, type PassReport, planExpiry, type RetryPolicy, readPlanInput, runPass,
@@ -143,11 +143,9 @@ export async function maintainProject(project: Project, env: ProjectEnv, o: Main
         } catch {
           // The files stay where they are, and are restorable there; the next pass tries again.
         }
-        // Pruned first, and the pins asked for after: a version the trash lets go no longer holds a snapshot. Pins that
-        // cannot be read fail the pass: nothing is expired on a guess.
-        const trashNow = await lakeNow(sql, o.now, lake?.kind === "postgres");
-        await pruneLakeTrash(sql, trashNow);
-        const pins = await lakeTrashPins(sql, trashNow);
+        await pruneLakeTrash(sql, await lakeNow(sql, o.now, lake?.kind === "postgres"));
+        // Trash files the lake could not take stay on this machine, each with the snapshot it holds.
+        const pins = pinnedSnapshots(stateDir, { now: o.now });
         return runPass(sql, { now: o.now, postgres: lake?.kind === "postgres", pins, ...(o.retry ? { retry: o.retry } : {}), onStep: before });
       }, { runId: "maintenance", transaction: false, touchesLake: false, ...(o.waitMs !== undefined ? { waitMs: o.waitMs } : {}) });
       if (report === null) {
@@ -322,13 +320,12 @@ export async function planProject(project: Project, env: ProjectEnv, o: { now: D
     ...lakeOption(project, env), isTTY: false, register: false, noticeAfterMs: Number.MAX_SAFE_INTEGER,
   });
   try {
+    // The trash as the pass would find it: its expired versions do not pin anything.
+    const pins = pinnedSnapshots(stateDir, { now: o.now });
     return await w.read(async (db) => {
       const stats = await lakeStats(db);
       const { snapshots, tables } = await readPlanInput(db);
-      // The trash as the pass would find it: its expired versions do not pin anything.
-      const now = await lakeNow(db, o.now, project.config.lake!.kind === "postgres");
-      const pins = await lakeTrashPins(db, now);
-      const plan = planExpiry(snapshots, tables, { now, pins });
+      const plan = planExpiry(snapshots, tables, { now: await lakeNow(db, o.now, project.config.lake!.kind === "postgres"), pins });
       const expiryOptions = await ageBasedExpiryOptions(db);
       const supersededLogRows = await countSuperseded(db);
       return { stats, expire: plan.expire.length, total: plan.total, kept: plan.kept, because: plan.because, assets: plan.assets, pins, expiryOptions, supersededLogRows };

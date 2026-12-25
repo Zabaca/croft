@@ -17,7 +17,7 @@ import { lakeRigReady, type LakeRig, localLakeConnection, RIG_SECRETS, rigConnec
 import { until } from "../run/testkit.ts";
 import { bookkeepingOf } from "./bookkeeping.ts";
 import { columnNames } from "./bookkeeping-testkit.ts";
-import { ensureState, lakeStamp, LAKE_TRASH_FORMAT, LOG_FORMAT_VERSION } from "./state.ts";
+import { ensureState, lakeStamp, LOG_FORMAT_VERSION } from "./state.ts";
 import { closeAllWarehouses, type DuckWarehouse, openWarehouse } from "./warehouse.ts";
 
 const ready = lakeRigReady();
@@ -316,7 +316,7 @@ describe("a warehouse that is a lake", () => {
     await w.write("make t", (tx) => tx.exec("CREATE TABLE t AS SELECT range a FROM range(2)"), { runId: "r1" });
     expect(await r.read((db) => lakeStamp(db), { purpose: "test" })).toBe(LOG_FORMAT_VERSION);
     expect(await (await reader()).read(async (db) => Number((await db.all<{ n: number | bigint }>("SELECT count(*) AS n FROM t"))[0]!.n), { purpose: "test" })).toBe(2);
-    const next = LAKE_TRASH_FORMAT + 1;
+    const next = LOG_FORMAT_VERSION + 1;
     for (const stamp of [`croft format ${next}`, null]) {
       await w.write("a newer croft", async (tx) => {
         await tx.exec(stamp === null ? "COMMENT ON TABLE _croft.meta IS NULL" : `COMMENT ON TABLE _croft.meta IS '${stamp}'`);

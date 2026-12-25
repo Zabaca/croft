@@ -4,11 +4,11 @@ import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "
 import { join } from "node:path";
 import { TRASH_DIR, type TrashEntry } from "./trash.ts";
 
-/** A row of _croft.trash. `version`: the snapshot the table was in before the change; null for an imported trash file,
- *  whose rows are in the table `kept` names. `source`: the name the table had then, which a rename leaves as it is. */
+/** A row of _croft.trash. `kept`: the table that holds its rows, set aside in main or copied into the schema _croft_trash.
+ *  `source`: the name the table had then, which a rename leaves as it is. */
 export interface LakeTrashRow {
   id: string; asset: string; source: string; trashed_at: string; reason: string; run_id: string | null; kind: string; where_sql: string | null;
-  rows: number; version: number | null; tag: string | null; kept: string | null; applied: boolean; added_at: string;
+  rows: number; kept: string; applied: boolean; added_at: string;
   croft_version: string; host: string; note: string | null;
 }
 

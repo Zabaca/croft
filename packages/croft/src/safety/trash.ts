@@ -39,6 +39,13 @@ import { isLakeVersion, lakeNote, lakeVersions, versionPath } from "./lake-trash
 
 export const TRASH_DIR = "trash";
 
+/** A table of a lake set aside by the change that replaced or dropped it (D221): `_croft_trash__<asset>__<n>`, in the
+ *  schema it was in. No asset has such a name (names start with a letter). */
+export const ASIDE_PREFIX = "_croft_trash__";
+export const asideName = (asset: string, n: number): string => `${ASIDE_PREFIX}${asset}__${n}`;
+/** The asset a table set aside was, or null for any other table. */
+export const assetOfAside = (table: string): string | null => /^_croft_trash__(.+)__\d+$/.exec(table)?.[1] ?? null;
+
 /** How long the trash keeps versions (§6): 30 days, and each asset's 5 newest whatever their age. */
 export const TRASH_RETENTION = { days: 30, versions: 5 } as const;
 
@@ -56,6 +63,9 @@ export interface TrashEntry {
   rows: number;
   bytes: number;
   croftVersion: string;
+  /** A trash file a lake's machine wrote before the trash was in the lake (0.7.0): the snapshot it was taken from, which
+   *  the lake's maintenance keeps for as long as the file is there. */
+  lakeSnapshot?: number;
   /** "table" for a whole table; "rows" for the rows of a delete --where. A sidecar from before kinds reads as
    *  "table" (restore reads the file's own _croft.trash, which is authoritative). */
   kind: TrashKind;
@@ -225,6 +235,7 @@ export function listTrash(stateDir: string, asset?: string): TrashEntry[] {
         reason: meta.reason ?? "unknown", runId: meta.runId ?? null, rows: meta.rows ?? 0, bytes: fileSize(path),
         croftVersion: meta.croftVersion ?? "unknown", kind: meta.kind === "rows" ? "rows" : "table",
         where: meta.kind === "rows" && typeof meta.where === "string" ? meta.where : null,
+        ...(typeof meta.lakeSnapshot === "number" ? { lakeSnapshot: meta.lakeSnapshot } : {}),
         ...(!sidecar || meta.applied === false ? { applied: false as const } : {}),
       });
     }
@@ -307,6 +318,13 @@ export function pruneTrash(stateDir: string, o: { asset?: string; now?: Date; ke
   return pruned;
 }
 
+
+/** The lake snapshots this machine's trash files pin (TrashEntry.lakeSnapshot). A version the pruning has removed, or
+ *  would remove at `now`, pins nothing, so the lake lets a snapshot go with the version. */
+export function pinnedSnapshots(stateDir: string, o: { now?: Date } = {}): number[] {
+  const gone = new Set(expiredVersions(stateDir, o.now ? { now: o.now } : {}).map((e) => e.path));
+  return [...new Set(listTrash(stateDir).flatMap((e) => (e.lakeSnapshot !== undefined && !gone.has(e.path) ? [e.lakeSnapshot] : [])))].sort((a, b) => a - b);
+}
 
 /** The versions pruneTrash would remove now, without removing any: older than the retention's days, with the retention's number of newer
  *  versions of their asset, and not in `keep`. */

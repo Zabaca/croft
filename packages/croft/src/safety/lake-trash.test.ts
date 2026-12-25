@@ -5,7 +5,9 @@ import { join } from "node:path";
 import { lakeProject, type LakeProject, ORDERS_SQL } from "../cli/commands/lake-project-testkit.ts";
 import { cli, makeProject } from "../cli/commands/inspect-testkit.ts";
 import { lakeOption } from "../db/lake.ts";
-import { type LakeRig, lakeRigReady, sqliteLakeClock, startLakeRig } from "../db/lake-testkit.ts";
+import { DuckDBInstance } from "@duckdb/node-api";
+import { extensionPath, hostPlatform } from "../db/extension-files.ts";
+import { type LakeRig, lakeRigReady, sqliteLakeClock, startLakeRig, WRITER_KEY, WRITER_LOGIN } from "../db/lake-testkit.ts";
 import { deleteTable } from "./delete.ts";
 import { expiredRows } from "./lake-trash.ts";
 import type { LakeTrashRow } from "./lake-trash-mirror.ts";
@@ -68,6 +70,24 @@ async function aged(l: LakeProject, writes: (sql: Sql, n: number) => Promise<voi
   expect(pass.json.data.report.plan.expired).toBeGreaterThan(0);
 }
 
+/** The tables of the lake croft made for its trash: those set aside in main, and those of _croft_trash. */
+const trashTables = (l: LakeProject) => rows(l, `SELECT schema_name, table_name FROM duckdb_tables() WHERE database_name = current_database()
+  AND (schema_name = '_croft_trash' OR (schema_name = 'main' AND starts_with(table_name, '_croft'))) ORDER BY ALL`);
+
+const count = async (l: LakeProject, table: string) => Number((await rows(l, `SELECT count(*) FROM ${table}`))[0]);
+
+/** A DuckLake client with the writer's login and no lease of croft's: what 0.6.0 is to a lake, and any client by hand. */
+async function unleased(l: LakeProject): Promise<{ run: (sql: string) => Promise<unknown>; close: () => void }> {
+  const lake = l.shared!;
+  const inst = await DuckDBInstance.create(":memory:", { autoinstall_known_extensions: "false", autoload_known_extensions: "false" });
+  const c = await inst.connect();
+  for (const name of ["httpfs", "postgres", "ducklake"] as const) await c.run(`LOAD '${extensionPath(ready.dir, name, hostPlatform()!)}'`);
+  await c.run(`CREATE SECRET pg (TYPE postgres, HOST '${rig.pg.host}', PORT ${rig.pg.port}, DATABASE '${lake.db}', USER '${WRITER_LOGIN.user}', PASSWORD '${WRITER_LOGIN.password}', SSLMODE 'disable')`);
+  await c.run(`CREATE SECRET s3 (TYPE s3, KEY_ID '${WRITER_KEY.id}', SECRET '${WRITER_KEY.secret}', ENDPOINT '${rig.s3.endpoint}', URL_STYLE 'path', USE_SSL false)`);
+  await c.run(`ATTACH 'ducklake:postgres:' AS other (META_SECRET pg, DATA_PATH 's3://${lake.bucket}/${lake.folder}/')`);
+  return { run: (sql) => c.run(sql), close: () => inst.closeSync() };
+}
+
 const localFiles = (l: LakeProject) => {
   const dir = join(l.p.stateDir, "trash", "orders");
   return existsSync(dir) ? readdirSync(dir) : [];
@@ -80,12 +100,19 @@ describe("the trash of a lake", () => {
     const state = await rows(l, "SELECT name, row_count, key_columns FROM _croft.assets");
     await agreed(l, ["delete", "orders"]);
     expect(localFiles(l)).toEqual([]);
+    // Set aside, not copied; croft's rows of it in small tables of their own.
+    expect((await trashTables(l)).filter((t) => t.startsWith("main|"))).toEqual(["main|_croft_trash__orders__1"]);
+    expect(await count(l, "main._croft_trash__orders__1")).toBe(20);
     const listed = (await exec(l, ["restore"])).json.data.versions;
     expect(listed).toEqual([expect.objectContaining({ asset: "orders", rows: 20, kind: "table" })]);
     await aged(l, (sql, n) => sql.exec(`CREATE OR REPLACE TABLE main.other AS SELECT ${n} AS x`));
     await agreed(l, ["restore", "orders"]);
     expect(await rows(l)).toEqual(before);
     expect(await rows(l, "SELECT name, row_count, key_columns FROM _croft.assets")).toEqual(state);
+    // The version restored from stays, and restores again.
+    await lake(l, (sql) => sql.exec("DELETE FROM main.orders WHERE id > 1"));
+    await agreed(l, ["restore", "orders", "--at", listed[0].trashedAt]);
+    expect(await rows(l)).toEqual(before);
   }, 240_000);
 
   maybe("the rows of a delete --where come back, and only they, after later writes and a pass", async () => {
@@ -93,6 +120,10 @@ describe("the trash of a lake", () => {
     const before = await rows(l);
     await agreed(l, ["delete", "orders", "--where", "k = 3"]);
     expect((await rows(l)).length).toBe(before.length - 3);
+    // Only the removed rows are copied.
+    const [copy] = (await trashTables(l)).filter((t) => !t.includes("__")).map((t) => t.replace("|", "."));
+    expect(await rows(l, `SELECT DISTINCT k FROM ${copy}`)).toEqual(["3"]);
+    expect(await count(l, copy!)).toBe(3);
     await aged(l, (sql, n) => sql.exec(`INSERT INTO main.orders (id, k, note) VALUES (${100 + n}, 0, 'late')`));
     await agreed(l, ["restore", "orders"]);
     const now = await rows(l);
@@ -100,26 +131,50 @@ describe("the trash of a lake", () => {
     expect(now.length).toBe(before.length + 7);
   }, 240_000);
 
-  maybe("the first version stamps the lake's format, so a croft that cannot see the pins does not open it", async () => {
+  maybe("the lake's format is not stamped: an older croft goes on using the lake", async () => {
     const l = await lakeProject("local", { extensionDir: ready.dir });
     const stamp = () => rows(l, "SELECT comment FROM duckdb_tables() WHERE database_name = current_database() AND schema_name = '_croft' AND table_name = 'meta'");
-    expect(await stamp()).toEqual(["croft format 4"]);
     await agreed(l, ["delete", "orders"]);
-    expect(await stamp()).toEqual(["croft format 5"]);
-    // A later run records its state without taking the stamp back.
-    const run = await exec(l, ["run", "orders", "--foreground"]);
-    expect(run.exit, run.stdout).toBe(0);
-    expect(await stamp()).toEqual(["croft format 5"]);
+    expect(await stamp()).toEqual(["croft format 4"]);
   }, 240_000);
 
-  maybe("an age-based expiry set by another tool stops the delete: its CHECKPOINT would take the undo", async () => {
+  maybe("a writer without the lease that began before the change and commits after it is refused: nothing goes quietly into the table set aside", async () => {
+    for (const theirs of ["INSERT INTO other.main.orders (id, k, note) VALUES (100, 0, 'late')", "DELETE FROM other.main.orders WHERE id < 3"]) {
+      const l = await lakeProject("postgres", { extensionDir: ready.dir, rig, lake: await rig.lake() });
+      const other = await unleased(l);
+      try {
+        await other.run("BEGIN");
+        await other.run(theirs);
+        await agreed(l, ["delete", "orders"]);
+        const committed = await other.run("COMMIT").then(() => "committed", (e: unknown) => String(e));
+        expect(committed, theirs).toMatch(/conflict/i);
+      } finally {
+        other.close();
+      }
+      expect(await count(l, "main._croft_trash__orders__1"), theirs).toBe(20);
+    }
+  }, 240_000);
+
+  maybe("an age-based expiry set by another tool does not stop a delete: what the undo holds is live in the lake", async () => {
     const l = await lakeProject("local", { extensionDir: ready.dir });
-    const asked = await exec(l, ["delete", "orders"]);
     await sqliteLakeClock(join(l.p.root, "lake", "catalog.sqlite")).setOption("expire_older_than", "2 days");
-    const done = await exec(l, ["confirm", asked.json.confirmation.token]);
-    expect(done.exit, done.stdout).toBe(5);
-    expect(done.json.problems.map((p: { code: string; severity: string }) => `${p.code} ${p.severity}`)).toContain("LAKE_EXPIRY_OPTION error");
-    expect((await rows(l)).length).toBe(20);
+    await agreed(l, ["delete", "orders"]);
+    expect(await count(l, "main._croft_trash__orders__1")).toBe(20);
+  }, 240_000);
+
+  maybe("a version retention lets go takes its tables with it, at the next pass", async () => {
+    const l = await lakeProject("local", { extensionDir: ready.dir });
+    await agreed(l, ["delete", "orders"]);
+    expect((await trashTables(l)).length).toBeGreaterThan(1);
+    // As if it were 40 days old, with five newer versions of the table.
+    await lake(l, async (sql) => {
+      await sql.exec("UPDATE _croft.trash SET added_at = '2026-01-01T00:00:00.000Z', trashed_at = '2026-01-01T00:00:00.000Z'");
+      for (let n = 0; n < 5; n++) await sql.exec(`INSERT INTO _croft.trash SELECT * REPLACE ('newer-${n}' AS id, '2026-02-0${n + 1}T00:00:00.000Z' AS trashed_at, 'kept_none_${n}' AS kept) FROM _croft.trash WHERE trashed_at = '2026-01-01T00:00:00.000Z'`);
+    });
+    const pass = await exec(l, ["maintain"]);
+    expect(pass.exit, pass.stdout).toBe(0);
+    expect(await trashTables(l)).toEqual([]);
+    expect(await count(l, "_croft.trash")).toBe(5);
   }, 240_000);
 
   maybe("a confirmed shrink and a rebuild keep the table they replaced, and a restore keeps the one it replaces", async () => {
@@ -173,7 +228,7 @@ describe("the trash of a lake", () => {
     const now = new Date("2026-12-24T00:00:00Z");
     const row = (id: string, asset: string, daysAgo: number, addedDaysAgo = daysAgo): LakeTrashRow => ({
       id, asset, source: asset, trashed_at: new Date(now.getTime() - daysAgo * DAY).toISOString(), added_at: new Date(now.getTime() - addedDaysAgo * DAY).toISOString(),
-      reason: "delete", run_id: null, kind: "table", where_sql: null, rows: 1, version: 1, tag: null, kept: null, applied: true, croft_version: "0.7.0", host: "h", note: null,
+      reason: "delete", run_id: null, kind: "table", where_sql: null, rows: 1, kept: "kept_x", applied: true, croft_version: "0.7.0", host: "h", note: null,
     });
     const five = [1, 40, 41, 42, 43].map((d) => row(`d${d}`, "a", d));
     expect(expiredRows(five, now).map((r) => r.id)).toEqual([]);
@@ -223,7 +278,7 @@ export default ingest({ key: "id", incremental: "id",${pin} async *rows() { yiel
     await pass();
     expect(localFiles(l)).toEqual(["20260101T000000.000Z.duckdb"]);
     expect(await rows(l, "SELECT count(*) FROM _croft.trash")).toEqual(["1"]);
-    // Tables of its own: nothing is pinned, so an older croft still reads the lake.
+    // Tables of its own, and no stamp.
     expect(await rows(l, "SELECT comment FROM duckdb_tables() WHERE database_name = current_database() AND schema_name = '_croft' AND table_name = 'meta'")).toEqual(["croft format 4"]);
     const listed = (await exec(l, ["restore"])).json.data.versions as { path: string; rows: number }[];
     expect(listed.filter((v) => v.path.startsWith("lake:"))).toEqual([expect.objectContaining({ rows: 20 })]);

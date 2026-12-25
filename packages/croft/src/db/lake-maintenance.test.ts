@@ -147,6 +147,39 @@ describe("a table that was renamed", () => {
   });
 });
 
+describe("a table set aside for the trash (D221)", () => {
+  test("is its asset's: what was written into it before is a version of the asset, and setting it aside is none, as a drop is none", () => {
+    const tables = new Map<number, LakeTable>([[1, { id: 1, schema: "main", name: "_croft_trash__a__b__1" }]]);
+    expect(assetsChanged({ tables_created: ["main.a__b"], tables_inserted_into: ["1"] }, tables)).toEqual(["a__b"]);
+    expect(assetsChanged({ inlined_delete: ["1"] }, tables)).toEqual(["a__b"]);
+    expect(assetsChanged({ tables_altered: ["1"], tables_created: ["main._croft_trash__a__b__1"] }, tables)).toEqual([]);
+  });
+
+  test("lets the same snapshots expire as a dropped table would, for every other table too", () => {
+    // orders (1) is deleted, or replaced by orders (4); users (2) changes once while the old table is still there.
+    const made = { tables_created: ["main.orders"], tables_inserted_into: ["4"] };
+    const aside = (more: Record<string, string[]>) => ({ ...more, tables_created: [...(more.tables_created ?? []), "main._croft_trash__orders__1"], tables_altered: ["1"] });
+    const history = (change: Record<string, string[]>, later: Record<string, string[]>): SnapshotInfo[] => [
+      snap(1, 100, { tables_created: ["main.orders"], tables_inserted_into: ["1"] }),
+      snap(2, 90, { tables_inserted_into: ["1"] }),
+      snap(3, 80, change),
+      snap(4, 70, { tables_inserted_into: ["2"] }),
+      snap(5, 45, later),
+      ...Array.from({ length: 6 }, (_, i) => snap(6 + i, 44 - i, { tables_inserted_into: ["2"] })),
+      snap(12, 1, { inlined_insert: ["3"] }),
+    ];
+    const tables = (first: string): LakeTable[] => [{ id: 1, schema: "main", name: first }, { id: 2, schema: "main", name: "users" }, TABLES[2]!, TABLES[3]!];
+    const pairs: [Record<string, string[]>, Record<string, string[]>][] = [[{ tables_dropped: ["1"] }, aside({})], [{ ...made, tables_dropped: ["1"] }, aside(made)]];
+    for (const [drop, asideChange] of pairs) {
+      const dropped = planExpiry(history(drop, { inlined_insert: ["3"] }), tables("orders"), { now: NOW });
+      // The set-aside table goes later, with a retention pass.
+      const kept = planExpiry(history(asideChange, { tables_dropped: ["1"] }), tables("_croft_trash__orders__1"), { now: NOW });
+      expect(kept.expire).toEqual(dropped.expire);
+      expect(kept.assets).toEqual(dropped.assets);
+    }
+  });
+});
+
 describe("the edge of the window", () => {
   test("is an hour wider than 30 days, so a clock a little off does not move it", () => {
     expect(WINDOW_SKEW_MS).toBe(3_600_000);

@@ -321,7 +321,7 @@ export async function restoreVersion(warehouse: DuckWarehouse, version: TrashEnt
       const problems: Problem[] = [];
       if (impact.kind === "table") {
         // What is replaced is what was agreed to, and all of it is in the trash.
-        await assertUnchanged(sql, asset, { rows: confirmed.currentRows ?? 0, generation: confirmed.generation, trash: trashed }, again);
+        await assertUnchanged(sql, asset, { rows: confirmed.currentRows ?? 0, generation: confirmed.generation, trash: trashed, replaces: true }, again);
         await sql.exec(`CREATE OR REPLACE TABLE main.${quoteIdent(asset)} AS SELECT * FROM ${src}`);
         for (const table of ASSET_TABLES) {
           const col = assetColumn(table);
