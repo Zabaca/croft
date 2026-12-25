@@ -570,6 +570,7 @@ export function staleView(o: { name: string; file: string; kind: AssetKind; def:
   return {
     asset: o.name, file: o.file, kind: o.kind, incremental, inputs, entry: o.entry, inputEntries: o.catalog,
     ...(def?.codeHash ? { codeHash: def.codeHash } : {}),
+    ...(def?.ts?.uncounted ? { uncounted: def.ts.uncounted } : {}),
   };
 }
 

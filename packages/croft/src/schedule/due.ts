@@ -72,7 +72,7 @@ import { type HostBudget, loadProject, type Project, type SecretsFrom } from "..
 import { deletedByCroft } from "../safety/trash.ts";
 import type { DuePlanning, StepKind } from "../run/plan.ts";
 import { engineChange, sourceHashOf } from "../run/engine-change.ts";
-import { staleReasons } from "../run/staleness.ts";
+import { staleReasons, NOW_COUNTED } from "../run/staleness.ts";
 import type { SchedulingSetting } from "./os.ts";
 import { latestFireAtOrBefore, nextFires, parseSchedule, type Schedule } from "./types.ts";
 
@@ -946,11 +946,10 @@ export function scheduleHeld(o: {
   const zone = o.approved !== null && o.loads && o.timeZoneChanged ? o.timeZoneChanged : null;
   const edited = `${o.approved === null ? "new: " : ""}code edited${o.editedAt !== null ? ` ${spanText(o.now.getTime() - o.editedAt)} ago` : ""}`;
   const upgraded = o.upgraded && !zone && o.loads;
-  const counted = `croft now counts the files it imports as "#…", by its package's name or by a tsconfig baseUrl path`;
   const reason = zone
     ? `the project time zone changed (${zone.from} → ${zone.to}) since it was last run by hand; ${run} releases it`
     : upgraded
-      ? `${counted}, so it reads as changed once; check those files, then ${run} releases it`
+      ? `${NOW_COUNTED}, so it reads as changed once; check those files, then ${run} releases it`
       : o.loads
         ? `${edited}, not run by hand yet; ${run} releases it`
         : `${edited} and it does not load; fix it, then ${run} releases it`;
@@ -958,7 +957,7 @@ export function scheduleHeld(o: {
     asset: o.asset, file: o.file,
     message: `${o.asset} is held from the scheduler: ${o.approved === null ? "it has never been run by hand"
       : zone ? `the project time zone changed (${zone.from} → ${zone.to}) since it was last run by hand`
-        : upgraded ? `${counted} (croft docs EDITED_SINCE_LAST_RUN), and croft cannot tell whether one was edited since it was last run by hand` : "its code changed since it was last run by hand"}`,
+        : upgraded ? `${NOW_COUNTED} (croft docs EDITED_SINCE_LAST_RUN), and croft cannot tell whether one was edited since it was last run by hand` : "its code changed since it was last run by hand"}`,
     hint: `the scheduler only runs code a person has run; check the change, then ${run} (a run from a terminal or Claude Code) releases it`,
     effect: "scheduled runs skip it, and it stays due",
     fix: { kind: "command", description: `run ${o.asset} by hand once`, command: run },

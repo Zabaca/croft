@@ -48,6 +48,9 @@ export interface StaleView {
   inputs: readonly string[];
   /** The code hash now (PlannedStep.codeHash); undefined when the asset does not load. */
   codeHash?: string;
+  /** TS: where the code imports its own in a way croft 0.6.0 left out of the hash, what 0.6.0 computed
+   *  (LoadedTsAsset.uncounted). */
+  uncounted?: string;
   /** Its catalog entry (entry.codeHash is the code it was built with, entry.inputsSeen what it has read); null
    *  when it was never built. */
   entry: CatalogAsset | null;
@@ -111,6 +114,9 @@ export function staleReasons(v: StaleView): Reason[] {
   return reasons;
 }
 
+/** What croft 0.7.0 began to count (DESIGN.md D219): said where an asset reads as changed only by that. */
+export const NOW_COUNTED = `croft now counts the files it imports as "#…", by its package's name or by a tsconfig baseUrl path`;
+
 /** EDITED_SINCE_LAST_RUN when the asset's code changed since it was built; for an incremental TS transform it
  *  says how many rows older code built. null when unedited, never built, or when only the time zone or DuckDB
  *  changed. */
@@ -118,11 +124,13 @@ export function editedProblem(v: StaleView): Problem | null {
   if (!v.entry || !codeChanged(v) || timeZoneChange(v) !== null || engineChangeOf(v) !== null) return null;
   const details = { codeHash: v.codeHash, builtWith: v.entry.codeHash, rows: v.entry.rows };
   const base = { asset: v.asset, file: v.file, details };
+  // The table was built under the hash 0.6.0 gave this code, so the upgrade alone may be what changed it.
+  const upgrade = v.uncounted === v.entry.codeHash ? ` (or nothing was: ${NOW_COUNTED}, since croft 0.7.0; croft docs EDITED_SINCE_LAST_RUN)` : "";
   if (v.kind === "ts" && v.incremental) {
     // §8: the rows older code built are redone only by a rebuild, which trashes first and asks (it may pay for
     // every row again): named in the message and a human's fix, never a command to run.
     const rows = v.entry.rows;
-    const built = `${v.asset} edited since its last run; ${count(rows)} row${rows === 1 ? " was" : "s were"} built by older code`;
+    const built = `${v.asset} edited since its last run${upgrade}; ${count(rows)} row${rows === 1 ? " was" : "s were"} built by older code`;
     const forward = "an incremental transform applies new code to new input rows only, so paid calls are never repeated implicitly";
     const effect = "the next run processes new input rows with the new code";
     if (rows === 0) return problem("EDITED_SINCE_LAST_RUN", { ...base, message: built, hint: forward, effect });
@@ -141,14 +149,14 @@ export function editedProblem(v: StaleView): Problem | null {
   if (v.kind === "ingest") {
     return problem("EDITED_SINCE_LAST_RUN", {
       ...base,
-      message: `${v.asset} edited since its last run`,
+      message: `${v.asset} edited since its last run${upgrade}`,
       hint: `the next run fetches with the new code; rows already loaded are not refetched: croft run ${v.asset}`,
       fix: { kind: "command", description: `run ${v.asset} with the new code`, command: `croft run ${v.asset}` },
     });
   }
   return problem("EDITED_SINCE_LAST_RUN", {
     ...base,
-    message: `${v.asset} edited since its last run; its table still holds what the previous code built`,
+    message: `${v.asset} edited since its last run${upgrade}; its table still holds what the previous code built`,
     hint: `the next run rebuilds it with the new code: croft run ${v.asset}`,
     fix: { kind: "command", description: `rebuild ${v.asset} with the new code`, command: `croft run ${v.asset}` },
   });

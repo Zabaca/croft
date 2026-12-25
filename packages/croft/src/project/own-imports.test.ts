@@ -145,6 +145,34 @@ const WAYS: Record<string, { files: Record<string, string>; links?: Record<strin
     files: { "package.json": manifest({ "#t": "./lib/t.ts" }), "lib/t.ts": "export const t = 1; // one", "assets/a.ts": asset(`import t from "#t" with { type: "text" };`, "t") },
     edits: { "a comment in it": { "lib/t.ts": "export const t = 1; // two" } },
   },
+  "a tsconfig that starts with a byte-order mark": {
+    files: { "tsconfig.json": `\uFEFF{ "compilerOptions": { "baseUrl": "." } }`, "lib/x.ts": x(1), "assets/a.ts": one("lib/x") },
+    edits: { "the file": { "lib/x.ts": x(2) } },
+  },
+  "a baseUrl spelled with ${configDir}": {
+    files: { "tsconfig.json": `{ "compilerOptions": { "baseUrl": "\${configDir}" } }`, "lib/x.ts": x(1), "assets/a.ts": one("lib/x") },
+    edits: { "the file": { "lib/x.ts": x(2) } },
+  },
+  "a baseUrl beside an extends that is not there": {
+    files: { "tsconfig.json": `{ "extends": ["./gone.json", "not-installed"], "compilerOptions": { "baseUrl": "." } }`, "lib/x.ts": x(1), "assets/a.ts": one("lib/x") },
+    edits: { "the file": { "lib/x.ts": x(2) } },
+  },
+  "a baseUrl path naming a .tsx file as .js": {
+    files: { "tsconfig.json": `{ "compilerOptions": { "baseUrl": "." } }`, "lib/x.tsx": x(1), "assets/a.ts": one("lib/x.js") },
+    edits: { "the file": { "lib/x.tsx": x(2) } },
+  },
+  "a #subpath that goes through the package's own name": {
+    files: { "package.json": manifest({ "#x": "mine-project/k" }, { exports: { "./*": "./lib/*.ts" } }), "lib/k.ts": x(1), "assets/a.ts": one("#x") },
+    edits: { "the file": { "lib/k.ts": x(2) } },
+  },
+  "a file whose comment or data spells a macro": {
+    files: {
+      "package.json": manifest({ "#x": "./lib/x.ts" }),
+      "lib/x.ts": `// see "macro:" docs\nimport { y } from "./y.ts";\nexport const x = y;\nexport const note = { type: "macro" };`, "lib/y.ts": `export const y = 1;`,
+      "assets/a.ts": one("#x"),
+    },
+    edits: { "what it imports": { "lib/y.ts": `export const y = 2;` } },
+  },
   "a tsconfig baseUrl folder": {
     files: { "tsconfig.json": `{ "compilerOptions": { "baseUrl": "." } }`, "lib/things/index.ts": x(1), "assets/a.ts": one("lib/things") },
     edits: { "its index": { "lib/things/index.ts": x(2) } },
@@ -218,6 +246,14 @@ describe.concurrent("the code hash follows the project's own code", () => {
     for (const file of ["tsconfig.json", "base.json", "sub/jsconfig.json"]) expect(reads).toContain(join(root, file));
   }, 30_000);
 
+  /** A macro import however it is written: what a file says is for Bun's parser to read. */
+  const SPELLINGS = {
+    commented: `"./m.ts" with { type: /* c */ "macro" }`,
+    broken: `"./m.ts" with { type // c\n: "macro" }`,
+    escapedType: `"./m.ts" with { type: "mac\\u0072o" }`,
+    escapedPath: `"mac\\u0072o:./m.ts"`,
+  };
+
   test("hashing runs no macro in a file the asset's own build leaves out", async () => {
     const root = folder();
     write(root, {
@@ -225,7 +261,10 @@ describe.concurrent("the code hash follows the project's own code", () => {
       "lib/m.ts": `export function m() { Bun.write(${JSON.stringify(join(root, "ran"))}, "1"); return 1; }`,
       "lib/x.ts": `import { m } from "./m.ts" with { type: "macro" };\nexport const x = m();`,
       "lib/y.ts": `export { z as y } from "./z.ts";`, "lib/z.ts": `import { m } from "macro:./m.ts";\nexport const z = m();`,
-      "assets/a.ts": asset(`import { x } from "#x";\nimport { y } from "#y";`, "[x, y]"),
+      ...Object.fromEntries(Object.entries(SPELLINGS).map(([name, from]) => [`lib/${name}.ts`, `import { m } from ${from};\nexport const v = m();`])),
+      "assets/a.ts": asset([`import { x } from "#x";`, `import { y } from "#y";`, ...Object.keys(SPELLINGS).map((n) => `import { v as ${n} } from "lib/${n}";`)].join("\n"),
+        `[x, y, ${Object.keys(SPELLINGS).join()}]`),
+      "tsconfig.json": `{ "compilerOptions": { "baseUrl": "." } }`,
     });
     const first = await hash(root);
     expect(existsSync(join(root, "ran"))).toBe(false);
@@ -236,18 +275,49 @@ describe.concurrent("the code hash follows the project's own code", () => {
 
   // The build alone: the import scan resolves bare names too, and did in croft 0.6.0.
   test("the code hash downloads no package, in a project with no node_modules", async () => {
-    const root = folder();
+    const outer = folder();
+    const root = join(outer, "app");
     const cache = folder();
+    // A file outside the project folder, and one only an own import reaches: neither's packages are looked up.
+    write(outer, { "shared/s.ts": `import a from "is-glob";\nexport const s = () => a;` });
     write(root, {
       "package.json": manifest({ "#dep": "left-pad", "#any/*": "*" }, { exports: { "./*": "./lib/*.ts" } }),
-      "tsconfig.json": `{ "compilerOptions": { "baseUrl": "." } }`, "lib/x.ts": x(1),
-      "assets/a.ts": asset(`import a from "is-odd";\nimport b from "#dep";\nimport c from "#any/is-even";\nconst d = () => require("is-number");`, "[a, b, c, d]"),
+      "tsconfig.json": `{ "compilerOptions": { "baseUrl": "." } }`, "lib/x.ts": x(1), "lib/own.ts": `import p from "is-plain-object";\nexport const own = () => p;`,
+      "assets/a.ts": asset(`import a from "is-odd";\nimport b from "#dep";\nimport c from "#any/is-even";\nimport { s } from "../../shared/s.ts";\nimport { own } from "lib/own";\nconst d = () => require("is-number");`, "[a, b, c, d, s, own]"),
     });
     const script = `const { tsFingerprint } = await import(${JSON.stringify(join(import.meta.dir, "ts-asset.ts"))});
-await tsFingerprint(process.argv[1], { root: process.argv[2], timezone: "UTC" });`;
+const { sourceHash } = await import(${JSON.stringify(join(import.meta.dir, "source-hash.ts"))});
+const project = { root: process.argv[2], timezone: "UTC" };
+await tsFingerprint(process.argv[1], project);
+// What a run records beside it.
+await sourceHash(process.argv[1], project, Date.now());`;
     const p = Bun.spawn([process.execPath, "-e", script, join(root, "assets/a.ts"), root], { cwd: root, stdout: "pipe", stderr: "pipe", env: { ...process.env, BUN_INSTALL_CACHE_DIR: cache } });
     expect([await p.exited, await new Response(p.stderr).text()]).toEqual([0, ""]);
     expect(readdirSync(cache).filter((n) => /^(is-|left-pad)/.test(n))).toEqual([]);
+  }, 60_000);
+
+  test("two linked packages that import each other hash alike however their folders sort", async () => {
+    const hashIn = async (one: string, two: string) => {
+      const outer = folder();
+      const pkg = (at: string, name: string, other: string) => write(outer, {
+        [`${at}/package.json`]: JSON.stringify({ name, version: "1.0.0", main: "index.ts", imports: { "#x": "./x.ts" } }),
+        [`${at}/index.ts`]: `import { x } from "#x";\nexport const ${name} = x;`,
+        [`${at}/x.ts`]: `import { ${other} } from "${other}";\nexport const x = () => ${other}; // ${name}`,
+      });
+      pkg(one, "left", "right");
+      pkg(two, "right", "left");
+      const root = join(outer, "app");
+      write(root, { "assets/a.ts": asset(`import { left } from "left";\nimport { right } from "right";`, "[left, right]") });
+      mkdirSync(join(root, "node_modules"), { recursive: true });
+      for (const [name, at] of [["left", one], ["right", two]] as const) {
+        symlinkSync(join(outer, at), join(root, "node_modules", name));
+        mkdirSync(join(outer, at, "node_modules"), { recursive: true });
+      }
+      symlinkSync(join(outer, two), join(outer, one, "node_modules", "right"));
+      symlinkSync(join(outer, one), join(outer, two, "node_modules", "left"));
+      return hash(root);
+    };
+    expect(await hashIn("a-one", "b-two")).toBe(await hashIn("b-one", "a-two"));
   }, 60_000);
 
   test("an entry of package.json pointed elsewhere", async () => {

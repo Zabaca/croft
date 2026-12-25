@@ -12,53 +12,64 @@ export function nearest(dir: string, names: readonly string[]): string | null {
 }
 
 export interface Settings {
-  /** Each file of the chain and its text, the nearest first. */
+  /** Each file of the chain that could be read and its text, the nearest first. */
   files: [path: string, text: string][];
   /** The folder a bare path is looked for in, absolute; null when no file of the chain names one. */
   baseUrl: string | null;
+  /** False where one of the chain extends a file that is not there, or a package that is not installed. Bun goes by
+   *  the rest, and so does `baseUrl`; what decides an import is then not all here. */
+  complete: boolean;
 }
 
 /**
- * The settings over `dir`: none is an empty chain. null when one of the chain cannot be read, or extends a package that
- * is not installed (`installed` says): asking Bun where that is could make it fetch the package.
+ * The settings over `dir`: none is an empty chain. null when one of the chain cannot be parsed. A package is only
+ * looked up where `installed` says it is there: asking Bun where one that is not could make it fetch it.
  */
 export function settingsOf(dir: string, installed: (specifier: string, from: string) => boolean): Settings | null {
-  const out: Settings = { files: [], baseUrl: null };
-  const seen = new Set<string>();
-  /** The baseUrl the file sets, itself or through what it extends; undefined when it cannot be followed. */
-  const read = (path: string): string | null | undefined => {
-    if (seen.has(path)) return null;
-    seen.add(path);
+  const out: Settings = { files: [], baseUrl: null, complete: true };
+  /** What each file read gives: two of the chain may extend one. */
+  const seen = new Map<string, string | null>();
+  /** The file `extends` names, or null where it is not to be had. */
+  const extended = (e: unknown, from: string): string | null => {
+    if (typeof e !== "string") return null;
+    if (e.startsWith(".") || isAbsolute(e)) {
+      let next = resolve(from, e);
+      if (!existsSync(next) || statSync(next).isDirectory()) next = `${next}.json`;
+      return existsSync(next) ? next : null;
+    }
+    if (!installed(e, from)) return null;
+    try {
+      return Bun.resolveSync(extname(e) ? e : `${e}/tsconfig.json`, from);
+    } catch {
+      return null;
+    }
+  };
+  /** The baseUrl the file sets, itself or through what it extends. */
+  const read = (path: string): string | null => {
+    const known = seen.get(path);
+    if (known !== undefined) return known;
+    seen.set(path, null);
     const text = readFileSync(path, "utf8");
     out.files.push([path, text]);
-    // JSON with comments and trailing commas, strings left as they are.
-    const json = text.replace(/("(?:\\.|[^"\\])*")|\/\/[^\n]*|\/\*[\s\S]*?\*\//g, (_m, s: string | undefined) => s ?? "")
+    // JSON with a byte-order mark, comments and trailing commas, strings left as they are.
+    const json = text.replace(/^\uFEFF/, "").replace(/("(?:\\.|[^"\\])*")|\/\/[^\n]*|\/\*[\s\S]*?\*\//g, (_m, s: string | undefined) => s ?? "")
       .replace(/("(?:\\.|[^"\\])*")|,(?=\s*[}\]])/g, (_m, s: string | undefined) => s ?? "");
     const config = JSON.parse(json || "{}") as { extends?: unknown; compilerOptions?: { baseUrl?: unknown } };
     let inherited: string | null = null;
     for (const e of config.extends === undefined ? [] : Array.isArray(config.extends) ? config.extends : [config.extends]) {
-      if (typeof e !== "string") return undefined;
-      let next: string;
-      if (e.startsWith(".") || isAbsolute(e)) {
-        next = resolve(dirname(path), e);
-        if (!existsSync(next) || statSync(next).isDirectory()) next = `${next}.json`;
-      } else {
-        if (!installed(e, dirname(path))) return undefined;
-        next = Bun.resolveSync(extname(e) ? e : `${e}/tsconfig.json`, dirname(path));
-      }
-      const of = read(next);
-      if (of === undefined) return undefined;
-      inherited = of ?? inherited;
+      const next = extended(e, dirname(path));
+      if (next === null) out.complete = false;
+      else inherited = read(next) ?? inherited;
     }
     const own = config.compilerOptions?.baseUrl;
-    return typeof own === "string" ? resolve(dirname(path), own) : inherited;
+    // Bun reads ${configDir} as the folder of the file that says it (1.3.14, 1.4.5).
+    const base = typeof own === "string" ? resolve(dirname(path), own.replace("${configDir}", ".")) : inherited;
+    seen.set(path, base);
+    return base;
   };
   try {
     const config = nearest(dir, ["tsconfig.json", "jsconfig.json"]);
-    if (!config) return out;
-    const base = read(config);
-    if (base === undefined) return null;
-    out.baseUrl = base;
+    if (config) out.baseUrl = read(config);
     return out;
   } catch {
     return null;
