@@ -50,7 +50,11 @@ GRANT SELECT ON public.croft_lease TO <reader>;
 
 ### The order
 
-croft first, then on each machine `croft status` and after it `croft run` once, then Bun.
+croft first, then on each machine `croft status` and after it `croft run` once, then Bun. To upgrade croft, in the project folder:
+
+```sh
+bun add @zabaca/croft@0.7.0
+```
 
 Read `croft status` before that run. An asset it shows as edited runs with the code as it now is, and a full-refresh transform rebuilds its whole table, paid calls included. So look at its files first.
 
@@ -64,19 +68,20 @@ The first 0.7 command in a project upgrades its state folder, and croft 0.6 then
 
 1. Stop what runs croft there: `croft schedule pause` if scheduling is on, stop `croft serve`, and let a run that is going end (`croft status`).
 2. Remove `overdueAfterHours` from `croft.json` and `croft.server.json`, if a job sets it. 0.6 answers every command with `CONFIG_INVALID` while it is there.
-3. Copy the history first, with its `-wal` and `-shm` files.
+3. Copy the history first, with its `-wal` and `-shm` files, into a folder of its own.
 4. Pin the old version and set the schema number back.
 5. Start again what you stopped (`croft schedule on`).
 
 ```sh
-mkdir .croft/before-0.6 && cp .croft/runs.sqlite* .croft/before-0.6/
-bun add @zabaca/croft@0.6.0
+old=.croft/before-0.6-$(date +%Y%m%d-%H%M%S) &&
+mkdir "$old" && cp .croft/runs.sqlite* "$old"/ &&
+bun add @zabaca/croft@0.6.0 &&
 bun -e 'try { new (require("bun:sqlite").Database)(".croft/runs.sqlite",
   {readwrite: true}).run("PRAGMA user_version = 4") }
   catch (e) { console.error(e.message); process.exit(1) }'
 ```
 
-If `croft.json` sets `stateDir`, or `croft init` moved the state folder out of a synced folder, use that folder in place of `.croft` in both commands. 0.7 added columns that 0.6 does not read, so no data is lost.
+If `croft.json` sets `stateDir`, or `croft init` moved the state folder out of a synced folder, use that folder wherever these commands say `.croft`. 0.7 added columns that 0.6 does not read, so no data is lost.
 
 Some assets read as edited after a move, though. The scheduler skips each until you run it by hand, and that run is a run of edited code: a full-refresh transform rebuilds, and pays again.
 
