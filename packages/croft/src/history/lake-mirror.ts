@@ -66,6 +66,8 @@ export interface FillOptions {
   /** Read the lake even when nothing was written since the last fill (a run, which opens it either way, and must not
    *  plan before it has). */
   always?: boolean;
+  /** A run's stop, which ends the read of a lake that does not answer. */
+  signal?: AbortSignal;
 }
 
 export async function fillMirror(project: Project, env: () => ProjectEnv, o: FillOptions = {}): Promise<MirrorFill> {
@@ -172,7 +174,7 @@ async function readLake(catalog: Catalog, project: Project, env: () => ProjectEn
       }),
     };
   };
-  const read = { purpose: "read what the lake records" };
+  const read = { purpose: "read what the lake records", ...(o.signal ? { signal: o.signal } : {}) };
   try {
     if (typeof from !== "string") return await from.read(body, read);
     const { DuckWarehouse } = await import("../db/warehouse.ts");

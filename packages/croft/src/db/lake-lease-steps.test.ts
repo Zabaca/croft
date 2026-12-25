@@ -337,6 +337,44 @@ export default ingest({
       proxy.stop();
     }, 120_000);
 
+    // A service manager gives 30 s. The catalog has just gone silent, so whatever the run still asks it goes unanswered.
+    for (const [feed, when] of [["dew", "the asset's own code runs"], ["fog", "a statement of the step waits for the lake"], ["ash", "the run reads the lake before its first step"]] as const) {
+      maybe(`an unattended run stopped while ${when}, the lake silent: it ends well within a stop grace`, async () => {
+        const lake = await rig.lake();
+        const proxy = delayProxy(rig.pg.port);
+        const a = makeMachine({ api, extensionDir: ready.dir, times: "120000,20000,2000" },
+          { ...lake, block: { ...lake.block, catalog: { ...(lake.block.catalog as object), port: proxy.port } } }, "a", []);
+        mkdirSync(join(a.root, "assets"), { recursive: true });
+        writeFileSync(join(a.root, "assets", `${feed}.ts`), `import { ingest } from "@zabaca/croft";
+import { existsSync, writeFileSync } from "node:fs";
+export default ingest({ description: "d", key: "id", async *rows() {
+  writeFileSync("in-step", "");
+  while (!existsSync("go")) await new Promise((r) => setTimeout(r, 20));
+  yield [{ id: 1 }];
+} });
+`);
+        const marker = join(a.root, "paused");
+        const early = feed === "ash";
+        const cmd = start(early ? { ...a, env: { ...a.env, CROFT_TEST_PAUSE: "held", CROFT_TEST_PAUSED: marker } } : a, "run", "--unattended");
+        await until(() => existsSync(early ? marker : join(a.root, "in-step")), 60_000);
+        const before = proxy.trips();
+        proxy.drop();
+        if (early) for (const p of tree(cmd.pid)) signal(p, "SIGCONT");
+        if (feed === "fog") writeFileSync(join(a.root, "go"), "");
+        if (feed !== "dew") await until(() => proxy.trips() > before, 60_000);
+        const stopped = performance.now();
+        for (const p of tree(cmd.pid)) signal(p, "SIGTERM");
+        const r = await cmd.done;
+        // timing-gap: it took 25 s with the asset's code running and 160 s with a statement or a read waiting; now 6 to 11.
+        expect(performance.now() - stopped).toBeLessThan(20_000);
+        expect(r.code, r.stdout + r.stderr).toBe(130);
+        expect(codes(r)).toContain("INTERRUPTED");
+        // A run that had not begun has no history to send.
+        if (!early) expect(codes(r)).toContain("LAKE_HISTORY_UNSENT");
+        proxy.stop();
+      }, 240_000);
+    }
+
     maybe("one too stuck to answer at all is killed by its keeper", async () => {
       const { proxy, a } = await behind("gauges");
       const marker = join(a.root, "paused");

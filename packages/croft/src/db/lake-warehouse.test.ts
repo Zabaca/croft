@@ -11,8 +11,10 @@ import { CroftError } from "../core/errors.ts";
 import type { Sql } from "../core/types.ts";
 import { retypeColumns } from "../load/evolve.ts";
 import { delayProxy } from "./delay-proxy-testkit.ts";
+import { forgetLostLeases } from "./lease-lost.ts";
 import { extensionPath, hostPlatform } from "./extension-files.ts";
 import { lakeRigReady, type LakeRig, RIG_SECRETS, rigConnection, startLakeRig, WRITER_KEY, WRITER_LOGIN } from "./lake-testkit.ts";
+import { until } from "../run/testkit.ts";
 import { bookkeepingOf } from "./bookkeeping.ts";
 import { columnNames } from "./bookkeeping-testkit.ts";
 import { ensureState, lakeStamp, LOG_FORMAT_VERSION } from "./state.ts";
@@ -119,6 +121,31 @@ describe("a warehouse that is a lake", () => {
     // Once the lock is released the other writes.
     await b.w.write("third", (tx) => tx.exec("CREATE TABLE u (a INTEGER)"), { runId: "r_third", waitMs: 5000 });
     expect(await b.w.holder()).toBeNull();
+  }, 60_000);
+
+  // What a stop does not wait for is left running (a statement the catalog never answers hears no abort). Should it be
+  // answered after all, it must not commit: the run has been recorded as stopped.
+  maybe("a write a stop stopped waiting for never commits", async () => {
+    const a = await fresh();
+    await a.w.write("make t", (tx) => tx.exec("CREATE TABLE t (a INTEGER)"), { runId: "r1" });
+    const stop = new AbortController();
+    let answer = () => {};
+    const unanswered = new Promise<void>((resolve) => { answer = resolve; });
+    let ended = false;
+    const write = a.w.write("late", async (tx) => {
+      await tx.exec("INSERT INTO t VALUES (1)");
+      stop.abort(new CroftError("INTERRUPTED", { message: "the run was stopped by SIGTERM", hint: "run it again" }));
+      await unanswered;
+      ended = true;
+    }, { runId: "r2", signal: stop.signal });
+    await expect(write).rejects.toMatchObject({ code: "INTERRUPTED" });
+    expect(ended).toBe(false);
+    answer();
+    await until(() => ended, 10_000);
+    // Waits for the write left behind to be over: the lock on writes is its until then.
+    await a.w.write("after", (tx) => tx.exec("INSERT INTO t VALUES (2)"), { runId: "r3" });
+    expect(await a.w.read((tx) => tx.all("SELECT a FROM t ORDER BY a"))).toEqual([{ a: 2 }]);
+    forgetLostLeases(); // the process remembers that something was left behind
   }, 60_000);
 
   maybe("a catalog connection that was ended between leases reconnects by itself", async () => {

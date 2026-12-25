@@ -44,3 +44,48 @@ export function listenForStop(hooks: StopHooks = PROCESS): Stop {
   for (const s of listened) hooks.on(s, onSignal);
   return { signal: ac.signal, dispose: () => { for (const s of listened) hooks.off(s, onSignal); } };
 }
+
+/** How long a stopped run gives the lake for all of its ending, so that the whole run ends within a 30 s stop grace. */
+export const STOPPED_END_MS = 6_000;
+
+/**
+ * The pieces of a run's ending that ask something of the lake, one after another. Once a stop is `ms` old (or `ms` after
+ * a piece began, where the stop came before the ending) nothing more is waited for: a piece that had not answered is left
+ * running, and each later one is not started, unless it says to be (the lease is given up whether or not it is heard).
+ * `left`: whether something is already left unanswered.
+ */
+export function stoppedEnding(stop: AbortSignal | undefined, o: { left?: () => boolean; onLeft?: () => void; ms?: number } = {}) {
+  const ms = o.ms ?? STOPPED_END_MS;
+  let left = false;
+  let until: number | null = null;
+  return async <T>(piece: () => Promise<T>, then: { anyway?: boolean } = {}): Promise<{ value: T } | null> => {
+    if (left || (stop?.aborted && o.left?.())) {
+      if (then.anyway) piece().catch(() => {});
+      return null;
+    }
+    const work = piece();
+    if (!stop) return { value: await work };
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    let begin = () => {};
+    const late = new Promise<null>((resolve) => {
+      begin = () => {
+        until ??= performance.now() + ms;
+        timer = setTimeout(resolve, Math.max(0, until - performance.now()), null);
+      };
+      if (stop.aborted) begin();
+      else stop.addEventListener("abort", begin, { once: true });
+    });
+    try {
+      const done = await Promise.race([work.then((value) => ({ value })), late]);
+      if (!done) {
+        left = true;
+        work.catch(() => {});
+        o.onLeft?.();
+      }
+      return done;
+    } finally {
+      clearTimeout(timer);
+      stop.removeEventListener("abort", begin);
+    }
+  };
+}

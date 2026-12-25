@@ -52,7 +52,9 @@ On Ctrl-C, SIGTERM or SIGHUP the run is stopped, recorded and alerted, and exits
 whole process group is fine: repeats are ignored, and only a second Ctrl-C two seconds or more after the first signal
 ends croft at once, with no alert. A post sent after the stop gets one try of 5 s; one already on its way keeps its
 10 s, since it may arrive. So croft is done well within a 30 s stop grace (a secretsFrom command that must run for the
-address adds its own time). After SIGKILL nothing is sent, and a running after command is left running.
+address adds its own time). After SIGKILL nothing is sent, and a running after command is left running. A lake whose
+catalog does not answer is not waited for: what waits 5 s after the stop is given up, and the run's record stays on this
+machine, with LAKE_HISTORY_UNSENT, until a later command sends it.
 
 A run killed while its after command runs (SIGKILL, that second Ctrl-C, the machine going down) stays "succeeded": only
 the missing ping tells at once. croft status and croft logs <runId> then say that the command never finished, once
