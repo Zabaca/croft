@@ -210,28 +210,63 @@ globalThis.Date = class extends Real { constructor(...a: any[]) { if (a.length) 
     expect((await run(a, "--no-wait").done).code).toBe(0);
   }, 180_000);
 
-  maybe("a writer that may not create in public is told the statement that makes the table, which is all a backup needs too", async () => {
-    const lake = await rig.lake();
-    api.feed("gauge", { total: 2 });
-    const a = machine(lake, "a", ["gauge"]);
-    expect((await run(a).done).code).toBe(0);
-    // A lake from before the lease, in a database that is someone else's: no default privilege covers what its owner makes.
+  /** The lake as a 0.6 writer left it: no lease table, and no history. */
+  async function asLeftBy06(lake: RigLake, id: string): Promise<void> {
+    const root = mkdtempSync(join(tmpdir(), "croft-06-"));
+    made.push(root);
+    const stateDir = join(root, ".croft");
+    mkdirSync(stateDir, { recursive: true });
+    const w = openWarehouse({ path: join(root, "warehouse.duckdb"), mode: "read_write", timezone: "UTC", root, stateDir, isTTY: false, register: false, lake: rigConnection(rig, lake, { stateDir, extensionDir: ready.dir }) });
+    const before = process.env.CROFT_MACHINE_ID;
+    process.env.CROFT_MACHINE_ID = id;
+    try {
+      await w.write("as 0.6 left it", async (tx) => {
+        await tx.exec("DROP TABLE _croft.history");
+        await tx.exec("DROP TABLE IF EXISTS _croft.confirmations");
+      }, { runId: "r_06" });
+    } finally {
+      if (before === undefined) delete process.env.CROFT_MACHINE_ID;
+      else process.env.CROFT_MACHINE_ID = before;
+      await w.close();
+    }
     await rig.pg.sql("DROP TABLE public.croft_lease", lake.db);
-    await rig.pg.sql(`ALTER DATABASE ${lake.db} OWNER TO postgres`);
-    await rig.pg.sql(`REVOKE CREATE ON SCHEMA public FROM PUBLIC, pg_database_owner, "${WRITER_LOGIN.user}"`, lake.db);
-    const refused = await run(a).done;
-    expect(refused.code, refused.stdout).not.toBe(0);
-    const hint = refused.json!.problems[0].hint as string;
-    const statement = /run, once: (.*) \(croft docs lake\)$/.exec(hint)?.[1];
-    expect(statement, refused.stdout).toStartWith("CREATE TABLE IF NOT EXISTS public.croft_lease (");
-    await rig.pg.sql(statement!, lake.db);
-    const again = await run(a).done;
-    expect(again.code, again.stdout).toBe(0);
-    const read = await croft(a, "query", "select count(*) from gauge");
-    expect(read.code, read.stdout).toBe(0);
-    const backup = await croft(a, "backup");
-    expect(backup.code, backup.stdout).toBe(0);
-  }, 180_000);
+  }
+
+  for (const defaults of [true, false]) {
+    maybe(`a writer that may not create in public, a lake of 0.6 and a reader ${defaults ? "with" : "without"} default privileges: the statements it is told are all it takes`, async () => {
+      const lake = await rig.lake();
+      api.feed("gauge", { total: 2 });
+      const a = machine(lake, "a", ["gauge"]);
+      expect((await run(a).done).code).toBe(0);
+      await asLeftBy06(lake, "a");
+      if (!defaults) await rig.pg.sql(`ALTER DEFAULT PRIVILEGES FOR ROLE "${WRITER_LOGIN.user}" IN SCHEMA public REVOKE SELECT ON TABLES FROM "${READER_LOGIN.user}"`, lake.db);
+      // In a database that is someone else's.
+      await rig.pg.sql(`ALTER DATABASE ${lake.db} OWNER TO postgres`);
+      await rig.pg.sql(`REVOKE CREATE ON SCHEMA public FROM PUBLIC, pg_database_owner, "${WRITER_LOGIN.user}"`, lake.db);
+      const refused = await run(a).done;
+      expect(refused.code, refused.stdout).not.toBe(0);
+      const statement = /run, once: (.*) \(croft docs lake\)$/.exec(refused.json!.problems[0].hint as string)?.[1];
+      expect(statement, refused.stdout).toStartWith(`GRANT CREATE ON SCHEMA public TO "${WRITER_LOGIN.user}";`);
+      await rig.pg.sql(statement!, lake.db);
+      const again = await run(a).done;
+      expect(again.code, again.stdout).toBe(0);
+      expect(codes(again)).not.toContain("LAKE_HISTORY_UNSENT");
+      // DuckLake makes a table there for an asset the lake has not had, too.
+      api.feed("ebb", { total: 2 });
+      cpSync(join(machine(lake, "b", ["ebb"]).root, "assets/ebb.ts"), join(a.root, "assets/ebb.ts"));
+      const more = await run(a).done;
+      expect(more.code, more.stdout).toBe(0);
+      expect(codes(more)).not.toContain("LAKE_HISTORY_UNSENT");
+      // The reader: every table the writer has made, a query, another machine's look at the history, and a backup.
+      expect(await rig.pg.sql(`SELECT string_agg(relname, ', ') FROM pg_class WHERE relnamespace = 'public'::regnamespace AND relkind = 'r' AND NOT has_table_privilege('${READER_LOGIN.user}', oid, 'SELECT')`, lake.db)).toBe("");
+      const read = await croft(a, "query", "select count(*) from ebb");
+      expect(read.code, read.stdout).toBe(0);
+      const other = await croft(machine(lake, "c", ["gauge"]), "status");
+      expect(other.code, other.stdout).toBe(0);
+      const backup = await croft(a, "backup");
+      expect(backup.code, backup.stdout).toBe(0);
+    }, 180_000);
+  }
 
   maybe("a lease table made before it listed dead holders gets the column, and one croft may not change is said with the statement", async () => {
     const lake = await rig.lake();

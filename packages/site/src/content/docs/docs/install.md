@@ -37,15 +37,11 @@ In a lake on Postgres:
 
 - Every machine runs one croft version: upgrade every machine that writes the lake at the same time. 0.6 takes no turns, so beside 0.7 both can write at once.
 - From 0.7 on, anyone with the lake's reader login can read what each machine's runs did: the command line, the errors (which can quote rows) and the last lines of a failed step's or `after` command's log. They stay at least 90 days, and each job's last 20 runs however old. `.env` values and what reads as a secret are taken out, by shape, which is not a promise (`croft docs lake`). Runs from before the upgrade stay on their machine.
-- The writer's login makes a table, `public.croft_lease`, at its first 0.7 run. A login that may not create in `public` is refused with `LAKE_ATTACH_FAILED`, and nothing runs. For such a login, the database's owner runs this once, with the lake's two logins in place of `<writer>` and `<reader>`. The error prints the same statements with the names filled in.
+- The writer's login needs to create tables in `public`: croft makes `public.croft_lease` there at its first 0.7 run, and DuckLake makes tables of its own there for the run history and for each new table. A login that may not is refused with `LAKE_ATTACH_FAILED`, and nothing runs. For such a login, whoever runs the Postgres runs this once, with the lake's two logins in place of `<writer>` and `<reader>`. The error prints it with the names filled in. The second line lets the reader read what the writer makes from then on, and a lake with one login needs the first line only.
 
 ```sql
-CREATE TABLE IF NOT EXISTS public.croft_lease (name text PRIMARY KEY, holder text NOT NULL,
-  fence bigint NOT NULL, run_id text, what text NOT NULL, host text NOT NULL,
-  taken_at timestamptz NOT NULL, expires_at timestamptz NOT NULL,
-  clean boolean NOT NULL DEFAULT false, dead text);
-GRANT SELECT, INSERT, UPDATE, DELETE ON public.croft_lease TO <writer>;
-GRANT SELECT ON public.croft_lease TO <reader>;
+GRANT CREATE ON SCHEMA public TO <writer>;
+ALTER DEFAULT PRIVILEGES FOR ROLE <writer> IN SCHEMA public GRANT SELECT ON TABLES TO <reader>;
 ```
 
 ### The order

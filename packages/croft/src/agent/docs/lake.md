@@ -194,8 +194,9 @@ naming the holder; a writer that was killed is reclaimed by the next.
 Between machines, a lake with a Postgres catalog has a **lease**: a row of the table `public.croft_lease` in the
 catalog's database, which croft makes with the writer's login (and grants SELECT on to the lake block's reader login,
 so that `pg_dump` and `croft backup` keep working; grant any other login that dumps the catalog yourself). A writer
-that may not create in `public` (Postgres 15 and later) is refused once, with the statements the database's owner
-runs, which grant the reader login too. A run takes it before it reads what is built and holds it to its end, so two
+that may not create in `public` (Postgres 15 and later) is refused, with the statements that whoever runs the Postgres
+runs once: `GRANT CREATE ON SCHEMA public`, which DuckLake's own tables there need too, and default privileges so that
+the reader reads what the writer makes. A run takes it before it reads what is built and holds it to its end, so two
 machines never run the project's pipeline at once and never ask an API for the same page twice; `delete`, `restore`,
 `rename` and `maintain` hold it while they change the lake. The processes of one machine that share a state folder
 share one lease.

@@ -27,7 +27,7 @@ import type { ProjectEnv } from "../project/env.ts";
 import type { LakeConfig } from "../project/lake-config.ts";
 import type { Project } from "../project/root.ts";
 import { catalogClient, type CatalogClient, UNREACHED_CODES } from "./catalog-client.ts";
-import { BACKUP_PREFIX, type Command, type DeadHolder, type KeeperEvent, type KeeperStart, LEASE_DDL, LEASE_TABLE, LEASE_UPGRADE, type LeaseHolder, type Reply } from "./lake-lease-keeper.ts";
+import { BACKUP_PREFIX, type Command, type DeadHolder, type KeeperEvent, type KeeperStart, LEASE_TABLE, LEASE_UPGRADE, type LeaseHolder, type Reply } from "./lake-lease-keeper.ts";
 import { LakeWriteLock, machineId } from "./lake.ts";
 import { armedEnder, lostLeases } from "./lease-lost.ts";
 
@@ -218,14 +218,13 @@ class KeeperClient {
 
 /** An answer that is an error of the catalog, as croft says it. */
 function refused(spec: LeaseSpec, r: Extract<Reply, { why: "error" }>): CroftError {
-  // A writer that may not create in `public` (Postgres 15 and later grant it to no one): someone who may, makes it once.
+  // A writer that may not create in `public` (Postgres 15 and later grant it to no one). croft makes its lease there
+  // and DuckLake tables of its own, so the grant is what it needs: the table alone would let a run through without them.
+  // The default privileges are for a reader that has none: what the writer makes from now on, pg_dump and queries read.
   const noCreate = /permission denied for schema/i.test(r.message);
-  // The readers' grants too: a table the owner makes is under none of the writer's default privileges, and pg_dump
-  // (croft backup) reads every table of the catalog.
   const role = (user: string) => `"${user.replaceAll('"', '""')}"`;
-  const grants = [`GRANT SELECT, INSERT, UPDATE, DELETE ON ${LEASE_TABLE} TO ${role(spec.writer)};`,
-    ...spec.readers.map((reader) => `GRANT SELECT ON ${LEASE_TABLE} TO ${role(reader)};`)];
-  const sql = `${LEASE_DDL.replace(/\s+/g, " ")}; ${grants.join(" ")}`;
+  const grants = [`GRANT CREATE ON SCHEMA public TO ${role(spec.writer)};`,
+    ...spec.readers.map((reader) => `ALTER DEFAULT PRIVILEGES FOR ROLE ${role(spec.writer)} IN SCHEMA public GRANT SELECT ON TABLES TO ${role(reader)};`)].join(" ");
   // A table someone else owns, that lacks a column: only its owner may add it.
   const notOwner = /must be owner of table/i.test(r.message);
   const unreached = UNREACHED_CODES.has(r.code ?? "");
@@ -233,7 +232,7 @@ function refused(spec: LeaseSpec, r: Extract<Reply, { why: "error" }>): CroftErr
     message: unreached ? `croft could not reach the catalog of ${spec.label} to take its hold on the lake`
       : `croft could not take its hold on ${spec.label}: ${r.message}`,
     hint: unreached ? "check that this machine can reach the lake's Postgres (network, VPN, firewall), then run the command again"
-      : noCreate ? `the lake's writer login may not create the table ${LEASE_TABLE}: ask the database's owner to run, once: ${sql} (croft docs lake)`
+      : noCreate ? `the lake's writer login may not create tables in public, where croft and DuckLake make theirs: ask whoever runs the Postgres to run, once: ${grants} (croft docs lake)`
       : notOwner ? `the table ${LEASE_TABLE} was made by an older croft and lacks a column: ask its owner to run, once: ${LEASE_UPGRADE}; (croft docs lake)`
       : "the lake's writer login must be able to create, read and update the table public.croft_lease (croft docs lake)",
     retryable: unreached,
