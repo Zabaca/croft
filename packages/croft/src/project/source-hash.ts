@@ -123,11 +123,14 @@ export async function sourceHash(entry: string, project: TsProject, since: numbe
       if (packaged && !(await ts.bundlesWithoutMacros(top))) return null;
       const imported = new Set(of.imports);
       const importedFrom: Record<string, string> = { ...of.importedFrom };
+      // What the build took to a file: the scan asks Bun about no other name that is not a relative path, since
+      // asking about one that is nowhere makes Bun fetch a package of that name.
+      const bundled = new Set(of.edges.filter((e) => !e.external).map((e) => `${realpathSync(e.importer)}\0${e.specifier}`));
       for (const input of [top, ...of.inputs]) {
         const file = realpathSync(input);
         files.add(file);
         if (!SCANNED.has(extname(file))) continue;
-        const graph = ts.scanImportGraph(file, root);
+        const graph = ts.scanImportGraph(file, root, bundled);
         if (graph.unscanned.length) return null;
         for (const f of graph.files) files.add(realpathSync(f));
         for (const ref of graph.packages) {
@@ -220,7 +223,7 @@ function configFiles(files: ReadonlySet<string>, installed: (specifier: string, 
   for (const dir of new Set([...files].map(dirname))) {
     if (dir.split(sep).includes("node_modules")) continue;
     const settings = settingsOf(dir, installed);
-    if (!settings) return null;
+    if (!settings?.complete) return null;
     for (const [path, text] of settings.files) out.set(path, text);
     const manifest = nearest(dir, ["package.json"]);
     if (manifest && !out.has(manifest)) {

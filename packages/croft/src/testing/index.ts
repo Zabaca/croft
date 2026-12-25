@@ -29,7 +29,7 @@ import { normalizeType, quoteIdent, safeType } from "../load/evolve.ts";
 import { cleanColumnName, STAGE_FILE } from "../load/stage.ts";
 import { normalizePins, pinFor, type Pin } from "../load/types.ts";
 import { declaredShape } from "../project/declared.ts";
-import { ProjectEnv } from "../project/env.ts";
+import { ProjectEnv, staticSecrets } from "../project/env.ts";
 import { findRoot, loadProject, notFound, type Project, runResources } from "../project/root.ts";
 import { didYouMean } from "../project/suggest.ts";
 import type { LoadedTsAsset, TsAssetSpec } from "../project/ts-asset.ts";
@@ -85,20 +85,22 @@ export async function build(assets: string | readonly string[], options: BuildOp
 
   const dir = realpathSync(mkdtempSync(join(tmpdir(), "croft-test-")));
   const requests = newRequests({ stub: options.http, values: new Map(Object.entries(options.secrets ?? {})) });
+  const found: { code?: ProjectCode } = {};
   try {
     // The code of an asset runs when it is loaded too: fetch is guarded from before that. The test runner writes to
     // the process meanwhile, so fds 1 and 2 are left to it.
     const results = await leavingFds(() => withRequests(requests, () => {
-      const work = () => buildIn(dir, scratchProject(root, dir), targets, options, time, requests);
+      const work = () => buildIn(dir, scratchProject(root, dir), targets, options, time, requests, found);
       return time === undefined ? work() : withClock(work);
     }));
     return reader(results);
   } catch (e) {
-    if (e instanceof BuildError) throw e;
+    const said = (error: BuildError) => saysHidden(error, root, requests.hidden, found.code, options);
+    if (e instanceof BuildError) throw said(e);
     const err = croftError(e);
     // The run's hint is to set it in .env, which a test does not read.
     if (err?.code === "SECRET_MISSING") throw new BuildError({ ...err.problem, hint: "pass it to build(): secrets: { NAME: \"a test value\" }" });
-    if (err) throw new BuildError(missedColumn(err.problem, options.given ?? {}));
+    if (err) throw said(new BuildError(missedColumn(err.problem, options.given ?? {})));
     throw e;
   } finally {
     await closeWarehousesUnder(dir);
@@ -118,12 +120,12 @@ function scratchProject(root: string, dir: string): Project {
 }
 
 async function buildIn(dir: string, project: Project, targets: string[], options: BuildOptions, time: number | undefined,
-  requests: Requests): Promise<Map<string, Result>> {
+  requests: Requests, found: { code?: ProjectCode }): Promise<Map<string, Result>> {
   // Only test secrets: neither .env, the shell nor secretsFrom is read for a value, through ctx.secret() or through
   // process.env, which has what bun loaded from .env.
   const env = new ProjectEnv({ root: project.root, fileValues: new Map(Object.entries(options.secrets ?? {})), shell: {} });
   // Every asset, as a first `croft run` would plan it, with nothing of the project's run state.
-  const code = await projectCode(project);
+  const code = found.code = await projectCode(project);
   hideFrom(requests, [...dotenvNames(project), ...code.declared]);
   let plan = await withProjectChecks(code.plan, project, env);
   let byName = new Map(plan.steps.map((s) => [s.asset, s]));
@@ -136,9 +138,6 @@ async function buildIn(dir: string, project: Project, targets: string[], options
   // declared through something other than a string, what their own files spell is hidden when it does.
   const spelled = new Map(!code.indirect ? [] : [...unloaded].map((name) =>
     [name, inEnvironment(spelledIn(scanImportGraph(byName.get(name)!.path, project.root).files))] as const));
-  /** Those of them that a file of `name` may have read as unset for that alone. */
-  const unsetFor = (name: string) => (spelled.get(name) ?? []).filter((n) =>
-    isKey(n) && !code.declared.includes(n) && !Object.hasOwn(options.secrets ?? {}, n));
   let imported = new Map<string, Imported>();
   for (let done = new Set<string>(); ;) {
     for (const name of needed) {
@@ -169,7 +168,7 @@ async function buildIn(dir: string, project: Project, targets: string[], options
     const step = byName.get(name)!;
     const { loaded, output, unstubbable } = imported.get(name)!;
     const broken = loaded.problems.find((p) => p.severity === "error");
-    if (broken) throw new BuildError(didNotLoad(broken, step, unsetFor(name)));
+    if (broken) throw new BuildError(didNotLoad(broken, step));
     if (unstubbable) {
       fail("HTTP_ERROR", `${name} imports ${unstubbable.package} (in ${unstubbable.file}), whose requests a test cannot stub`,
         "use ctx.http or fetch there, or give this asset's rows in `given`. Nothing was run", { asset: name, file: step.file });
@@ -199,7 +198,7 @@ async function buildIn(dir: string, project: Project, targets: string[], options
         continue;
       }
       const broken = isGiven && step.kind === "sql" ? undefined : loadErrors(step)[0];
-      if (broken) throw new BuildError(step.kind === "sql" ? { ...broken, asset: name, file: broken.file ?? step.file } : didNotLoad(broken, step, unsetFor(name)));
+      if (broken) throw new BuildError(step.kind === "sql" ? { ...broken, asset: name, file: broken.file ?? step.file } : didNotLoad(broken, step));
 
       const logFile = join(dir, "logs", `${name}.log`);
       const log = new LogWriter(logFile, { redact: (t) => env.redact(t) });
@@ -250,12 +249,34 @@ async function buildIn(dir: string, project: Project, targets: string[], options
 }
 
 /** A TypeScript asset's load error, saying that the keys its top level reads are the test's to pass. */
-function didNotLoad(broken: Problem, step: PlannedStep, unset: readonly string[]): Problem {
-  const also = unset.length
-    ? `. A secret of this project is declared through something other than a string, so ${unset.join(", ")} read as unset here too: pass an ordinary variable the same way, as secrets: { ${unset[0]}: "..." }`
-    : "";
-  const hint = `${broken.hint ? `${broken.hint}. ` : ""}A test hides real keys and .env values from process.env: pass one its top level needs to build(), in secrets${also}`;
+function didNotLoad(broken: Problem, step: PlannedStep): Problem {
+  const hint = `${broken.hint ? `${broken.hint}. ` : ""}A test hides real keys and .env values from process.env: pass one its top level needs to build(), in secrets`;
   return { ...broken, hint, asset: step.asset, file: broken.file ?? step.file };
+}
+
+/**
+ * The error of an asset's own code, saying which variables that code names were hidden from it, and why: an ordinary
+ * one the kit took for a key reads as unset, which the code's own message does not say. Read outside the build, where
+ * process.env is the real one.
+ */
+function saysHidden(e: BuildError, root: string, hidden: ReadonlySet<string>, code: ProjectCode | undefined, options: BuildOptions): BuildError {
+  const { code: at, asset, file } = e.problem;
+  if (!code || !asset || !file || (at !== "ASSET_INVALID" && at !== "ASSET_CODE_ERROR")) return e;
+  const names = [...hidden].filter((n) => process.env[n] !== undefined && !Object.hasOwn(options.secrets ?? {}, n));
+  if (names.length === 0) return e;
+  let texts: string[];
+  try {
+    texts = scanImportGraph(join(root, file), root).files.map((f) => readFileSync(f, "utf8"));
+  } catch {
+    return e;
+  }
+  // What the asset lists itself it knows is a secret.
+  const own = staticSecrets(texts[0]!);
+  const named = names.filter((n) => !own.includes(n) && texts.some((t) => new RegExp(`(?<![\\w])${n.replace(/[.\-]/g, "\\$&")}(?![\\w])`).test(t)));
+  if (named.length === 0) return e;
+  const said = named.sort().map((n) => `${n} (${code.why(n) ?? "a secret of this project"})`).join(", ");
+  const hint = `${e.problem.hint ? `${e.problem.hint}. ` : ""}The test kit hid ${said}, so it read as unset. If the code needs it, pass a test value: build(..., { secrets: { ${named[0]}: "..." } })`;
+  return new BuildError({ ...e.problem, hint });
 }
 
 /** The assets to build or seed: the targets, what they read (directly or not) down to the given ones, and the

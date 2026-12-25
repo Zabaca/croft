@@ -3,7 +3,7 @@
 // machine wrote may be taken away or doubled, and the woken command must not take the lake a second time.
 import { Database } from "bun:sqlite";
 import { afterAll, afterEach, beforeAll, describe, expect, test } from "bun:test";
-import { existsSync, mkdirSync, readFileSync, utimesSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, rmSync, utimesSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { type CliResult, cleanupProjects, makeProject, until } from "../run/testkit.ts";
 import { delayProxy } from "./delay-proxy-testkit.ts";
@@ -46,6 +46,21 @@ async function asked(m: Machine, ...argv: string[]): Promise<string> {
   const r = await croft(m, ...argv);
   expect(r.code, r.stdout + r.stderr).toBe(5);
   return r.json!.confirmation.token as string;
+}
+
+/** The asset of the step a machine's running run is on, from its progress record. */
+function stepping(m: Machine): string | null {
+  try {
+    const db = new Database(join(m.root, ".croft", "runs.sqlite"), { readonly: true });
+    try {
+      const row = db.query("SELECT summary FROM runs WHERE status = 'running'").get() as { summary: string | null } | null;
+      return (JSON.parse(row?.summary ?? "{}") as { progress?: { asset?: string } }).progress?.asset ?? null;
+    } finally {
+      db.close();
+    }
+  } catch {
+    return null;
+  }
 }
 
 /** Two machines, one feed, loaded once by A: `total` rows. */
@@ -336,6 +351,80 @@ export default ingest({
       expect(r.stderr).toContain("the lake could not be told how the after command ended");
       proxy.stop();
     }, 120_000);
+
+    // A service manager gives 30 s. The catalog has just gone silent, so whatever the run still asks it goes unanswered.
+    for (const [feed, when] of [["dew", "the asset's own code runs"], ["fog", "a statement of the step waits for the lake"], ["ash", "the run reads the lake before its first step"],
+      ["dust", "the asset's own code runs and a maintenance pass is due"]] as const) {
+      maybe(`an unattended run stopped while ${when}, the lake silent: it ends well within a stop grace`, async () => {
+        const lake = await rig.lake();
+        const proxy = delayProxy(rig.pg.port);
+        const a = makeMachine({ api, extensionDir: ready.dir, times: "120000,20000,2000" },
+          { ...lake, block: { ...lake.block, catalog: { ...(lake.block.catalog as object), port: proxy.port } } }, "a", []);
+        mkdirSync(join(a.root, "assets"), { recursive: true });
+        writeFileSync(join(a.root, "assets", `${feed}.ts`), `import { ingest } from "@zabaca/croft";
+import { existsSync, writeFileSync } from "node:fs";
+export default ingest({ description: "d", key: "id", async *rows() {
+  writeFileSync("in-step", "");
+  while (!existsSync("go")) await new Promise((r) => setTimeout(r, 20));
+  yield [{ id: 1 }];
+} });
+`);
+        const marker = join(a.root, "paused");
+        const early = feed === "ash";
+        // A pass is due days after the lake's first run, which the end of a run would make.
+        const due = feed === "dust";
+        if (due) {
+          writeFileSync(join(a.root, "go"), "");
+          expect((await croft(a, "run")).code).toBe(0);
+          for (const f of ["go", "in-step"]) rmSync(join(a.root, f));
+        }
+        const env = { ...a.env, ...(early ? { CROFT_TEST_PAUSE: "held", CROFT_TEST_PAUSED: marker } : {}),
+          ...(due ? { CROFT_NOW: new Date(Date.now() + 3 * 86_400_000).toISOString() } : {}) };
+        const cmd = start({ ...a, env }, "run", "--unattended");
+        await until(() => existsSync(early ? marker : join(a.root, "in-step")), 60_000);
+        const before = proxy.trips();
+        proxy.drop();
+        if (early) for (const p of tree(cmd.pid)) signal(p, "SIGCONT");
+        if (feed === "fog") writeFileSync(join(a.root, "go"), "");
+        if (feed !== "dew") await until(() => proxy.trips() > before, 60_000);
+        const stopped = performance.now();
+        for (const p of tree(cmd.pid)) signal(p, "SIGTERM");
+        const r = await cmd.done;
+        // timing-gap: it took 25 s with the asset's code running and 160 s with a statement or a read waiting; now 6 to 11.
+        expect(performance.now() - stopped).toBeLessThan(20_000);
+        expect(r.code, r.stdout + r.stderr).toBe(130);
+        expect(codes(r)).toContain("INTERRUPTED");
+        // A run that had not begun has no history to send.
+        if (!early) expect(codes(r)).toContain("LAKE_HISTORY_UNSENT");
+        proxy.stop();
+      }, 240_000);
+    }
+
+    // The catalog answers here, and the statement under way is a long one: it is interrupted, so the run can still say how
+    // it ended and give the lake up.
+    maybe("an unattended run stopped in the middle of a long statement: it ends at once, the lake is free and has its record", async () => {
+      const lake = await rig.lake();
+      const a = machine(lake, "a", "sleet");
+      const b = machine(lake, "b", "sleet");
+      api.feed("sleet", { total: 4 });
+      expect((await croft(a, "run")).code).toBe(0);
+      writeFileSync(join(a.root, "assets", "long.sql"), "-- description: long\nSELECT max(md5(i::VARCHAR)) AS m FROM range(4000000000) t(i)\n");
+      const cmd = start(a, "run", "long", "--unattended");
+      await until(() => stepping(a) === "long", 60_000);
+      await Bun.sleep(1_500); // a few statements precede the long one
+      const stopped = performance.now();
+      for (const p of tree(cmd.pid)) signal(p, "SIGTERM");
+      const r = await cmd.done;
+      // timing-gap: the statement runs for minutes; it takes a second or so to interrupt, and it was 8 s with it left running.
+      expect(performance.now() - stopped).toBeLessThan(6_000);
+      expect(r.code, r.stdout + r.stderr).toBe(130);
+      expect(codes(r)).toContain("INTERRUPTED");
+      expect(codes(r)).not.toContain("LAKE_HISTORY_UNSENT");
+      expect(codes(r)).not.toContain("QUERY_FAILED");
+      // The lake is free at once: no wait for a lease to run out.
+      const next = await croft(b, "run", "--no-wait");
+      expect(next.code, next.stdout + next.stderr).toBe(0);
+    }, 180_000);
 
     maybe("one too stuck to answer at all is killed by its keeper", async () => {
       const { proxy, a } = await behind("gauges");

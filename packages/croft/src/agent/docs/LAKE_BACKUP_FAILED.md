@@ -10,8 +10,10 @@ The usual causes, and what the hint says for them:
   version or newer, and name that pg_dump in CROFT_PG_DUMP.
 - The read-only login cannot read every table of the catalog ("permission denied"): the setup in croft docs lake grants
   it SELECT on all tables, now and later; ask whoever runs the Postgres.
-- The store refused the read-only key, or could not be reached (details name the HTTP status and the store's error
-  code): the key must list and read the lake's folder.
+- The store refused the read-only key, or could not be reached (the message names the HTTP status and the store's
+  error code, or says that the connection failed): the key must list and read the lake's folder.
+- The store answered with a redirect, which croft does not follow: lake.bucket.endpoint or lake.bucket.region is not
+  where the bucket is.
 - A listed file came to a different size than the listing said, which a store that is changing underneath shows.
 - Files the catalog named were removed while they were copied, by another machine's maintenance (details.missing
   and details.tables name them; retryable). Run croft backup again.

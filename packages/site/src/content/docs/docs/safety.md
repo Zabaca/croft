@@ -57,6 +57,8 @@ A [lake](/docs/guides/lake/) keeps its trash in the lake itself, so what one mac
 
 `.croft/` holds the trash and the backups croft makes before a DuckDB upgrade, so it is not a cache. Never delete it, and never run `git clean -X` in a croft project.
 
+In a [lake](/docs/guides/lake/) too, these copies stay on the machine that made them: `croft restore` is run there.
+
 See [The trash](/docs/guides/trash/) for the details.
 
 ## Backups

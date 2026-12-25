@@ -36,7 +36,7 @@ import { bookkeepingOf, seqResetSql } from "./bookkeeping.ts";
 import * as intents from "./intent.ts";
 import { FENCE_KEY, holdLease, type Lease } from "./lake-lease.ts";
 import { hasSourcesToShare, SOURCE_KEY, sourcesToShare } from "../project/source-hash.ts";
-import { lostLeases } from "./lease-lost.ts";
+import { leftBehind, lostLeases } from "./lease-lost.ts";
 import { testPause } from "./test-pause.ts";
 import {
   isCommitFailure, isConflict, isConnectionError, LAKE_RETRY, type LakeConnection, lakeBackoffMs, landedTag, LakeWriteLock, newCommitTag, TX_VARIABLE, WRITER_PREFIX, writerKey, writerRecord, type Crossing,
@@ -271,6 +271,18 @@ export function refuseOnLake(sql: string): void {
  *  a loaded machine) is not known to be foreign, so the write intent is never withdrawn on that guess. */
 interface Described { holder: LockHolder; croft: boolean; known: boolean }
 
+/** Give a lease up. Once something was left unanswered the catalog is not waited for again: the release is sent, and the
+ *  lease runs out if it is not heard. */
+export async function giveUpLease(lease: { release(): Promise<void> }): Promise<void> {
+  if (leftBehind.lake) void lease.release().catch(() => {});
+  else await lease.release();
+}
+
+/** How long a lake's statement may take to answer a stop before croft goes on without it. */
+const STOP_ANSWER_MS = 5_000;
+/** How often a statement is told to stop until its work is over. */
+const INTERRUPT_EVERY_MS = 200;
+
 /** `p`, or a rejection as soon as `signal` aborts (p keeps running; its outcome is then ignored). */
 function untilAborted<T>(p: Promise<T>, signal: AbortSignal): Promise<T> {
   if (signal.aborted) return Promise.reject(waitAborted(signal));
@@ -441,6 +453,8 @@ export class DuckWarehouse implements Warehouse {
 
   /** Close as soon as no lease is active (waits for running leases). */
   async close(): Promise<void> {
+    // A lease left behind on a lake that did not answer a stop may never end, and nothing of a lake is on this disk.
+    if (this.lake && leftBehind.lake) return;
     if (this.leases > 0) await new Promise<void>((r) => this.idle.push(r));
     if (this.closeTimer) clearTimeout(this.closeTimer);
     this.closeTimer = null;
@@ -471,7 +485,7 @@ export class DuckWarehouse implements Warehouse {
     if (this.closeTimer) clearTimeout(this.closeTimer);
     this.closeTimer = null;
     let conn: DuckDBConnection | undefined;
-    try {
+    const work = (async () => {
       const instance = await this.ensureOpen(kind, waitMs ?? this.waitCap(kind), runId, signal);
       if (this.lake) return await this.inLake(kind, instance, body, signal, (c) => { conn = c; }, attachOnly);
       conn = await connect(instance, this.spec, this.key);
@@ -482,13 +496,78 @@ export class DuckWarehouse implements Warehouse {
         this.formatChecked = true;
       }
       return await body(conn);
-    } finally {
+    })().finally(() => {
       if (conn) {
         this.conns.delete(conn);
         conn.disconnectSync();
       }
       if (--this.leases === 0) this.scheduleClose();
-    }
+    });
+    return this.lake && signal ? await this.unlessUnanswered(work, signal, () => conn) : await work;
+  }
+
+  /** Stops that a lease was not waited for after: nothing of it may commit any more. */
+  private readonly gaveUp = new WeakSet<AbortSignal>();
+  /** Commits sent and not yet answered. */
+  private committing = 0;
+  /** Connections a stop must not interrupt: a write rolling back, and a body with transactions of its own. */
+  private readonly uninterruptible = new WeakSet<DuckDBConnection>();
+
+  /**
+   * `work` on a lake, told to stop by a stop. Its statement is interrupted, so that the lease is let go of as after any
+   * error and the run can still tell the lake how it ended. Never while a COMMIT is out (DuckLake's is several messages,
+   * and whether it landed is not to be guessed). Asked again until the work is over, since an interrupt that falls
+   * between two statements is lost.
+   *
+   * A statement the catalog never answers hears no interrupt, and the run has a service manager's 30 s to end in: once a
+   * stop has waited STOP_ANSWER_MS the work is left running, holding what it holds, this fails with the stop's error, and
+   * the work commits nothing from then on.
+   */
+  private unlessUnanswered<T>(work: Promise<T>, signal: AbortSignal, conn: () => DuckDBConnection | undefined): Promise<T> {
+    return new Promise<T>((resolve, reject) => {
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      let again: ReturnType<typeof setInterval> | undefined;
+      let interrupted = false;
+      const giveUp = () => {
+        if (this.committing > 0) {
+          timer = setTimeout(giveUp, 500);
+          return;
+        }
+        this.gaveUp.add(signal);
+        leftBehind.lake = true;
+        reject(waitAborted(signal));
+      };
+      const interrupt = () => {
+        const c = conn();
+        if (!c || this.committing > 0 || this.uninterruptible.has(c)) return;
+        interrupted = true;
+        c.interrupt();
+      };
+      // Only for a stop: a step's timeout or a lost lake has its own way out.
+      const isStop = () => (signal.reason as { code?: unknown } | undefined)?.code === "INTERRUPTED";
+      const stopped = () => {
+        if (!isStop()) return;
+        timer = setTimeout(giveUp, STOP_ANSWER_MS);
+        interrupt();
+        again = setInterval(interrupt, INTERRUPT_EVERY_MS);
+      };
+      // Work begun after the stop is what ends the run, and is not interrupted.
+      if (!signal.aborted) signal.addEventListener("abort", stopped, { once: true });
+      else if (isStop()) timer = setTimeout(giveUp, STOP_ANSWER_MS);
+      work.finally(() => {
+        clearTimeout(timer);
+        clearInterval(again);
+        signal.removeEventListener("abort", stopped);
+      }).then(resolve, (e: unknown) => {
+        // What an interrupted statement says (a step's QUERY_FAILED) is the stop's doing. What became of the lake or of
+        // a commit is still said as it is.
+        const code = e instanceof CroftError ? e.code : null;
+        if (!interrupted || code === "LAKE_LEASE_LOST" || code === "LAKE_COMMIT_UNCERTAIN") return reject(e);
+        const stop = waitAborted(signal);
+        if (e !== stop) stop.cause ??= e;
+        reject(stop);
+      });
+    });
   }
 
   /**
@@ -681,6 +760,8 @@ export class DuckWarehouse implements Warehouse {
         busy: (h, waited) => this.busyError(h ?? { pid: null, program: "croft" }, true, waited, "write"),
         aborted: () => waitAborted(o!.signal!),
       });
+      // Each statement of such a body may be a commit of its own.
+      if (own) this.uninterruptible.add(conn);
       if (own && o?.touchesLake === false) return await fn(this.sqlOver(conn, null));
       const tagged = (tag: string) => `CALL ${LAKE_ALIAS}.set_commit_message('croft', '${tag}')`;
       const reset = async (tag: string) => {
@@ -696,10 +777,12 @@ export class DuckWarehouse implements Warehouse {
         details: { database: this.lake!.label, step: label, ...extra },
       });
       for (let attempt = 0; ; attempt++) {
+        if (!own) this.uninterruptible.delete(conn);
         const tag = o?.commitTag ?? newCommitTag();
         const tx = this.sqlOver(conn, own ? null : new TxGuard({ database: LAKE_ALIAS }));
         let result: T | undefined;
         let ran = false;
+        let sent = false;
         /** Just before the commit: this machine's record, the tag. */
         const beforeCommit = async () => {
           ran = true;
@@ -709,6 +792,9 @@ export class DuckWarehouse implements Warehouse {
           await testPause(`commit:${label}`);
           await this.o.beforeLakeCommit?.({ attempt, tag });
           await conn.run(tagged(tag));
+          if (o?.signal && this.gaveUp.has(o.signal)) throw waitAborted(o.signal);
+          if (!sent) this.committing++;
+          sent = true;
         };
         if (own) tx.hooks = { begin: () => reset(tag), commit: beforeCommit };
         try {
@@ -733,6 +819,7 @@ export class DuckWarehouse implements Warehouse {
           await this.o.afterLakeCommit?.();
           return result as T;
         } catch (e) {
+          this.uninterruptible.add(conn);
           try {
             await conn.run("ROLLBACK");
           } catch {} // already rolled back by a failed COMMIT, or by the body
@@ -760,6 +847,9 @@ export class DuckWarehouse implements Warehouse {
           if (attempt + 1 >= (conflict ? LAKE_RETRY.conflict : LAKE_RETRY.connection)) throw lostConnection || unsure ? this.lost(e) : e;
           await sleep(lakeBackoffMs(attempt));
           if (o?.signal?.aborted) throw waitAborted(o.signal);
+        } finally {
+          // The COMMIT of this attempt has been answered, one way or the other.
+          if (sent) this.committing--;
         }
       }
     } finally {
@@ -782,7 +872,7 @@ export class DuckWarehouse implements Warehouse {
       // After a clean holder nothing can still land, and the first write carries the number.
       if (!lease.stamped && !lease.clean) await this.write("take the lake", async () => {}, { runId: o.runId ?? "", unrecorded: true, ...(o.signal ? { signal: o.signal } : {}), ...(o.waitMs !== undefined ? { waitMs: o.waitMs } : {}) });
     } catch (e) {
-      await lease.release();
+      await giveUpLease(lease);
       throw e;
     }
     return lease;

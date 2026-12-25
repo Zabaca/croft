@@ -28,7 +28,7 @@ import {
 } from "./lake-maintenance.ts";
 import { markerStatement } from "./modes.ts";
 import { lakeNow, syncHistory } from "../history/lake-history.ts";
-import { ensureState, MAINTENANCE_RETRY, maintenanceDue, type MaintenanceState, type PassSummary, writeState } from "./lake-maintenance-state.ts";
+import { ensureState, MAINTENANCE_RETRY, maintenanceDue, passCauseProblem, type MaintenanceState, type PassSummary, writeState } from "./lake-maintenance-state.ts";
 import { storeTlsProblem } from "./store-tls.ts";
 import { openWarehouse } from "./warehouse.ts";
 import type { Lease } from "./lake-lease.ts";
@@ -162,9 +162,10 @@ export async function maintainProject(project: Project, env: ProjectEnv, o: Main
         const bad = report.steps.find((s) => s.status === "failed");
         const tls = bad?.error ? storeTlsProblem(new Error(bad.error)) : null;
         // A store whose certificate does not check out is the same clear code and fix as in every other command (D160); a pass is a warning.
-        outcome.problem = tls ? { ...tls, severity: "warning" } : problem("LAKE_MAINTENANCE_FAILED", {
-          message: `the lake's maintenance pass failed at the ${bad?.step ?? "first"} step after ${bad?.attempts ?? 1} ${bad?.attempts === 1 ? "try" : "tries"}: ${bad?.error ?? "unknown"}`,
-          hint: `the lake is usable and nothing was lost; ${MAINTENANCE_RETRY} (croft docs LAKE_MAINTENANCE_FAILED)`,
+        const message = `the lake's maintenance pass failed at the ${bad?.step ?? "first"} step after ${bad?.attempts ?? 1} ${bad?.attempts === 1 ? "try" : "tries"}: ${bad?.error ?? "unknown"}`;
+        outcome.problem = tls ? { ...tls, severity: "warning" } : passCauseProblem(bad?.code, message) ?? problem("LAKE_MAINTENANCE_FAILED", {
+          message,
+          hint: `the failed pass lost nothing and the lake is usable; ${MAINTENANCE_RETRY} (croft docs LAKE_MAINTENANCE_FAILED)`,
           retryable: true,
           details: { step: bad?.step ?? null, attempts: bad?.attempts ?? null, steps: report.steps.map((s) => ({ step: s.step, status: s.status })) },
         });

@@ -32,7 +32,7 @@ import { safeType } from "../load/evolve.ts";
 import { NAME_PATTERN, type DiscoveredAsset } from "./discover.ts";
 import { ProjectEnv } from "./env.ts";
 import { didYouMean } from "./suggest.ts";
-import { nearest, settingsOf } from "./tsconfig.ts";
+import { looseJson, nearest, settingsOf } from "./tsconfig.ts";
 
 export interface TsProject {
   root: string;
@@ -223,11 +223,16 @@ const LOADERS: Record<string, "ts" | "tsx" | "js" | "jsx"> = {
   ".ts": "ts", ".mts": "ts", ".cts": "ts", ".tsx": "tsx", ".js": "js", ".mjs": "js", ".cjs": "js", ".jsx": "jsx",
 };
 
+/** What a source or a built output imports. A "#!" first line is Bun's to skip, and scanImports refuses it (1.3.14,
+ *  1.4.5); an entry's build keeps it. Its line stays, so line numbers hold. */
+export const importsIn = (loader: "ts" | "tsx" | "js" | "jsx", text: string) => new Bun.Transpiler({ loader }).scanImports(text.replace(/^#![^\n]*/, ""));
+
 /** Follow the asset's imports through project files (lib/ and anything else outside node_modules), and through
  *  the files of local packages (linkedPackageFile), which are the user's code too.
  *  Type-only imports are skipped by the transpiler; dynamic import() and require() of string
- *  literals are included [verified]. */
-export function scanImportGraph(entry: string, root: string): ImportGraph {
+ *  literals are included [verified]. `bundled`: where given, a name that is not a relative path is looked up as a
+ *  file of the project only if it is in it, as "<importing file>\0<name>". */
+export function scanImportGraph(entry: string, root: string, bundled?: ReadonlySet<string>): ImportGraph {
   const roots = projectRoots(root);
   const graph: ImportGraph = { files: [], packages: [], opensDatabase: [], unscanned: [] };
   const seen = new Set<string>();
@@ -243,7 +248,7 @@ export function scanImportGraph(entry: string, root: string): ImportGraph {
     let imports: { path: string }[];
     try {
       text = readFileSync(file, "utf8");
-      imports = new Bun.Transpiler({ loader }).scanImports(text);
+      imports = importsIn(loader, text);
     } catch (e) {
       graph.unscanned.push({ file, message: (e as Error).message });
       continue;
@@ -254,7 +259,7 @@ export function scanImportGraph(entry: string, root: string): ImportGraph {
       const line = lineOfSpecifier(text, specifier);
       if (line !== undefined) ref.line = line;
       if (opensDatabase(specifier)) graph.opensDatabase.push(ref);
-      let local = resolveLocal(specifier, file, roots);
+      let local = bundled && !isRelative(specifier) && !bundled.has(`${file}\0${specifier}`) ? null : resolveLocal(specifier, file, roots);
       if (!local && !isRelative(specifier)) {
         const dir = linkedPackageDir(specifier, file);
         local = dir ? linkedPackageFile(specifier, file) : null;
@@ -495,14 +500,16 @@ const installed = (specifier: string, dir: string): boolean => isInstalled(packa
 /** Asking Bun's resolver for a name that is no file here and no installed package makes it fetch one from the
  *  registry (a project with no node_modules), so a "#…" is only asked about when every target its entry in
  *  package.json names is a file of the package, a builtin or an installed package. */
-function safeSubpath(specifier: string, imports: unknown, dir: string): boolean {
+function safeSubpath(specifier: string, manifest: { name?: unknown; imports?: unknown; exports?: unknown }, dir: string): boolean {
+  const { imports } = manifest;
   if (typeof imports !== "object" || imports === null) return false;
   const targets = Object.entries(imports).filter(([key]) => {
     const [head, tail] = key.split("*");
     return key === specifier || (tail !== undefined && specifier.startsWith(head!) && specifier.endsWith(tail));
   });
   const leaves = (v: unknown): string[] => typeof v === "string" ? [v] : typeof v === "object" && v !== null ? Object.values(v).flatMap(leaves) : [];
-  return targets.length > 0 && targets.flatMap(([, v]) => leaves(v)).every((t) => t.startsWith(".") || isBuiltin(t) || installed(t, dir));
+  const own = (t: string) => manifest.exports != null && packageName(t) === manifest.name;
+  return targets.length > 0 && targets.flatMap(([, v]) => leaves(v)).every((t) => t.startsWith(".") || isBuiltin(t) || own(t) || installed(t, dir));
 }
 
 /** Whether a bare path names a file in the folder a tsconfig baseUrl gives: then Bun loads that, and asks no registry. */
@@ -511,9 +518,25 @@ function underBaseUrl(specifier: string, from: string): boolean {
   if (!base) return false;
   const at = resolve(base, specifier);
   const endings = [...CODE, ".json"];
-  const names = [at, ...endings.map((e) => at + e), join(at, "package.json"), ...endings.map((e) => join(at, `index${e}`))];
+  const names = [at, ...endings.map((e) => at + e), ...endings.map((e) => join(at, `index${e}`))];
   // TypeScript's way of naming a .ts file by what it compiles to.
   if (/\.[mc]?jsx?$/.test(at)) names.push(at.replace(/js(x?)$/, "ts$1"));
+  if (at.endsWith(".js")) names.push(at.replace(/js$/, "tsx"));
+  // A folder with a main of its own: only one that names a file, since Bun fetches a package of the folder's name
+  // where it does not.
+  try {
+    const { main, module } = looseJson(readFileSync(join(at, "package.json"), "utf8")) as { main?: unknown; module?: unknown };
+    for (const to of [module, main]) {
+      if (typeof to !== "string") continue;
+      const file = resolve(at, to);
+      names.push(file, ...endings.map((e) => file + e), ...endings.map((e) => join(file, `index${e}`)));
+      // The .ts behind a .js main, only as Bun takes it (1.3.14 does not a .cts behind a .cjs, and would fetch).
+      if (/\.jsx?$/.test(file)) names.push(file.replace(/jsx?$/, "ts"), file.replace(/jsx?$/, "tsx"));
+      if (file.endsWith(".mjs")) names.push(file.replace(/mjs$/, "mts"));
+    }
+  } catch {
+    // No package.json there.
+  }
   return names.some((n) => {
     try {
       return statSync(n).isFile();
@@ -535,8 +558,8 @@ function ownImport(specifier: string, importer: string, kind: string): { file: s
     const from = realpathSync(importer);
     const home = packageOf(from);
     const subpath = specifier.startsWith("#");
-    const self = !subpath && home?.manifest.exports !== undefined && packageName(specifier) === home.manifest.name;
-    if (subpath ? !home || !safeSubpath(specifier, home.manifest.imports, home.dir) : !self && !underBaseUrl(specifier, from)) return null;
+    const self = !subpath && home?.manifest.exports != null && packageName(specifier) === home.manifest.name;
+    if (subpath ? !home || !safeSubpath(specifier, home.manifest, home.dir) : !self && !underBaseUrl(specifier, from)) return null;
     const resolved = kind === "require-call" ? createRequire(from).resolve(specifier) : Bun.resolveSync(specifier, dirname(from));
     if (!isAbsolute(resolved)) return subpath ? { file: null, stands: resolved, reads: [] } : null;
     const file = realpathSync(resolved);
@@ -576,17 +599,17 @@ function settingsOver(files: readonly string[]): string[] {
 
 type Built = Extract<BundleResult, { ok: true }>;
 
-const MACRO = /\btype["']?\s*:\s*["']macro["']|["']macro:/;
-
 /** For the build of a file the asset's own build leaves out: Bun would run a macro there that nothing has run, and
- *  1.3.14 cannot be told not to, so a file that may use one fails the build before Bun reads it. */
+ *  1.3.14 cannot be told not to build one. Its parser can be told not to run one, on every Bun, and says then whether
+ *  there is one, however it is spelled: such a file, and one it cannot read, fails the build before Bun builds it. */
 const noMacros: Bun.BunPlugin = {
   name: "croft-no-macros",
   setup(build) {
     build.onLoad({ filter: /\.[mc]?[jt]sx?$/ }, (args) => {
       const contents = readFileSync(args.path, "utf8");
-      if (MACRO.test(contents)) throw new Error("a macro");
-      return { contents, loader: /\.[mc]?ts$/.test(args.path) ? "ts" : args.path.endsWith(".tsx") ? "tsx" : "jsx" };
+      const loader = /\.[mc]?ts$/.test(args.path) ? "ts" : args.path.endsWith(".tsx") ? "tsx" : "jsx";
+      new Bun.Transpiler({ loader, macro: false } as object).transformSync(contents);
+      return { contents, loader };
     });
   },
 };
@@ -609,7 +632,13 @@ async function buildOne(entry: string, part = false): Promise<BundleResult> {
     return { ok: false, errors: (errors.length > 0 ? errors : result.logs).map(buildError) };
   }
   const code = await result.outputs[0]!.text();
-  const imports = new Bun.Transpiler({ loader: "js" }).scanImports(code).map((i) => i.path);
+  let imports: string[];
+  try {
+    imports = importsIn("js", code).map((i) => i.path);
+  } catch (e) {
+    // An output Bun wrote and cannot read back holds its own asset, never the project.
+    return { ok: false, errors: [buildError(e)] };
+  }
   const { inputs, edges } = read((result as { metafile?: Metafile }).metafile, seen.linked);
   // Only what the build did leave to the run (an alias it bundled is not), and of the import statements only those the
   // output still has: one nothing uses is not loaded. A require() is in no list of the output's.
@@ -617,6 +646,33 @@ async function buildOne(entry: string, part = false): Promise<BundleResult> {
   const left = new Set(edges.filter((e) => e.external).map((e) => `${real(e.importer)}\0${e.kind}\0${e.specifier}`));
   const own = seen.own.filter((o) => left.has(`${o.importer}\0${o.kind}\0${o.specifier}`) && (o.kind !== "import-statement" || imports.includes(o.specifier)));
   return { ok: true, code, imports, importedFrom: seen.importedFrom, inputs, edges, own, stands: {}, parts: [], reads: [...seen.reads, ...settingsOver(inputs)] };
+}
+
+/** The builds of files that own imports load, kept while nothing they read has changed: a file many assets share is
+ *  built once a command, not once for each. */
+const builtParts = new Map<string, { files: string[]; read: string; built: BundleResult }>();
+
+const stamps = (files: readonly string[]): string => files.map((f) => {
+  try {
+    const st = statSync(f);
+    return `${f}:${st.size}:${st.mtimeMs}:${st.ino}`;
+  } catch {
+    return `${f}:gone`;
+  }
+}).join("\n");
+
+async function buildPart(file: string): Promise<BundleResult> {
+  const kept = builtParts.get(file);
+  if (kept && stamps(kept.files) === kept.read) return kept.built;
+  const since = Date.now();
+  const built = await buildOne(file, true);
+  if (built.ok) {
+    // The folders too: a new file there can take over from another.
+    const files = [...built.inputs, ...built.reads, ...new Set(built.inputs.map((f) => dirname(f)))];
+    // Not one written while it was being built: what it says now may not be what was read.
+    if (files.every((f) => !existsSync(f) || statSync(f).mtimeMs < since)) builtParts.set(file, { files, read: stamps(files), built });
+  }
+  return built;
 }
 
 /** An import attribute ("with { … }"): what it says is not in any list Bun gives, and can make a code file a text. */
@@ -629,23 +685,34 @@ const ATTRIBUTES = /\b(?:with|assert)["']?\s*:?\s*\{/;
  */
 async function countOwn(built: Built, done: Map<string, string>, parts: BuiltPart[]): Promise<void> {
   const stands = new Map<string, Set<string>>();
-  const order = (o: OwnImport) => `${o.specifier}\0${o.importer}\0${o.kind}`;
-  for (const o of [...built.own].sort((a, b) => (order(a) < order(b) ? -1 : 1))) {
+  // An order that no folder's name decides: in a cycle, what a file counts as depends on which is taken first, and
+  // two machines must take the same one.
+  const read = new Map<string, string>();
+  const text = (file: string) => read.get(file) ?? (read.set(file, readFileSync(file, "utf8")), read.get(file)!);
+  const ordered = built.own.map((o) => ({ o, at: `${o.specifier}\0${o.kind}\0${sha(text(o.importer))}` }));
+  for (const { o } of ordered.sort((a, b) => (a.at < b.at ? -1 : a.at > b.at ? 1 : 0))) {
     let to = o.stands;
     if (o.file && CODE.has(extname(o.file))) {
       let counted = done.get(o.file);
       if (counted === undefined) {
         done.set(o.file, "cycle");
-        const part = await buildOne(o.file, true);
-        if (part.ok) {
-          parts.push({ ...part, entry: o.file });
-          const self = parts.at(-1)!;
-          await countOwn(self, done, parts);
-          counted = `code:${sha(normalizeBundle(self.code, o.file) + JSON.stringify(Object.entries(bundleVersions(self, o.file)).sort()))}`;
-        } else counted = bytesOf(o.file);
-        done.set(o.file, counted);
+        const before = parts.length;
+        try {
+          const part = await buildPart(o.file);
+          if (part.ok) {
+            parts.push({ ...part, entry: o.file });
+            const self = parts.at(-1)!;
+            await countOwn(self, done, parts);
+            counted = `code:${sha(normalizeBundle(self.code, o.file) + JSON.stringify(Object.entries(bundleVersions(self, o.file)).sort()))}`;
+          }
+        } catch {
+          // Whatever goes wrong in counting a file is no reason to stop the project: its bytes say it changed. What was
+          // counted below it stays counted, so its inputs stay listed.
+          parts.splice(before, 1);
+        }
+        done.set(o.file, counted ??= bytesOf(o.file));
       }
-      to = ATTRIBUTES.test(readFileSync(o.importer, "utf8")) ? `${counted} ${bytesOf(o.file)}` : counted;
+      to = ATTRIBUTES.test(text(o.importer)) ? `${counted} ${bytesOf(o.file)}` : counted;
     }
     stands.set(o.specifier, (stands.get(o.specifier) ?? new Set()).add(to));
   }

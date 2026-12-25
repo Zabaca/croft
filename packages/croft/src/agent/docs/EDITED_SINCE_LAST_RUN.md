@@ -13,9 +13,11 @@ reads as edited, and the next run rebuilds it all the same.
 
 A new Bun alone is not an edit either. croft records what each TypeScript code hash was made from, and when the
 files and what each import loads are the same and only Bun prints them otherwise, it keeps the old hash. It can
-only tell with a record made before the Bun upgrade: upgrade croft first, run croft run once on each machine, then
-upgrade Bun. Moving both at once, or Bun first, leaves nothing to compare with: every asset the two Buns print
-differently reads as edited once, though nothing was edited, and croft run <asset> clears it.
+only tell with a record made before the Bun upgrade: upgrade croft first, then on each machine croft status and
+croft run once, then upgrade Bun. Read the status before that run: an asset it shows as edited runs with the code
+as it now is, and a full-refresh transform rebuilds, paid calls included. Moving both at once, or Bun first, leaves
+nothing to compare with: every asset the two Buns print differently reads as edited once, though nothing was
+edited, and croft run <asset> clears it.
 
 In a lake shared by two Buns, a comment edit may make the machine on the other Bun than the one that built the table
 rebuild it once; then both agree. Keep the machines' files the same: two Buns whose files differ, in comments only too,
@@ -36,8 +38,18 @@ by a "#subpath" of package.json, by the project's own package name, or by a bare
 croft 0.6.0 and older left out of the code hash. Check those files (croft cannot tell whether one changed since the
 last run), then croft run <asset>.
 
-croft counts such a file when its own code changes, its comments not. It does not see an edit behind require.resolve or
-import.meta.resolve, and a require() of an installed package does not count the package's version.
+**Edits croft does not see.** Nothing says these changed, and the scheduler runs them without a run by hand:
+
+- what a file imports, where that file is imported by a "#subpath", the package's own name or a baseUrl path and
+  either uses a macro or is one Bun cannot build by itself (a .cjs with a return outside a function): the file's own
+  text counts, what it imports does not;
+- in a file reached through require.resolve or import.meta.resolve;
+- in a linked local package whose "exports" give require() another file than import, when it is loaded by require();
+- behind a "#..." entry of package.json with a target that names a package that is not installed;
+- behind a baseUrl that only a package a tsconfig extends sets, where that package is not installed;
+- a new version of an installed package that only require() loads.
+
+Run such an asset by hand after editing those.
 
 What the next run does depends on the kind of asset:
 

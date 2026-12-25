@@ -9,7 +9,7 @@ import { fileURLToPath } from "node:url";
 import { isHookArgv } from "../agent/hook.ts";
 import { CODES, CroftError, EXIT, exitCodeFor, problem } from "../core/errors.ts";
 import type { Confirmation, Envelope, Problem } from "../core/types.ts";
-import { armEnder, forgetLostLeases } from "../db/lease-lost.ts";
+import { armEnder, forgetLostLeases, leftBehind } from "../db/lease-lost.ts";
 import { staysHere } from "../history/lake-scrub.ts";
 import { takeUnsent } from "../history/lake-unsent.ts";
 import { didYouMean } from "../project/suggest.ts";
@@ -187,7 +187,8 @@ export async function main(argv: readonly string[], io: MainIO = {}): Promise<nu
   }
 
   // A run told to stop must end: a step it gave up on, stuck on a catalog that answers nothing, would hold the process.
-  if (io.endStuck && stop?.signal.aborted) setTimeout(() => process.exit(emitted), STOPPED_LINGER_MS).unref();
+  // The same for any command that stopped waiting for a lake (db/lease-lost.ts).
+  if (io.endStuck && (stop?.signal.aborted || leftBehind.lake)) setTimeout(() => process.exit(emitted), STOPPED_LINGER_MS).unref();
   try {
     return (emitted = emit(ctx, render, name, cmd, result, failure));
   } catch (e) {
@@ -200,7 +201,7 @@ export async function main(argv: readonly string[], io: MainIO = {}): Promise<nu
   }
 }
 
-/** How long a stopped unattended run may stay after its output is out. */
+/** How long a command that gave up waiting for something may stay after its output is out. */
 const STOPPED_LINGER_MS = 3_000;
 
 /** `--unattended` on a command line, also one croft then refuses. */

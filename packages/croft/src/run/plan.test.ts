@@ -156,6 +156,27 @@ function withEntry(catalog: CatalogAsset[], asset: string, o: Partial<CatalogAss
   return catalog.map((c) => (c.asset === asset ? { ...c, ...o } : c));
 }
 
+describe("planRun: after the upgrade to croft 0.7.0", () => {
+  test("an incremental transform whose table 0.6.0's hash built says the upgrade may be all that changed", async () => {
+    const root = makeProject({
+      "package.json": `{ "type": "module", "imports": { "#tag": "./lib/tag.ts" } }`, "lib/tag.ts": `export const tag = "one";\n`,
+      "assets/feed.ts": `import { ingest } from "@zabaca/croft";\nexport default ingest({ key: "id", async *rows() { yield [{ id: 1 }]; } });\n`,
+      "assets/tagged.ts": `import { transform } from "@zabaca/croft";
+import { tag } from "#tag";
+export default transform({ inputs: ["feed"], incremental: true, key: "id", async *rows({ newRows }) { for await (const r of newRows("feed")) yield { id: r.id, tag }; } });
+`,
+    });
+    const planned = async (codeHash: string | null) => by(await planRun({
+      root, timezone: "UTC", selectors: [], catalog: codeHash === null ? [] : [entry("tagged", { kind: "ts", key: ["id"], codeHash })],
+    })).tagged!;
+    const { loaded } = await planned(null);
+    expect(loaded?.uncounted).toBeDefined();
+    const said = async (built: string) => (await planned(built)).problems.find((p) => p.code === "EDITED_SINCE_LAST_RUN")?.message;
+    expect(await said(loaded!.uncounted!)).toContain("croft now counts the files it imports");
+    expect(await said("another")).not.toContain("croft now counts");
+  });
+});
+
 describe("planRun: what a run takes", () => {
   test("a new project: every ingest fetches, every transform is never built; steps come in run order, ready to run", async () => {
     const root = makeProject({

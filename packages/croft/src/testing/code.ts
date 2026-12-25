@@ -7,7 +7,7 @@
 // `croft run` is a process of its own. A token an asset or a lib/ file keeps in a variable starts over, and what it
 // reads at its top level (a secret, the time) is that build's.
 import { existsSync, readdirSync, readFileSync, realpathSync } from "node:fs";
-import { isAbsolute, join, relative, sep } from "node:path";
+import { dirname, isAbsolute, join, relative, sep } from "node:path";
 import { bindProject as bindSql, type BoundProject } from "../cli/commands/validate.ts";
 import { CroftError } from "../core/errors.ts";
 import { captureOutput, collectingSink, type OutputSink } from "../core/output.ts";
@@ -16,7 +16,7 @@ import { parseDotenv, staticSecrets } from "../project/env.ts";
 import { lakeSecretNames } from "../project/lake-config.ts";
 import { afterSecretNames, alertSecretNames, loadProject, type Project } from "../project/root.ts";
 import { resolveProject } from "../project/resolve.ts";
-import { type LoadedTsAsset, loadTsAsset, scanImportGraph, type Unimportable } from "../project/ts-asset.ts";
+import { importsIn, type LoadedTsAsset, loadTsAsset, scanImportGraph, type Unimportable } from "../project/ts-asset.ts";
 import { type PlannedStep, planRun, type RunPlan } from "../run/plan.ts";
 import { hideFrom, isKey, newRequests, type Requests, runNow, withRequests } from "./sandbox.ts";
 
@@ -26,6 +26,8 @@ export interface ProjectCode {
   declared: string[];
   /** A secret may be declared through something other than a string, so what files spell is hidden where they run. */
   indirect: boolean;
+  /** Why the kit hides `name` from asset code, in words for a failure. */
+  why(name: string): string | undefined;
   /** The files of the project that are never run here, for a top-level await in them or in what they import: each
    *  with the file that has it, root-relative. */
   awaits: ReadonlyMap<string, string>;
@@ -129,14 +131,45 @@ function requireAll(store: Requests, files: readonly string[], awaits: ReadonlyM
   });
 }
 
+/** As which the text of a code file is parsed: JSX is taken in a .js too. */
+const loaderOf = (file: string): "ts" | "tsx" => (/\.[mc]?ts$/.test(file) ? "ts" : "tsx");
+
+/** The files that relative imports of these lead to beyond them: scanImportGraph does not follow one out of the
+ *  project folder, and what is there can still give a spec its secrets. */
+function outsideOf(files: readonly string[]): string[] {
+  const all = [...files];
+  const seen = new Set(all);
+  for (const file of all) {
+    if (!/\.[mc]?[jt]sx?$/.test(file)) continue;
+    let imports: { path: string }[];
+    try {
+      imports = importsIn(loaderOf(file), readFileSync(file, "utf8"));
+    } catch {
+      continue;                                        // the import of it says so
+    }
+    for (const { path } of imports) {
+      if (!/^(\.\.?(\/|$)|\/)/.test(path)) continue;
+      let to: string;
+      try {
+        to = real(Bun.resolveSync(path, dirname(file)));
+      } catch {
+        continue;
+      }
+      if (seen.has(to) || to.split(sep).includes("node_modules")) continue;
+      seen.add(to);
+      all.push(to);
+    }
+  }
+  return all.slice(files.length);
+}
+
 /** Every string a source spells that could name a variable, as `const KEY = "SHOP_TOKEN"` does. */
 const SPELLED = /(["'`])([A-Za-z_][\w.-]*)\1/g;
 export const spelledIn = (files: readonly string[]): string[] =>
   [...new Set(files.flatMap((f) => [...readFileSync(f, "utf8").matchAll(SPELLED)].map((m) => m[2]!)))];
 
 /** The code of a file without its comments and types; the file as it is where it does not parse. */
-function bare(file: string): string {
-  const source = readFileSync(file, "utf8");
+function bare(source: string, file: string): string {
   try {
     return new Bun.Transpiler({ loader: file.endsWith("x") ? "tsx" : "ts" }).transformSync(source);
   } catch {
@@ -146,10 +179,26 @@ function bare(file: string): string {
 
 /** A `secrets` list of plain strings, whose names are read off the text. */
 const PLAIN_SECRETS = /\bsecrets["']?\s*:\s*\[\s*(?:(["'`])[A-Za-z_][\w.-]*\1\s*,?\s*)*\](?=\s*[,}])/g;
-/** Any other place a spec's `secrets` could be set from: `secrets: KEYS`, `[KEY]`, `{ secrets }`, `.secrets =`,
- *  `get secrets()`. Read in what the transpiler prints, where a key or a member starts a line or follows what opens or
- *  separates one, so the word in the middle of a string ("see secrets: here") is not one. */
-const OTHER_SECRETS = /(?:^|[{,;.[(]|\b(?:get|set|static|accessor)\s)\s*["'`]?secrets\b["'`]?\]?\s*[:,}=(]/m;
+/** Any other place a spec's `secrets` could come from: `secrets: KEYS`, `[KEY]`, `{ secrets }`, `.secrets =`,
+ *  `get secrets()`, `{ x as secrets }`, `export const secrets`. Read in what the transpiler prints, strings and all:
+ *  text is run too (JSON.parse, eval), and telling it from code is one more way to miss a list.
+ *
+ *  Missing a form shows a test file's top level a real key; taking one too many only hides a variable while the files
+ *  load, and the failure that follows names it (testing/index.ts saysHidden). So a narrowing needs showing that it
+ *  cannot miss what this takes. What neither pattern sees is listed in croft docs testing. */
+const OTHER_SECRETS = /(?:^|[{,;.[(*:]|\b(?:get|set|static|accessor|async|as|const|let|var|function|class|import)\b)\s*["'`]?secrets\b["'`]?\]?\s*(?:[:,;}=({]|\?\?=|\|\|=|&&=|from\b)/m;
+/** A list there already, added to: `.secrets.push(`, `["secrets"][0] =`, `for (spec.secrets of`. */
+const ADDED_TO = /(?:\.\s*secrets\b|\[\s*["'`]secrets["'`]\s*\])\s*(?:\[[^\]\n]*\]\s*=(?!=)|\+=|\??\.\s*(?:push|unshift|splice)\b|of\b)/;
+/** Text that holds the key in quotes, escaped or not, as JSON does: whatever comes before it. */
+const KEY_IN_TEXT = /["'`]secrets\\*["'`]\s*:/;
+/** The one narrowing: a constant that is a number is no list and no name, and cannot be given another value. */
+const NUMBER_CONSTANT = /\bconst secrets = \d+(?=;)/g;
+
+/** Whether this file may give a spec a secret that is not one of the plain strings read off the text. */
+export function maySetSecrets(source: string, file: string): boolean {
+  const code = bare(source, file).replace(PLAIN_SECRETS, "");
+  return OTHER_SECRETS.test(code.replace(NUMBER_CONSTANT, "const n = 0")) || ADDED_TO.test(code) || KEY_IN_TEXT.test(code);
+}
 
 /** Those of `names` that the environment has a value under. */
 export const inEnvironment = (names: readonly string[]): string[] => names.filter((name) => process.env[name] !== undefined);
@@ -181,15 +230,18 @@ async function load(project: Project): Promise<{ code: ProjectCode; beyond: stri
   const at = { root: project.root, timezone: project.timezone };
   const sources = [...filesUnder(project.paths.assetsDir), ...filesUnder(project.paths.libDir)]
     .filter((f) => f.endsWith(".ts") || f.endsWith(".js"));
-  const named = sources.flatMap((f) => staticSecrets(readFileSync(f, "utf8")));
   const assets = (await discoverAssets(project.root, { assetsDir: project.paths.assetsDir })).assets.filter((a) => a.kind === "ts");
   const modules = [...new Set(assets.flatMap((a) => scanImportGraph(a.path, project.root).files))].map(real);
   const found = await topLevelAwaits(modules);
   // A name declared through a constant is known only once the top level has run, which is too late for that run. So
   // where one may be, whatever the sources spell, and the environment has under that name, is hidden while they load.
   // Where every list is of plain strings, nothing else of the environment is touched.
-  const files = [...new Set([...sources.map(real), ...modules])];
-  const indirect = files.some((f) => OTHER_SECRETS.test(bare(f).replace(PLAIN_SECRETS, "")));
+  const inProject = [...new Set([...sources.map(real), ...modules])];
+  const files = [...inProject, ...outsideOf(inProject)];
+  // The plain lists of every one of them: a list can be in a helper beside assets/ and lib/, or in a JSON file.
+  const named = files.flatMap((f) => staticSecrets(readFileSync(f, "utf8")));
+  const odd = files.find((f) => maySetSecrets(readFileSync(f, "utf8"), f));
+  const indirect = odd !== undefined;
   const settings = settingsSecrets(project.root);
   const early = [...dotenvNames(project), ...settings, ...named, ...(indirect ? inEnvironment(spelledIn(files)) : [])];
   // A package's await is waited out before anything require()s a file that imports it.
@@ -219,6 +271,15 @@ async function load(project: Project): Promise<{ code: ProjectCode; beyond: stri
       plan,
       declared: [...new Set([...named, ...settings, ...plan.steps.flatMap((s) => s.spec?.secrets ?? [])])],
       indirect,
+      why: (name) => {
+        const rel = (file: string) => relative(real(project.root), file);
+        if (dotenvNames(project).includes(name)) return "a .env file sets it";
+        if (settings.includes(name)) return "croft.json's own settings name it";
+        const lists = files.find((f) => staticSecrets(readFileSync(f, "utf8")).includes(name));
+        if (lists) return `${rel(lists)} lists it under "secrets"`;
+        if (odd) return `${rel(odd)} may set "secrets" from something other than plain strings, so what the code spells is hidden`;
+        return undefined;
+      },
       awaits,
       unimportable,
       bound: () => bound ??= unanswered(async () => {
@@ -300,8 +361,12 @@ export function importAnew(project: Project, code: ProjectCode, steps: readonly 
 function ownClient(files: readonly string[]): { package: string; file: string } | undefined {
   for (const file of files) {
     if (!/\.[cm]?[jt]sx?$/.test(file)) continue;
-    const found = new Bun.Transpiler({ loader: "tsx" }).scanImports(readFileSync(file, "utf8")).find((i) => OWN_CLIENT.test(i.path));
-    if (found) return { package: found.path, file };
+    try {
+      const found = importsIn(loaderOf(file), readFileSync(file, "utf8")).find((i) => OWN_CLIENT.test(i.path));
+      if (found) return { package: found.path, file };
+    } catch {
+      // A file that does not parse fails the load of the assets that import it, and no others.
+    }
   }
   return undefined;
 }

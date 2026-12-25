@@ -101,3 +101,43 @@ describe("an answer that is not the store's whole listing", () => {
     await expect(objectSize(access({ keyId: "UNKNOWNKEYID1234" }), "proj/main/t/gone.parquet")).rejects.toBeInstanceOf(S3Failure);
   });
 });
+
+describe("a store that does not answer", () => {
+  /** What downloadObject, a listing and a size make of a server that says `answer` to whatever is asked, and hangs up. */
+  async function against(answer: string): Promise<unknown[]> {
+    const { createServer } = await import("node:net");
+    const server = createServer((c) => { c.once("data", () => c.end(answer)); });
+    await new Promise<void>((done) => server.listen(0, "127.0.0.1", done));
+    const a = access({ endpoint: `127.0.0.1:${(server.address() as { port: number }).port}` });
+    // A download makes its folder once an answer begins, and a dropped connection may be told before that (Bun 1.3.14).
+    mkdirSync(join(dir, "cut"), { recursive: true });
+    const failure = (p: Promise<unknown>) => p.then(() => "it was taken for an answer", (e: unknown) => e);
+    try {
+      return [
+        await failure(downloadObject(a, "proj/x", join(dir, "cut", "x"), 1000)),
+        await failure((async () => { for await (const o of listObjects(a, "proj/")) void o; })()),
+        await failure(objectSize(a, "proj/x")),
+      ];
+    } finally {
+      server.close();
+    }
+  }
+
+  // Not an error of the folder the copy goes into, which is what a bare TypeError of fetch was taken for.
+  test("a connection dropped before the answer, or in its middle, is the store's failure", async () => {
+    for (const answer of ["", "HTTP/1.1 200 OK\r\ncontent-length: 1000\r\n\r\n<ListBucketResult>"]) {
+      for (const e of await against(answer)) {
+        expect(e).toBeInstanceOf(S3Failure);
+        expect((e as S3Failure).message).toContain("the connection to the store failed during a read of");
+      }
+    }
+    expect(readdirSync(join(dir, "cut"))).toEqual([]);
+  });
+
+  test("a redirect is not followed, and is the store's failure", async () => {
+    for (const e of await against("HTTP/1.1 307 Temporary Redirect\r\nlocation: http://127.0.0.1:1/x\r\ncontent-length: 0\r\n\r\n")) {
+      expect(e).toMatchObject({ code: "UnexpectedRedirect", message: expect.stringContaining("check lake.bucket.endpoint and lake.bucket.region") });
+      expect(e).toBeInstanceOf(S3Failure);
+    }
+  });
+});

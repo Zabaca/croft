@@ -1430,8 +1430,12 @@ describe("leases, timeouts and signals", () => {
     api.state.slowDelayMs = 50;
     const root = makeProject({ "assets/slow.ts": slowPages(api.url) });
     const ac = new AbortController();
-    setTimeout(() => ac.abort(), 300);
-    const out = await runIn(root, ["slow"], { signal: ac.signal });
+    const before = api.state.log.length;
+    const running = runIn(root, ["slow"], { signal: ac.signal });
+    // The step has started once the API has its request: an abort before that skips the step, which has no error.
+    await until(() => api.state.log.length > before);
+    ac.abort();
+    const out = await running;
     expect(out.exit).toBe(130);
     expect(out.data.status).toBe("interrupted");
     expect(out.data.steps[0]!.error?.code).toBe("INTERRUPTED");

@@ -23,6 +23,7 @@
 // version of an asset is a snapshot in which its table changed. So a snapshot is kept when it is in the last 30 days, or is the newest
 // before them (the state at the start of the window), or is among the 5 newest versions of any asset, or is one the trash pins (the
 // snapshot a trashed version was taken from), or is the newest snapshot. Everything else is expired.
+import { CroftError } from "../core/errors.ts";
 import type { Sql } from "../core/types.ts";
 import { TRASH_RETENTION } from "../safety/trash.ts";
 import { lakeNow, pruneHistory } from "../history/lake-history.ts";
@@ -456,6 +457,8 @@ export interface StepReport {
   did: Record<string, number>;
   /** The error that ended a failed step, redacted by the caller. */
   error?: string;
+  /** Its code, when croft knows the cause (a file of the lake that is gone or cut short, a refusal of its store). */
+  code?: string;
 }
 
 export interface PassReport {
@@ -511,7 +514,7 @@ export async function runPass(sql: Sql, o: PassOptions): Promise<PassReport> {
       failed = true;
       steps.push({
         step: name, status: "failed", tookMs: Math.round(performance.now() - s0), attempts: (e as { attempts?: number }).attempts ?? 1, did: {},
-        error: ((e instanceof Error ? e.message : String(e)).split("\n")[0] ?? "").slice(0, 400),
+        error: ((e instanceof Error ? e.message : String(e)).split("\n")[0] ?? "").slice(0, 400), ...(e instanceof CroftError ? { code: e.code } : {}),
       });
     }
   };
