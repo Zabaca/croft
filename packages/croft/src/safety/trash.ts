@@ -20,6 +20,8 @@
 //   its asset exist. trashTable prunes the asset it trashed, once the new version is safe; croft doctor prunes
 //   every asset. Neither prunes the version just written, nor what the caller names in `keep` (the version a
 //   restore is about to read).
+// - All of this is a file warehouse's. A lake's version is a row in the lake, written with the change itself
+//   (safety/lake-trash.ts, D221); listTrash reads this machine's copy of those rows beside its own files.
 // Restore and delete are safety/restore.ts and safety/delete.ts. Listing and pruning load no DuckDB binding.
 import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmdirSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
@@ -27,13 +29,13 @@ import { CroftError } from "../core/errors.ts";
 import { now as clockNow } from "../core/time.ts";
 import type { Sql } from "../core/types.ts";
 import { ASSET_TABLES, assetColumn, stateObjects } from "../db/bookkeeping.ts";
-import { LAKE_ALIAS } from "../db/modes.ts";
 import { CROFT_VERSION, hasState } from "../db/state.ts";
 import { testPause } from "../db/test-pause.ts";
 import type { DuckWarehouse } from "../db/warehouse.ts";
 import type { RunsDb } from "../history/runs-db.ts";
 import { currentDatabase, quoteIdent, quoteLiteral, readTableSchema } from "../load/evolve.ts";
 import { LAST_GOOD_KEY } from "../run/last-good.ts";
+import { isLakeVersion, lakeNote, lakeVersions, versionPath } from "./lake-trash-mirror.ts";
 
 export const TRASH_DIR = "trash";
 
@@ -59,10 +61,6 @@ export interface TrashEntry {
   kind: TrashKind;
   /** The predicate of a "rows" version; null for a whole table. */
   where: string | null;
-  /** In a lake: the id of the lake's snapshot the version was taken from. The lake's maintenance keeps that snapshot for as long as
-   *  the version is in the trash (db/lake-maintenance.ts), so the lake itself can still be read as it was when the version was trashed
-   *  (a table read AT a VERSION), a second way back beside the trash file. Absent for a file warehouse and for older versions. */
-  lakeSnapshot?: number;
   /** false: a "rows" version whose delete was never recorded as done (it stopped between the two commits, or was
    *  refused), or a version with no sidecar (a crash right after the trash commit). Absent otherwise. */
   applied?: false;
@@ -83,6 +81,8 @@ export interface TrashOptions {
   runId?: string;
   now?: Date;
   signal?: AbortSignal;
+  /** What a restore needs beside the tables, kept with a lake's version (a trash file has annotateVersion). */
+  note?: Record<string, unknown>;
   /** Keep only the rows this predicate matches (a "rows" version). The caller has vetted it as one expression over
    *  the table (safety/delete.ts countWhere); it goes into the statement as written. */
   where?: string;
@@ -101,6 +101,18 @@ export interface TrashOptions {
  */
 export async function trashTable(warehouse: DuckWarehouse, asset: string, reason: string,
   o: TrashOptions = {}): Promise<TrashEntry | null> {
+  // In a lake nothing is copied: the change's own transaction writes the version (safety/lake-trash.ts keepVersion).
+  if (warehouse.isLake) {
+    const { askVersion } = await import("./lake-trash.ts");
+    // The same two pauses a file warehouse's copy has: between here and the change's transaction, another machine may write.
+    await testPause("trash", warehouse);
+    const version = await warehouse.read((sql) => askVersion(sql, {
+      asset, reason, ...(o.runId ? { runId: o.runId } : {}), ...(o.where !== undefined ? { where: o.where } : {}),
+      ...(o.now ? { now: o.now } : {}), ...(o.note ? { note: o.note } : {}),
+    }), { purpose: `trash ${asset}`, ...(o.signal ? { signal: o.signal } : {}) });
+    await testPause("trashed", warehouse);
+    return version;
+  }
   // db/connect.ts loads the DuckDB binding: imported here, so listing and pruning (croft doctor) never need it.
   const { canonicalPath } = await import("../db/connect.ts");
   const stateDir = canonicalPath(warehouse.options.stateDir);
@@ -118,9 +130,6 @@ export async function trashTable(warehouse: DuckWarehouse, asset: string, reason
     const db = await currentDatabase(sql);
     const columns = await readTableSchema(sql, asset, db);
     if (!columns) return null;
-    // In a lake the version is also the lake as it is now: the snapshot is noted, so maintenance keeps it while the version is here.
-    // This machine's writers are held off by the lock this write holds, so the snapshot is the one the copy below reads.
-    const lakeSnapshot = warehouse.isLake ? await currentSnapshot(sql) : null;
     await sql.exec(`ATTACH ${quoteLiteral(path)} AS ${quoteIdent(alias)}`);
     try {
       await sql.exec("BEGIN TRANSACTION");
@@ -145,7 +154,7 @@ export async function trashTable(warehouse: DuckWarehouse, asset: string, reason
         [asset, reason, o.runId ?? null, at.toISOString(), CROFT_VERSION, kind, where]);
         const [row] = await sql.all<{ n: number | bigint }>(`SELECT count(*) AS n FROM ${t}.main.${quoteIdent(asset)}`);
         await sql.exec("COMMIT");
-        return { rows: Number(row?.n ?? 0), lakeSnapshot };
+        return { rows: Number(row?.n ?? 0) };
       } catch (e) {
         try {
           await sql.exec("ROLLBACK");
@@ -159,7 +168,7 @@ export async function trashTable(warehouse: DuckWarehouse, asset: string, reason
   if (!entry) return null;
   const out: TrashEntry = {
     asset, path, trashedAt: at.toISOString(), reason, runId: o.runId ?? null, rows: entry.rows,
-    bytes: fileSize(path), croftVersion: CROFT_VERSION, kind, where, ...(entry.lakeSnapshot !== null ? { lakeSnapshot: entry.lakeSnapshot } : {}),
+    bytes: fileSize(path), croftVersion: CROFT_VERSION, kind, where,
     ...(o.pending ? { applied: false as const } : {}),
   };
   const meta = join(dir, `${stamp}.json`);
@@ -174,16 +183,6 @@ export async function trashTable(warehouse: DuckWarehouse, asset: string, reason
   return out;
 }
 
-/** The id of the lake's current snapshot, or null when it cannot be read (the version is then simply not pinned). */
-async function currentSnapshot(sql: Sql): Promise<number | null> {
-  try {
-    const [row] = await sql.all<{ id: number | bigint }>(`SELECT id FROM ${LAKE_ALIAS}.current_snapshot()`);
-    return row ? Number(row.id) : null;
-  } catch {
-    return null;
-  }
-}
-
 function fileSize(path: string): number {
   try {
     return statSync(path).size;
@@ -196,6 +195,7 @@ function fileSize(path: string): number {
 export function listTrash(stateDir: string, asset?: string): TrashEntry[] {
   const root = trashDir(stateDir);
   if (!existsSync(root)) return [];
+  const inLake = lakeVersions(stateDir, asset);
   const assets = asset ? [asset] : readdirSync(root).filter((d) => {
     try {
       return statSync(join(root, d)).isDirectory();
@@ -225,12 +225,11 @@ export function listTrash(stateDir: string, asset?: string): TrashEntry[] {
         reason: meta.reason ?? "unknown", runId: meta.runId ?? null, rows: meta.rows ?? 0, bytes: fileSize(path),
         croftVersion: meta.croftVersion ?? "unknown", kind: meta.kind === "rows" ? "rows" : "table",
         where: meta.kind === "rows" && typeof meta.where === "string" ? meta.where : null,
-        ...(typeof meta.lakeSnapshot === "number" ? { lakeSnapshot: meta.lakeSnapshot } : {}),
         ...(!sidecar || meta.applied === false ? { applied: false as const } : {}),
       });
     }
   }
-  return out.sort((x, y) => (x.trashedAt < y.trashedAt ? 1 : x.trashedAt > y.trashedAt ? -1 : 0));
+  return [...out, ...inLake].sort((x, y) => (x.trashedAt < y.trashedAt ? 1 : x.trashedAt > y.trashedAt ? -1 : 0));
 }
 
 function stampTime(stamp: string): string | null {
@@ -241,6 +240,7 @@ function stampTime(stamp: string): string | null {
 
 /** Add fields to a version's sidecar (croft delete keeps the asset's catalog entry there, for a later restore). */
 export function annotateVersion(path: string, extra: Record<string, unknown>): void {
+  if (isLakeVersion({ path })) return; // a lake's version is written with what it needs (TrashOptions.note)
   const meta = path.replace(/\.duckdb$/, ".json");
   let current: Record<string, unknown> = {};
   try {
@@ -279,7 +279,8 @@ export async function withTrashFile<T>(sql: Sql, path: string, fn: (alias: strin
 }
 
 /** A field croft kept in a version's sidecar (annotateVersion), or undefined. */
-export function versionNote(path: string, key: string): unknown {
+export function versionNote(stateDir: string, path: string, key: string): unknown {
+  if (isLakeVersion({ path })) return lakeNote(stateDir, path, key);
   try {
     return (JSON.parse(readFileSync(path.replace(/\.duckdb$/, ".json"), "utf8")) as Record<string, unknown>)[key];
   } catch {
@@ -306,12 +307,6 @@ export function pruneTrash(stateDir: string, o: { asset?: string; now?: Date; ke
   return pruned;
 }
 
-/** The lake snapshots the trash pins: those its versions were taken from (TrashEntry.lakeSnapshot). A version the pruning has removed, or
- *  would remove at `now`, pins nothing, so the lake lets a snapshot go with the version. */
-export function pinnedSnapshots(stateDir: string, o: { now?: Date } = {}): number[] {
-  const gone = new Set(expiredVersions(stateDir, o.now ? { now: o.now } : {}).map((e) => e.path));
-  return [...new Set(listTrash(stateDir).flatMap((e) => (e.lakeSnapshot !== undefined && !gone.has(e.path) ? [e.lakeSnapshot] : [])))].sort((a, b) => a - b);
-}
 
 /** The versions pruneTrash would remove now, without removing any: older than the retention's days, with the retention's number of newer
  *  versions of their asset, and not in `keep`. */
@@ -319,7 +314,8 @@ export function expiredVersions(stateDir: string, o: { asset?: string; now?: Dat
   const cutoff = (o.now ?? clockNow()).getTime() - TRASH_RETENTION.days * 86_400_000;
   const keep = new Set(o.keep ?? []);
   const byAsset = new Map<string, TrashEntry[]>();
-  for (const e of listTrash(stateDir, o.asset)) byAsset.set(e.asset, [...(byAsset.get(e.asset) ?? []), e]);
+  // A lake's versions are let go by its maintenance, on any machine (safety/lake-trash.ts).
+  for (const e of listTrash(stateDir, o.asset).filter((v) => !isLakeVersion(v))) byAsset.set(e.asset, [...(byAsset.get(e.asset) ?? []), e]);
   const out: TrashEntry[] = [];
   for (const versions of byAsset.values()) {
     // listTrash lists newest first: the first TRASH_RETENTION.versions stay whatever their age.
@@ -331,8 +327,10 @@ export function expiredVersions(stateDir: string, o: { asset?: string; now?: Dat
   return out;
 }
 
-/** Where the next trash file of an asset would go (for a confirmation's impact; the stamp is a guess). */
-export function plannedTrashPath(stateDir: string, asset: string, at: Date = clockNow()): string {
+/** Where the next version of an asset would go (for a confirmation's impact; the stamp is a guess). A lake keeps it itself. */
+export function plannedTrashPath(stateDir: string, asset: string, o: { at?: Date; lake?: boolean } = {}): string {
+  const at = o.at ?? clockNow();
+  if (o.lake) return versionPath(asset, trashStamp(at));
   return join(trashDir(stateDir, asset), `${trashStamp(at)}.duckdb`);
 }
 
@@ -351,8 +349,9 @@ export function deletedByCroft(runs: Pick<RunsDb, "sqlite" | "catalogGet">, asse
 
 /** INTERNAL_ERROR when the trash could not be written: the destructive change must not go ahead. */
 export function trashFailed(asset: string, e: unknown): CroftError {
-  // The rows could not be read for want of a file of the lake (D220): that is what to say, not that the trash failed.
-  if (e instanceof CroftError && e.code === "LAKE_FILE_MISSING") return e;
+  // The rows could not be read for want of a file of the lake (D220), or the lake would not keep the version (D221): that
+  // is what to say, not that the trash failed.
+  if (e instanceof CroftError && (e.code === "LAKE_FILE_MISSING" || e.code === "LAKE_EXPIRY_OPTION")) return e;
   return new CroftError("INTERNAL_ERROR", {
     asset,
     message: `could not move ${asset} to the trash: ${(e as Error)?.message ?? String(e)}`,

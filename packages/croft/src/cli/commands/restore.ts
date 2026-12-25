@@ -21,6 +21,8 @@
 //   before the table was written is stale. A whole-table version croft delete trashed carries the code the
 //   scheduler was allowed to run (delete.ts): restoring it puts that approval back, unless a person ran the asset
 //   since.
+import { fillTrashMirror } from "../../history/lake-mirror.ts";
+import { isLakeVersion } from "../../safety/lake-trash-mirror.ts";
 import { hostname } from "node:os";
 import { CroftError } from "../../core/errors.ts";
 import { formatInstant, parseInstant, zonedParts } from "../../core/time.ts";
@@ -210,10 +212,10 @@ function toImpact(project: Project, i: RestoreImpact, at: Date): HashedImpact {
   const rows = i.kind === "table" ? i.currentRows ?? 0 : i.rows;
   return {
     asset: i.asset, action: restoreAction(i, project.timezone), rows, bytes: i.version.bytes,
-    ...(i.currentRows !== null ? { trashPath: plannedTrashPath(project.paths.stateDir, i.asset, at) } : {}), downstream: i.downstream,
+    ...(i.currentRows !== null ? { trashPath: plannedTrashPath(project.paths.stateDir, i.asset, { at, lake: !!project.config.lake }) } : {}), downstream: i.downstream,
     generation: i.generation,
     // A lake's token travels and the trash does not (D216). Not hashed: it says where, not what was agreed to.
-    ...(project.config.lake ? { trashOn: { host: hostname(), machine: machineId() } } : {}),
+    ...(project.config.lake && !isLakeVersion(i.version) ? { trashOn: { host: hostname(), machine: machineId() } } : {}),
   };
 }
 
@@ -310,7 +312,7 @@ async function restoreOne(ctx: Ctx, asset: string, at: string | undefined): Prom
       shown = impact;
     }
     // The entry of a deleted asset is kept with its trashed version (delete.ts).
-    const prev = getCatalog(s.runs, asset) ?? (versionNote(version.path, "catalog") as CatalogAsset | undefined) ?? null;
+    const prev = getCatalog(s.runs, asset) ?? (versionNote(project.paths.stateDir, version.path, "catalog") as CatalogAsset | undefined) ?? null;
     let impact: RestoreImpact | null = null;
     const { value: r, runId } = await carryOut<RestoreResult>(ctx, s, {
       asset, command, action: "restore", shown,
@@ -343,7 +345,7 @@ async function restoreOne(ctx: Ctx, asset: string, at: string | undefined): Prom
     await refreshCatalog(s, asset, runId, prev);
     // A version croft delete trashed carries the code the scheduler was allowed to run: the table is back, so the
     // scheduler may go on from where it was, unless a person has run the asset since (their approval stands).
-    const approved = r.kind === "table" ? versionNote(version.path, "approvedCodeHash") : undefined;
+    const approved = r.kind === "table" ? versionNote(project.paths.stateDir, version.path, "approvedCodeHash") : undefined;
     if (typeof approved === "string" && s.runs.approvedCode(asset) === null) {
       try {
         s.runs.approveCode(asset, approved);
@@ -369,6 +371,9 @@ async function restoreOne(ctx: Ctx, asset: string, at: string | undefined): Prom
 
 export const restore: CommandImpl<TrashListData | RestoreData> = {
   async run(ctx): Promise<CommandResult<TrashListData | RestoreData>> {
+    // A lake's trash is in the lake (D221): what any machine deleted is listed and restored here.
+    const unread = await fillTrashMirror(ctx.project, () => ctx.env);
+    const answer = (r: CommandResult<TrashListData | RestoreData>) => (unread ? { ...r, problems: [unread, ...r.problems] } : r);
     const at = typeof ctx.values.at === "string" ? ctx.values.at : undefined;
     if (ctx.positionals.length === 0) {
       if (at !== undefined) {
@@ -377,13 +382,13 @@ export const restore: CommandImpl<TrashListData | RestoreData> = {
           fix: { kind: "command", description: "list the trash", command: "croft restore" },
         });
       }
-      return list(ctx);
+      return answer(list(ctx));
     }
     const asset = exactAsset("restore", ctx.positionals[0], USAGE);
     // A croft rename that did not finish names it: the rename finishes first (project/rename.ts, R41-05).
     const renaming = unfinishedRename(ctx.project.paths.stateDir, asset);
     if (renaming) throw renaming;
-    return restoreOne(ctx, asset, at);
+    return answer(await restoreOne(ctx, asset, at));
   },
   human(result, ctx) {
     const d = result.data;
@@ -391,7 +396,7 @@ export const restore: CommandImpl<TrashListData | RestoreData> = {
     const tz = project.timezone;
     if ("versions" in d) {
       if (d.versions.length === 0) return `the trash is empty (it keeps versions ${d.retention.days} days, and the ${d.retention.versions} newest of each table)`;
-      const rows = d.versions.map((v) => [v.asset, listedTime(v, d.versions, tz), formatCount(v.rows), formatBytes(v.bytes),
+      const rows = d.versions.map((v) => [v.asset, listedTime(v, d.versions, tz), formatCount(v.rows), isLakeVersion(v) ? "in the lake" : formatBytes(v.bytes),
         unfinished(v) ? `${v.reason}, not applied: the delete did not finish` : v.reason]);
       return [
         table(["TABLE", "TRASHED", "ROWS", "SIZE", "WHY"], rows, { limit: Number.POSITIVE_INFINITY, maxWidth: 100 }).text,

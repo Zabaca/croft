@@ -111,6 +111,8 @@ export interface RebuildExtra {
   paid?: readonly PaidReader[];
   gone?: readonly GoneFile[];
   allowShrink?: boolean;
+  /** The project's warehouse is a lake, which keeps its own trash. */
+  lake?: boolean;
   /** safety/delete.ts tableGeneration: hashed only, never shown. A token minted before the table was written, rebuilt,
    *  deleted or restored is stale afterwards (R41-11). */
   generation?: string | null;
@@ -125,7 +127,7 @@ export function rebuildImpact(stateDir: string, step: Pick<PlannedStep, "asset" 
   const estimatedRequests = step.kind === "transform" ? extra.estimatedRequests : paid.length ? paid.reduce((n, p) => n + p.rows, 0) : undefined;
   return {
     asset: step.asset, action: [base, ...notes.filter((n): n is string => n !== null)].join("; "), rows,
-    ...(rows > 0 ? { trashPath: plannedTrashPath(stateDir, step.asset) } : {}),
+    ...(rows > 0 ? { trashPath: plannedTrashPath(stateDir, step.asset, { lake: extra.lake === true }) } : {}),
     downstream: [...step.readBy], ...(estimatedRequests !== undefined ? { estimatedRequests } : {}),
     ...(extra.generation !== undefined ? { generation: extra.generation } : {}),
   };
@@ -315,7 +317,7 @@ export class Rebuilds {
       const guard = step.kind === "transform" ? await rebuildGuard(step, i.warehouse, i.signal) : null;
       const paid = facts.readers.map((r) => ({ asset: r, rows }));
       if (rows > 0 || (guard !== null && guard.pending > guard.limit)) {
-        const impact = rebuildImpact(i.stateDir, step, rows, {
+        const impact = rebuildImpact(i.stateDir, step, rows, { lake: i.warehouse.isLake,
           ...(guard ? { estimatedRequests: guard.pending } : {}), paid, gone: facts.gone, ...(ingest && i.allowShrink ? { allowShrink: true } : {}),
           generation: facts.generation,
         });

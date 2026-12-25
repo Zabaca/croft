@@ -367,7 +367,7 @@ function confirmationOf(step: PlannedStep, entry: CatalogAsset | null, c: Confir
       const readers = rows > 0 ? (step.paidReaders ?? []).filter((r) => c.entries.get(r)?.inputsSeen?.[step.asset]?.seenLoadedAt).map((r) => ({ asset: r, rows })) : [];
       const gone = step.kind === "file" ? (entry?.filesGone ?? []).map((path) => ({ path, rows: null })) : [];
       const allowShrink = c.allowShrink && step.kind !== "transform";
-      const impact = rebuildImpact(c.project.paths.stateDir, step, rows, {
+      const impact = rebuildImpact(c.project.paths.stateDir, step, rows, { lake: !!c.project.config.lake,
         ...(paid ? { estimatedRequests: paid.rows } : {}), paid: readers, gone, ...(allowShrink ? { allowShrink: true } : {}),
       });
       return { confirmation: { action: "rebuild", command: rebuildCommand(step.asset, { allowShrink }), impact } };
@@ -377,12 +377,12 @@ function confirmationOf(step: PlannedStep, entry: CatalogAsset | null, c: Confir
   }
   // A key added to an append ingest, or a pin that differs from the stored type (§6): the run counts the stored rows
   // first, and asks (the table to the trash first) only when some would go or change. It asks before anything else.
-  const change = changeConfirmation(step, entry, c.project.paths.stateDir);
+  const change = changeConfirmation(step, entry, c.project.paths.stateDir, !!c.project.config.lake);
   if (change) return { confirmation: change };
   // --allow-shrink names exactly one replace ingest (checkRunFlags); allowShrink: true in its code needs no token.
   if (c.allowShrink && c.selectors[0] === step.asset && (step.kind === "rows" || step.kind === "file") && step.write === "replace"
     && step.spec?.allowShrink !== true && entry && entry.rows > 0) {
-    return { confirmation: { action: "allow_shrink", command: shrinkCommand(step.asset), impact: shrinkImpact(c.project.paths.stateDir, step.asset, entry.rows) } };
+    return { confirmation: { action: "allow_shrink", command: shrinkCommand(step.asset), impact: shrinkImpact(c.project.paths.stateDir, step.asset, entry.rows, !!c.project.config.lake) } };
   }
   if (step.kind === "transform" && step.action === "update" && step.usesHttp === true) {
     const pending = pendingEstimate(step, entry, c);
@@ -408,7 +408,7 @@ function sideOf(step: PlannedStep): BehaviorSide {
  * (the table goes to the trash first) and the run asks only when some would go or change. One question for both,
  * as the run asks one. The impact's action is the run's.
  */
-function changeConfirmation(step: PlannedStep, entry: CatalogAsset | null, stateDir: string): DryRunConfirmation | null {
+function changeConfirmation(step: PlannedStep, entry: CatalogAsset | null, stateDir: string, lake: boolean): DryRunConfirmation | null {
   if ((step.kind !== "rows" && step.kind !== "file") || step.rebuild || !entry) return null;
   const side = sideOf(step);
   const behavior = pendingBehavior(side, entry);
@@ -417,7 +417,7 @@ function changeConfirmation(step: PlannedStep, entry: CatalogAsset | null, state
   if (!convert && pins.length === 0) return null;
   const actions = [...(convert ? [`append ingest gains key ${convert.join(", ")}; duplicates removed in place`] : []),
     ...pins.map((p) => `pin change: ${p.column} ${p.from} → ${p.to}`)];
-  const impact: Impact = { asset: step.asset, action: actions.join("; "), rows: entry.rows, trashPath: plannedTrashPath(stateDir, step.asset), downstream: [...step.readBy] };
+  const impact: Impact = { asset: step.asset, action: actions.join("; "), rows: entry.rows, trashPath: plannedTrashPath(stateDir, step.asset, { lake }), downstream: [...step.readBy] };
   return { action: convert ? "convert_key" : "pin_change", command: changeCommand(step.asset), impact };
 }
 

@@ -147,7 +147,9 @@ describe("ensureState", () => {
     // This croft reads a log at 4, and a file at 3 (as a croft before the log does).
     expect(() => assertFormat({ format_version: "4", bookkeeping: "log" })).not.toThrow();
     expect(() => assertFormat({ format_version: "3" }, before)).not.toThrow();
-    expect(() => assertFormat({ format_version: "5", bookkeeping: "log" })).toThrow(CroftError);
+    // A log at 5 is a lake with its trash in it (D221); 6 is no croft's yet.
+    expect(() => assertFormat({ format_version: "5", bookkeeping: "log" })).not.toThrow();
+    expect(() => assertFormat({ format_version: "6", bookkeeping: "log" })).toThrow(CroftError);
     // Format 4 belongs to the log: a file warehouse at 4 is a newer file format (a croft to come), not read as a log's.
     for (const meta of [{ format_version: "4" }, { format_version: "4", bookkeeping: "file" }, { format_version: "4", croft_version: "9.9.9" }]) {
       const refuse = () => assertFormat(meta);

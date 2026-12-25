@@ -96,7 +96,7 @@ describe("trashTable", () => {
 
   test("stamps and planned paths", () => {
     expect(trashStamp(new Date("2026-09-22T18:40:00.123Z"))).toBe("20260922T184000.123Z");
-    expect(plannedTrashPath("/s", "zones", new Date("2026-09-22T18:40:00Z"))).toBe("/s/trash/zones/20260922T184000.000Z.duckdb");
+    expect(plannedTrashPath("/s", "zones", { at: new Date("2026-09-22T18:40:00Z") })).toBe("/s/trash/zones/20260922T184000.000Z.duckdb");
   });
 
   test("with where, only the matching rows go to the trash (kind rows), with the asset's _croft rows", async () => {

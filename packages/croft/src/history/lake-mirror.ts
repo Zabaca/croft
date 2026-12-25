@@ -31,6 +31,7 @@ import type { DuckWarehouse } from "../db/warehouse.ts";
 import type { ProjectEnv } from "../project/env.ts";
 import type { Project } from "../project/root.ts";
 import { adoptLakeSources, bunEngine } from "../project/source-hash.ts";
+import { mirrorRows } from "../safety/lake-trash-mirror.ts";
 import type { CatalogAsset } from "./catalog.ts";
 import { applyHistory, type LakeHistory, machineClock, readHistory, type Seen, SEEN_SETTING } from "./lake-history.ts";
 import type { Lease } from "../db/lake-lease.ts";
@@ -172,7 +173,13 @@ async function readLake(catalog: Catalog, project: Project, env: () => ProjectEn
       }),
     };
   };
-  const read = { purpose: "read what the lake records" };
+  return onLake(project, env, from, o, body, "read what the lake records", NOTHING);
+}
+
+/** `body` on a connection to the lake of its own (or on `from`); `nothing` for a lake nothing has written. */
+async function onLake<T>(project: Project, env: () => ProjectEnv, from: DuckWarehouse | "read" | "write", o: FillOptions,
+  body: (sql: Sql) => Promise<T>, purpose: string, nothing: T): Promise<T> {
+  const read = { purpose };
   try {
     if (typeof from !== "string") return await from.read(body, read);
     const { DuckWarehouse } = await import("../db/warehouse.ts");
@@ -191,8 +198,31 @@ async function readLake(catalog: Catalog, project: Project, env: () => ProjectEn
     }
   } catch (e) {
     // Nothing has written the lake: it records nothing.
-    if (e instanceof CroftError && e.code === "DB_NOT_FOUND") return NOTHING;
+    if (e instanceof CroftError && e.code === "DB_NOT_FOUND") return nothing;
     throw e;
+  }
+}
+
+/**
+ * The lake's trash into this machine's copy (safety/lake-trash-mirror.ts), for `croft restore`: what any machine deleted is
+ * listed and restored here (D221). Read from the lake every time, this machine's own deletes among them. The warning when
+ * the lake could not be read: the copy is then what was last seen.
+ */
+export async function fillTrashMirror(project: Project, env: () => ProjectEnv): Promise<Problem | null> {
+  if (!project.config.lake) return null;
+  const body = async (sql: Sql) => (await import("../safety/lake-trash.ts")).readLakeTrash(sql);
+  const read = (from: "read" | "write") => onLake(project, env, from, {}, body, "read the lake's trash", []);
+  try {
+    // A machine that only ever writes may have no reader login, or a stale one.
+    const rows = await read("read").catch((e) => {
+      if (e instanceof CroftError) return read("write");
+      throw e;
+    });
+    mirrorRows(project.paths.stateDir, rows);
+    return null;
+  } catch (e) {
+    if (!(e instanceof CroftError)) throw e;
+    return { ...e.problem, severity: "warning", message: `the lake's trash was not read; these are the versions this machine last saw: ${e.problem.message.split("\n")[0]!.slice(0, 300)}` };
   }
 }
 

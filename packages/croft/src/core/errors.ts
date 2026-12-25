@@ -111,6 +111,8 @@ export const CODES = {
   SERVE_UNSAFE_FILESYSTEM: { category: "coordination", severity: "error", exit: 4 },
   QUERY_TOO_MANY_ROWS: { category: "coordination", severity: "error", exit: 2 },
   CONFIRMATION_REQUIRED: { category: "safety", severity: "error", exit: 5 },
+  /** An error where a change needs its undo; croft doctor and croft maintain report it as a warning. */
+  LAKE_EXPIRY_OPTION: { category: "safety", severity: "error", exit: 5 },
   CONFIRMATION_STALE: { category: "safety", severity: "error", exit: 5 },
   REQUIRES_HUMAN: { category: "safety", severity: "error", exit: 5 },
   BUN_TOO_OLD: { category: "environment", severity: "error", exit: 2 },
@@ -172,7 +174,6 @@ export const CODES = {
   READ_COPY_NOT_CLONED: { category: "warning", severity: "warning", exit: 0 },
   SERVER_MODE_OFF_FOR_KEYS: { category: "warning", severity: "warning", exit: 0 },
   LAKE_OTHER_WRITER: { category: "warning", severity: "warning", exit: 0 },
-  LAKE_EXPIRY_OPTION: { category: "warning", severity: "warning", exit: 0 },
   LAKE_HISTORY_UNSENT: { category: "warning", severity: "warning", exit: 0 },
   LAKE_BOOKKEEPING_IN_FILES: { category: "warning", severity: "warning", exit: 0 },
   LAKE_MAINTENANCE_FAILED: { category: "warning", severity: "warning", exit: 0 },

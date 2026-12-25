@@ -687,7 +687,7 @@ export async function settleConfig<R = undefined>(
   const stateDir = canonicalPath(i.project.paths.stateDir);
   const impact: Impact = {
     asset, action: actions.join("; "), rows: (convert?.removed ?? 0) + lossy.reduce((n, c) => n + c.changed, 0),
-    trashPath: plannedTrashPath(stateDir, asset), downstream: [...step.readBy],
+    trashPath: plannedTrashPath(stateDir, asset, { lake: !!i.project.config.lake }), downstream: [...step.readBy],
   };
   const converting = convert !== undefined && convert.removed > 0;
   const init: ProblemInit = converting

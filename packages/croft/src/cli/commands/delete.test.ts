@@ -96,7 +96,7 @@ describe("croft delete <asset>", () => {
     const db = runsDb(p.stateDir);
     try {
       expect(getCatalog(db, "orders")).toBeNull();
-      expect(versionNote(v!.path, "catalog")).toMatchObject({ asset: "orders", behavior: "updates rows by id" });
+      expect(versionNote(p.stateDir, v!.path, "catalog")).toMatchObject({ asset: "orders", behavior: "updates rows by id" });
       const run = db.getRun(r.json.data.result.runId)!;
       expect(run).toMatchObject({ trigger: "confirm", human: true, argv: ["delete", "orders"], status: "succeeded" });
       const step = db.latestStep("orders")!;
@@ -268,7 +268,7 @@ describe("croft delete: the scheduler, readers and tokens (R41-06, R41-11)", () 
       db.finishStep(run.id, "orders", 0, { status: "skipped", reason: "held" });
       expect(deletedByCroft(db, "orders")).toBe(true);
       const [v] = listTrash(p.stateDir, "orders");
-      expect(versionNote(v!.path, "approvedCodeHash")).toBe("hash-1");
+      expect(versionNote(p.stateDir, v!.path, "approvedCodeHash")).toBe("hash-1");
     } finally {
       db.close();
     }

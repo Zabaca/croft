@@ -3,7 +3,8 @@
 Nothing destructive happens without a copy first. Before croft replaces or removes ingested rows, it moves them
 to the trash, .croft/trash/<table>/<time>.duckdb, and only then makes the change. That covers run --allow-shrink,
 run --rebuild, croft delete, croft restore (the table it replaces), lossy pin changes and key conversions. A
-crash between the two steps leaves an extra copy in the trash, never a loss.
+crash between the two steps leaves an extra copy in the trash, never a loss. A lake's trash is in the lake instead, and
+is written in one step with the change (see "In a lake" below).
 
 .croft/ holds the trash and the backups: never delete it, and never run git clean -X in the project.
 
@@ -72,15 +73,6 @@ CONFIRMATION_STALE and changes nothing; run the command again for a new token. A
 and consent is for one action: once one token carries a command out, every other token for the same command is
 spent too, and a token minted before the table was written, rebuilt or restored is stale.
 
-## In a lake
-
-The trash is the same local files, on the machine that deleted or rebuilt. A lake also keeps its own history, a second way back:
-every snapshot of the last 30 days and each table's 5 newest versions can be read as they were (`SELECT ... FROM t AT
-(VERSION => <n>)` in DuckDB; croft docs lake). The lake's maintenance (croft maintain, run by croft itself) expires
-snapshots only outside that promise. A trashed version in a lake records the lake's snapshot it was taken from
-(lakeSnapshot in its sidecar), and that snapshot is kept for as long as the version is in the trash. The maintenance
-also prunes the trash by the same rule, so the lake and the trash let a version go together.
-
 ## Backups before an engine upgrade
 
 When a croft upgrade brings a newer DuckDB, croft copies warehouse.duckdb (and warehouse.duckdb.wal, when there is
@@ -90,10 +82,27 @@ of the warehouse as it was; ask the user before deleting one.
 The trash and these backups live in .croft/, next to the warehouse. A copy of the whole project's data, on another
 disk if you like, is croft backup (croft docs backup).
 
-## After a move into a lake
+## In a lake
 
-The trash does not move when a project moves into a lake (croft docs lake): its versions stay the local files they were,
-and croft restore brings one back into the lake. A version from the file's days has no lake snapshot to pin, so the lake's
-maintenance holds nothing for it and the trash's own 30 days or 5 versions apply. A version whose table has a column a
-lake cannot store (ENUM, UNION, VARINT, BIT, a fixed-size ARRAY) is named in the move's question: restore it on the file
-before the move, or it will not restore into the lake as it is.
+A lake keeps its own trash, so what one machine deleted any machine restores: croft restore lists and brings back the
+same versions everywhere. A version is not a copy. It is written by the destructive change's own transaction, as a note
+of the lake's snapshot just before it, and the lake's maintenance keeps every snapshot a version names. So there is no
+undo without its change and no change without its undo, and nothing is uploaded or copied to make one.
+
+- The same retention: 30 days, and the 5 newest of each table however old, counted over all machines. A renamed table's
+  versions go by its new name.
+- A change is refused (LAKE_EXPIRY_OPTION) while another tool's age-based expiry is set on the lake: a CHECKPOINT by
+  anyone would take what the undo is made from.
+- The first such version marks the lake, and a croft older than 0.7.0 then refuses to open it (DB_NEWER_FORMAT): it
+  would expire what the trash keeps. That includes apps that read the lake with @zabaca/croft/read. Upgrade every
+  machine and every reader before the first delete, rebuild or shrink on a shared lake.
+- Trash files a machine still has from before (a file warehouse moved into a lake, or an earlier croft) are moved into
+  the lake by that machine's next maintenance pass: each is read back from the lake before its file is removed, and it
+  is kept at least 30 days from then. A file the lake cannot take (a column it cannot store, ENUM, UNION, VARINT, BIT
+  or a fixed-size ARRAY) stays where it is, and croft move-to-lake names those in its question: restore such a version
+  on the file before the move, or it will not restore into the lake as it is.
+- Going back to an older croft: it cannot open a marked lake at all. To return, restore the lake's catalog from a backup
+  made before the upgrade (croft docs backup); the versions made since are lost with everything else written since.
+
+A lake's snapshots are also a second way back: every snapshot of the last 30 days and each table's 5 newest versions can
+be read as they were (`SELECT ... FROM t AT (VERSION => <n>)` in DuckDB; croft docs lake).

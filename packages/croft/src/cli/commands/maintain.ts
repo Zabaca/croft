@@ -134,12 +134,13 @@ function expiryProblems(plan: MaintenancePlan | null): Problem[] {
 }
 
 export function expiryOptionProblem(options: readonly { name: string; value: string }[]): Problem {
-  return problem("LAKE_EXPIRY_OPTION", {
+  // A warning here: nothing was asked that needs the undo (safety/lake-trash.ts refuses a change that does).
+  return { ...problem("LAKE_EXPIRY_OPTION", {
     message: `the lake has an age-based expiry set by another tool (${options.map((o) => `${o.name} = ${o.value}`).join(", ")}): a CHECKPOINT by anyone would expire versions the trash promises to keep`,
     hint: "croft never runs CHECKPOINT and its maintenance expires by an explicit list, so croft keeps its promise; ask the user whether the setting can be removed, and tell whoever runs other tools on this lake never to run CHECKPOINT on it (croft docs LAKE_EXPIRY_OPTION)",
     fix: { kind: "manual", description: "ask the user: remove the lake's expire_older_than option, and keep CHECKPOINT away from the lake", requiresHuman: true },
     details: { options: options.map((o) => ({ name: o.name, value: o.value })) },
-  });
+  }), severity: "warning" };
 }
 
 // ---- Files that are not the lake's own ---------------------------------------------------------------------------

@@ -37,6 +37,8 @@ import { didYouMean } from "../project/suggest.ts";
 import { finiteJson, volatileUses, walk } from "../sql/ast.ts";
 import { isoMicros, tableStats } from "./guards.ts";
 import { checkOutOfBand } from "./out-of-band.ts";
+import { keepVersion, whereClause } from "./lake-trash.ts";
+import { isLakeVersion } from "./lake-trash-mirror.ts";
 import { markApplied, trashFailed, trashTable, type TrashEntry, withTrashFile } from "./trash.ts";
 
 export interface DeleteImpact {
@@ -68,6 +70,8 @@ export interface DeleteResult extends DeleteImpact {
  *  --where that puts another number in the trash is refused (CONFIRMATION_STALE) before anything is deleted.
  *  `afterTrash` runs between the two commits (tests: what another writer could do meanwhile). */
 export interface DeleteOptions {
+  /** What a later restore needs beside the rows (the asset's catalog entry), kept with a lake's version. */
+  note?: Record<string, unknown>;
   runId?: string; now?: Date; signal?: AbortSignal; fault?: string; expectRows?: number; afterTrash?: () => Promise<void>;
   /** A whole table: its generation in the impact the person said yes to (tableGeneration). */
   expectGeneration?: string | null;
@@ -81,12 +85,17 @@ const counted = (n: number) => `${n.toLocaleString("en-US")} row${n === 1 ? "" :
  * CONFIRMATION_STALE, and the transaction changes nothing. `again`: the command that counts it anew.
  */
 export async function assertUnchanged(sql: Sql, asset: string,
-  was: { rows: number; generation: string | null; trash: { path: string; rows: number } | null }, again: string): Promise<void> {
+  was: { rows: number; generation: string | null; trash: TrashEntry | null }, again: string): Promise<void> {
   const there = (await readTableSchema(sql, asset)) !== null;
   const rows = there ? Number((await sql.all<{ n: number | bigint }>(`SELECT count(*) AS n FROM main.${quoteIdent(asset)}`))[0]!.n) : 0;
   const kept = was.trash?.rows ?? was.rows;
-  if (rows === was.rows && kept === was.rows && (!there || (await tableGeneration(sql, asset)) === was.generation)) return;
-  const trashPath = was.trash?.path;
+  if (rows === was.rows && kept === was.rows && (!there || (await tableGeneration(sql, asset)) === was.generation)) {
+    // Every change that takes rows away asks this in its own transaction: a lake's version is written there.
+    await keepVersion(sql, was.trash);
+    return;
+  }
+  // A lake's version is written with the change (keepVersion), so a change refused has left none.
+  const trashPath = was.trash && !isLakeVersion(was.trash) ? was.trash.path : undefined;
   throw new CroftError("CONFIRMATION_STALE", {
     asset,
     message: kept !== was.rows ? `${asset} had ${counted(kept)} when they went to the trash, not the ${was.rows} that were counted; nothing was deleted or replaced`
@@ -272,7 +281,7 @@ async function toTrash(warehouse: DuckWarehouse, asset: string, reason: string, 
   try {
     trashed = await trashTable(warehouse, asset, reason, {
       ...(o.runId ? { runId: o.runId } : {}), ...(o.now ? { now: o.now } : {}), ...(o.signal ? { signal: o.signal } : {}),
-      ...(where !== undefined ? { where, pending: true } : {}),
+      ...(where !== undefined ? { where, pending: true } : {}), ...(o.note ? { note: o.note } : {}),
     });
   } catch (e) {
     if (e instanceof CroftError && ["DB_BUSY", "DB_HELD_BY_OTHER_PROGRAM", "INTERRUPTED", "LAKE_LEASE_LOST"].includes(e.code)) throw e;
@@ -354,6 +363,39 @@ async function deleteTrashedRows(sql: Sql, asset: string, alias: string, where: 
   return { deleted: Number(res?.Count ?? 0), inTrash };
 }
 
+/** A lake's delete --where: one transaction keeps the version and deletes, so there is nothing to match row by row. */
+async function deleteWhereInLake(warehouse: DuckWarehouse, asset: string, impact: DeleteImpact, trashed: TrashEntry, where: string, at: Date,
+  o: DeleteOptions): Promise<DeleteResult> {
+  const done = await warehouse.write(`delete rows of ${asset}`, async (tx) => {
+    if (!(await readTableSchema(tx, asset))) throw await unknownTable(tx, asset);
+    const oob = await checkOutOfBand(tx, asset);
+    const stamp = await replacedStamp(tx, asset, at);
+    const matched = await countWhere(tx, asset, where);
+    if (matched !== trashed.rows) {
+      throw new CroftError("CONFIRMATION_STALE", {
+        asset,
+        message: `--where matches ${matched} rows of ${asset} now, not the ${trashed.rows} that were counted; nothing was deleted`,
+        hint: `the table changed meanwhile; run croft delete ${asset} --where again to see the rows it would delete now, and show the user the new impact`,
+        effect: "nothing was deleted",
+        fix: { kind: "manual", description: "run the delete again and show the user the new impact" },
+        details: { asset, where, counted: trashed.rows, matched },
+      });
+    }
+    await keepVersion(tx, trashed);
+    await tx.exec(`DELETE FROM main.${quoteIdent(asset)}${whereClause(where)}`);
+    const stats = await tableStats(tx, asset);
+    if (await hasState(tx)) {
+      await (await bookkeepingOf(tx)).update(
+        "assets", { row_count: "$2", max_loaded_at: "$3::TIMESTAMPTZ", last_replaced_at: "$4::TIMESTAMPTZ", updated_at: "$5::TIMESTAMPTZ" }, "name = $1",
+        [asset, stats.rowCount, stats.maxLoadedAtUs === null ? null : isoMicros(stats.maxLoadedAtUs), isoMicros(stamp), at.toISOString()],
+      );
+    }
+    return { rowsAfter: stats.rowCount, problems: oob ? [oob.problem] : [] };
+  }, { runId: o.runId ?? "delete", asset, ...(o.signal ? { signal: o.signal } : {}) });
+  const { applied: _pending, ...version } = trashed;
+  return { ...impact, where, rows: trashed.rows, rowsAfter: done.rowsAfter, trashed: version, problems: done.problems };
+}
+
 /** Move the rows matching `where` to the trash, then delete exactly those rows. The caller has confirmed. */
 export async function deleteWhere(warehouse: DuckWarehouse, asset: string, where: string, o: DeleteOptions = {}): Promise<DeleteResult> {
   const impact = await deleteImpact(warehouse, asset, where);
@@ -369,6 +411,7 @@ export async function deleteWhere(warehouse: DuckWarehouse, asset: string, where
   }
   await o.afterTrash?.();
   const at = o.now ?? clockNow();
+  if (warehouse.isLake) return deleteWhereInLake(warehouse, asset, impact, trashed, text, at, o);
   const done = await warehouse.write(`delete rows of ${asset}`, (sql) => withTrashFile(sql, trashed.path, async (alias) => {
     await sql.exec("BEGIN TRANSACTION");
     try {

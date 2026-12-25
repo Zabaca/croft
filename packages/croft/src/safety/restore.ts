@@ -32,6 +32,8 @@ import { LAST_GOOD_KEY, parseMark, restoreLastGood } from "../run/last-good.ts";
 import { assertUnchanged, downstreamOf, replacedStamp, tableGeneration } from "./delete.ts";
 import { isoMicros, tableStats } from "./guards.ts";
 import { checkOutOfBand } from "./out-of-band.ts";
+import { keepVersion, viewVersion } from "./lake-trash.ts";
+import { isLakeVersion } from "./lake-trash-mirror.ts";
 import { listTrash, trashFailed, trashTable, type TrashEntry, type TrashKind, withTrashFile } from "./trash.ts";
 
 /** The trash, newest first, for one asset or all. */
@@ -95,6 +97,17 @@ function versionGone(v: TrashEntry): CroftError {
 
 /** Run `fn` with the version's file ATTACHed read-only under a fresh alias, and DETACH it after. */
 async function withVersion<T>(sql: Sql, v: TrashEntry, fn: (alias: string) => Promise<T>): Promise<T> {
+  if (isLakeVersion(v)) {
+    // The lake's version as views in a database of its own, laid out as a trash file is, so that one code restores both.
+    const alias = `croft_version_${crypto.randomUUID().slice(0, 8)}`;
+    await sql.exec(`ATTACH ':memory:' AS ${alias}`);
+    try {
+      if (!(await viewVersion(sql, v, alias))) throw versionGone(v);
+      return await fn(alias);
+    } finally {
+      await sql.exec(`DETACH ${alias}`).catch(() => {});
+    }
+  }
   if (!existsSync(v.path)) throw versionGone(v);
   let attached = false;
   try {
@@ -116,8 +129,9 @@ async function withVersion<T>(sql: Sql, v: TrashEntry, fn: (alias: string) => Pr
 }
 
 async function hasTable(sql: Sql, database: string, schema: string, table: string): Promise<boolean> {
+  // A lake's version is views (lake-trash.ts viewVersion), a trash file's is tables.
   const [r] = await sql.all<{ n: number | bigint }>(
-    `SELECT count(*) AS n FROM duckdb_tables() WHERE database_name = $1 AND schema_name = $2 AND table_name = $3`, [database, schema, table]);
+    `SELECT count(*) AS n FROM duckdb_columns() WHERE database_name = $1 AND schema_name = $2 AND table_name = $3`, [database, schema, table]);
   return Number(r?.n ?? 0) > 0;
 }
 
@@ -267,7 +281,7 @@ function notAsAgreed(asset: string, why: string, trashed: TrashEntry | null): Cr
     asset,
     message: `${why}; nothing was deleted or replaced`,
     hint: `the table changed meanwhile; run croft restore ${asset} again to see the impact now, and ask the user again`,
-    effect: `nothing was deleted or replaced${trashed ? `; an extra copy of the table is in the trash (${trashed.path})` : ""}`,
+    effect: `nothing was deleted or replaced${trashed && !isLakeVersion(trashed) ? `; an extra copy of the table is in the trash (${trashed.path})` : ""}`,
     fix: { kind: "manual", description: "run the restore again and show the user the new impact" },
     details: { asset, ...(trashed ? { trashPath: trashed.path } : {}) },
   });
@@ -297,6 +311,8 @@ export async function restoreVersion(warehouse: DuckWarehouse, version: TrashEnt
     await sql.exec("BEGIN TRANSACTION");
     try {
       await ensureState(sql);
+      // Rows put back into the table: its version is written here; a whole table's is written by assertUnchanged.
+      if (impact.kind === "rows") await keepVersion(sql, trashed);
       const bk = await bookkeepingOf(sql);
       const stamp = await replacedStamp(sql, asset, at, alias);
       const src = `${quoteIdent(alias)}.main.${quoteIdent(asset)}`;

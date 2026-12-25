@@ -263,15 +263,13 @@ describe("croft maintain", () => {
     const auto = (await exec(["maintain", "--dry-run"])).json.data.auto;
     expect(auto.lastOkAt).not.toBeNull();
     expect(auto.lastPass).toMatchObject({ ok: true });
-    // A trashed version in a lake notes the lake's snapshot it was taken from, and the plan names it.
+    // A trashed version in a lake is a record of the lake's snapshot before the delete, and the plan keeps it.
     const asked = await exec(["delete", "orders"]);
     expect(asked.exit).toBe(5);
     expect((await exec(["confirm", asked.json.confirmation.token])).exit).toBe(0);
-    const trashDir = join(l.p.stateDir, "trash", "orders");
-    const sidecar = JSON.parse(await Bun.file(join(trashDir, (await Array.fromAsync(new Bun.Glob("*.json").scan(trashDir)))[0]!)).text());
-    expect(sidecar.lakeSnapshot).toEqual(expect.any(Number));
+    expect(existsSync(join(l.p.stateDir, "trash", "orders"))).toBe(false);
     const plan = (await exec(["maintain", "--dry-run"])).json.data.plan;
-    expect(plan.pins).toEqual([sidecar.lakeSnapshot]);
+    expect(plan.pins).toEqual([expect.any(Number)]);
   }, 240_000);
 
   maybe("an age-based expiry set by another tool is a warning in doctor and in the plan, and changes nothing croft's pass does (acceptance 3)", async () => {

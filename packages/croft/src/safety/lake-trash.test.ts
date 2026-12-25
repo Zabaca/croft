@@ -1,0 +1,259 @@
+// The trash of a lake (D221), through the commands a person runs.
+import { afterAll, beforeAll, describe, expect, test } from "bun:test";
+import { cpSync, existsSync, mkdirSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+import { lakeProject, type LakeProject, ORDERS_SQL } from "../cli/commands/lake-project-testkit.ts";
+import { cli, makeProject } from "../cli/commands/inspect-testkit.ts";
+import { lakeOption } from "../db/lake.ts";
+import { type LakeRig, lakeRigReady, sqliteLakeClock, startLakeRig } from "../db/lake-testkit.ts";
+import { deleteTable } from "./delete.ts";
+import { expiredRows } from "./lake-trash.ts";
+import type { LakeTrashRow } from "./lake-trash-mirror.ts";
+import { closeAllWarehouses, openWarehouse } from "../db/warehouse.ts";
+import { ProjectEnv } from "../project/env.ts";
+import type { Sql } from "../core/types.ts";
+
+const ready = lakeRigReady();
+const maybe = test.skipIf(!ready.ready);
+const DAY = 86_400_000;
+
+let rig: LakeRig;
+beforeAll(async () => {
+  if (ready.ready) rig = await startLakeRig();
+});
+afterAll(async () => {
+  await closeAllWarehouses();
+  await rig?.stop();
+});
+
+async function exec(l: LakeProject, args: string[]) {
+  const r = await cli([...args, "--json"], { cwd: l.p.root, env: l.env });
+  await closeAllWarehouses();
+  return r;
+}
+
+/** A command that asks for a confirmation, confirmed. */
+async function agreed(l: LakeProject, args: string[]) {
+  const asked = await exec(l, args);
+  expect(asked.exit, asked.stdout).toBe(5);
+  const done = await exec(l, ["confirm", asked.json.confirmation.token]);
+  expect(done.exit, done.stdout).toBe(0);
+  return done;
+}
+
+/** Look or write in the project's lake as croft's writer. */
+async function lake<T>(l: LakeProject, fn: (sql: Sql) => Promise<T>): Promise<T> {
+  const w = openWarehouse({
+    path: l.project.paths.database, mode: "read_write", timezone: l.project.timezone, root: l.p.root, stateDir: l.p.stateDir,
+    ...lakeOption(l.project, ProjectEnv.load(l.p.root, l.env)), isTTY: false, register: false,
+  });
+  try {
+    return await w.write("test", fn, { runId: "test" });
+  } finally {
+    await w.close();
+  }
+}
+
+const rows = (l: LakeProject, query = "SELECT id, k, note FROM main.orders ORDER BY id") =>
+  lake(l, async (sql) => (await sql.all<Record<string, unknown>>(query)).map((r) => Object.values(r).map(String).join("|")));
+
+/** Forty days pass, with newer writes than the trash's versions and a maintenance pass after them: only what is pinned stays. */
+async function aged(l: LakeProject, writes: (sql: Sql, n: number) => Promise<void>): Promise<void> {
+  const clock = sqliteLakeClock(join(l.p.root, "lake", "catalog.sqlite"));
+  for (let n = 0; n < 7; n++) await lake(l, (sql) => writes(sql, n));
+  await clock.mark(new Date(Date.now() - 40 * DAY));
+  await lake(l, (sql) => sql.exec("CREATE OR REPLACE TABLE main.later AS SELECT 1 AS x"));
+  const pass = await exec(l, ["maintain"]);
+  expect(pass.exit, pass.stdout).toBe(0);
+  expect(pass.json.data.report.plan.expired).toBeGreaterThan(0);
+}
+
+const localFiles = (l: LakeProject) => {
+  const dir = join(l.p.stateDir, "trash", "orders");
+  return existsSync(dir) ? readdirSync(dir) : [];
+};
+
+describe("the trash of a lake", () => {
+  maybe("a deleted table has no file on the machine, stays restorable past a maintenance pass, and comes back whole", async () => {
+    const l = await lakeProject("local", { extensionDir: ready.dir });
+    const before = await rows(l);
+    const state = await rows(l, "SELECT name, row_count, key_columns FROM _croft.assets");
+    await agreed(l, ["delete", "orders"]);
+    expect(localFiles(l)).toEqual([]);
+    const listed = (await exec(l, ["restore"])).json.data.versions;
+    expect(listed).toEqual([expect.objectContaining({ asset: "orders", rows: 20, kind: "table" })]);
+    await aged(l, (sql, n) => sql.exec(`CREATE OR REPLACE TABLE main.other AS SELECT ${n} AS x`));
+    await agreed(l, ["restore", "orders"]);
+    expect(await rows(l)).toEqual(before);
+    expect(await rows(l, "SELECT name, row_count, key_columns FROM _croft.assets")).toEqual(state);
+  }, 240_000);
+
+  maybe("the rows of a delete --where come back, and only they, after later writes and a pass", async () => {
+    const l = await lakeProject("local", { extensionDir: ready.dir });
+    const before = await rows(l);
+    await agreed(l, ["delete", "orders", "--where", "k = 3"]);
+    expect((await rows(l)).length).toBe(before.length - 3);
+    await aged(l, (sql, n) => sql.exec(`INSERT INTO main.orders (id, k, note) VALUES (${100 + n}, 0, 'late')`));
+    await agreed(l, ["restore", "orders"]);
+    const now = await rows(l);
+    expect(now.filter((r) => !r.endsWith("|late"))).toEqual(before);
+    expect(now.length).toBe(before.length + 7);
+  }, 240_000);
+
+  maybe("the first version stamps the lake's format, so a croft that cannot see the pins does not open it", async () => {
+    const l = await lakeProject("local", { extensionDir: ready.dir });
+    const stamp = () => rows(l, "SELECT comment FROM duckdb_tables() WHERE database_name = current_database() AND schema_name = '_croft' AND table_name = 'meta'");
+    expect(await stamp()).toEqual(["croft format 4"]);
+    await agreed(l, ["delete", "orders"]);
+    expect(await stamp()).toEqual(["croft format 5"]);
+    // A later run records its state without taking the stamp back.
+    const run = await exec(l, ["run", "orders", "--foreground"]);
+    expect(run.exit, run.stdout).toBe(0);
+    expect(await stamp()).toEqual(["croft format 5"]);
+  }, 240_000);
+
+  maybe("an age-based expiry set by another tool stops the delete: its CHECKPOINT would take the undo", async () => {
+    const l = await lakeProject("local", { extensionDir: ready.dir });
+    const asked = await exec(l, ["delete", "orders"]);
+    await sqliteLakeClock(join(l.p.root, "lake", "catalog.sqlite")).setOption("expire_older_than", "2 days");
+    const done = await exec(l, ["confirm", asked.json.confirmation.token]);
+    expect(done.exit, done.stdout).toBe(5);
+    expect(done.json.problems.map((p: { code: string; severity: string }) => `${p.code} ${p.severity}`)).toContain("LAKE_EXPIRY_OPTION error");
+    expect((await rows(l)).length).toBe(20);
+  }, 240_000);
+
+  maybe("a confirmed shrink and a rebuild keep the table they replaced, and a restore keeps the one it replaces", async () => {
+    const big = (n: number) => `id,v\n${Array.from({ length: n }, (_, i) => `${i},${i}`).join("\n")}\n`;
+    const l = await lakeProject("postgres", {
+      extensionDir: ready.dir, rig, lake: await rig.lake(), build: ["orders", "big"],
+      files: { "files/big.csv": big(100), "assets/big.ts": `import { ingest } from "@zabaca/croft";\nexport default ingest({ file: "files/big.csv", key: "id" });\n` },
+    });
+    writeFileSync(join(l.p.root, "files/big.csv"), big(3));
+    await agreed(l, ["run", "big", "--allow-shrink", "--foreground"]);
+    expect(await rows(l, "SELECT count(*) FROM main.big")).toEqual(["3"]);
+    await agreed(l, ["restore", "big"]);
+    expect(await rows(l, "SELECT count(*) FROM main.big")).toEqual(["100"]);
+    // The file holds 100 rows again, so the refetch passes the shrink guard.
+    writeFileSync(join(l.p.root, "files/big.csv"), big(100));
+    await agreed(l, ["run", "big", "--rebuild", "--foreground"]);
+    const listed = (await exec(l, ["restore"])).json.data.versions as { asset: string; rows: number }[];
+    // The shrink kept the 100, the restore the 3 it replaced, the rebuild the 100 it started over from.
+    expect(listed.map((v) => `${v.asset} ${v.rows}`).sort()).toEqual(["big 100", "big 100", "big 3"]);
+    expect(localFiles(l)).toEqual([]);
+  }, 240_000);
+
+  maybe("a delete that does not go ahead leaves no version: the record and the delete are one transaction", async () => {
+    const l = await lakeProject("local", { extensionDir: ready.dir });
+    const w = openWarehouse({
+      path: l.project.paths.database, mode: "read_write", timezone: l.project.timezone, root: l.p.root, stateDir: l.p.stateDir,
+      ...lakeOption(l.project, ProjectEnv.load(l.p.root, l.env)), isTTY: false, register: false,
+    });
+    try {
+      expect((await deleteTable(w, "orders", { expectRows: 5 }).catch((e) => e)).code).toBe("CONFIRMATION_STALE");
+    } finally {
+      await w.close();
+    }
+    expect((await rows(l)).length).toBe(20);
+    expect(await rows(l, "SELECT count(*) FROM duckdb_tables() WHERE database_name = current_database() AND schema_name = '_croft' AND table_name = 'trash'")).toEqual(["0"]);
+  }, 240_000);
+
+  maybe("what one machine deleted, another lists and restores", async () => {
+    const shared = await rig.lake();
+    const a = await lakeProject("postgres", { extensionDir: ready.dir, rig, lake: shared });
+    const b = await lakeProject("postgres", { extensionDir: ready.dir, rig, lake: shared, build: [] });
+    const before = await rows(a);
+    await agreed(a, ["delete", "orders", "--where", "id < 4"]);
+    const listed = (await exec(b, ["restore"])).json.data.versions;
+    expect(listed).toEqual([expect.objectContaining({ asset: "orders", rows: 4, kind: "rows" })]);
+    await agreed(b, ["restore", "orders"]);
+    expect(await rows(a)).toEqual(before);
+  }, 240_000);
+
+  test("retention: 30 days, and the 5 newest of a table; an imported version's days count from the import", () => {
+    const now = new Date("2026-12-24T00:00:00Z");
+    const row = (id: string, asset: string, daysAgo: number, addedDaysAgo = daysAgo): LakeTrashRow => ({
+      id, asset, source: asset, trashed_at: new Date(now.getTime() - daysAgo * DAY).toISOString(), added_at: new Date(now.getTime() - addedDaysAgo * DAY).toISOString(),
+      reason: "delete", run_id: null, kind: "table", where_sql: null, rows: 1, version: 1, tag: null, kept: null, applied: true, croft_version: "0.7.0", host: "h", note: null,
+    });
+    const five = [1, 40, 41, 42, 43].map((d) => row(`d${d}`, "a", d));
+    expect(expiredRows(five, now).map((r) => r.id)).toEqual([]);
+    expect(expiredRows([...five, row("d45", "a", 45)], now).map((r) => r.id)).toEqual(["d45"]);
+    expect(expiredRows([...five, row("old-import", "a", 90, 2)], now).map((r) => r.id)).toEqual([]);
+    expect(expiredRows([...five, row("other", "b", 90)], now).map((r) => r.id)).toEqual([]);
+  });
+
+  maybe("a pin that changes stored values keeps the table as it was, types and all", async () => {
+    const asset = (pin: string, yielded: string) => `import { ingest } from "@zabaca/croft";
+export default ingest({ key: "id", incremental: "id",${pin} async *rows() { yield [${yielded}]; } });
+`;
+    const first = `{ id: 1, v: "007" }, { id: 2, v: "010" }`;
+    const l = await lakeProject("postgres", { extensionDir: ready.dir, rig, lake: await rig.lake(), build: ["n"], files: { "assets/n.ts": asset("", first) } });
+    writeFileSync(join(l.p.root, "assets/n.ts"), asset(` columns: { v: "BIGINT" },`, `{ id: 3, v: "3" }`));
+    // In a process of its own: this one has the old code of the asset imported.
+    await agreed(l, ["run", "n"]);
+    const typeOf = "SELECT data_type FROM duckdb_columns() WHERE database_name = current_database() AND table_name = 'n' AND column_name = 'v'";
+    expect(await rows(l, typeOf)).toEqual(["BIGINT"]);
+    await agreed(l, ["restore", "n"]);
+    expect(await rows(l, typeOf)).toEqual(["VARCHAR"]);
+    expect(await rows(l, "SELECT id, v FROM main.n ORDER BY id")).toEqual(["1|007", "2|010"]);
+  }, 240_000);
+
+  maybe("a machine's old trash files go into the lake with the next pass, once, and are removed only when the lake has them", async () => {
+    // A trash file as a file warehouse writes it.
+    const file = makeProject({ files: { "assets/orders.sql": ORDERS_SQL } });
+    const inFile = { p: file, env: {} } as unknown as LakeProject;
+    expect((await exec(inFile, ["run", "orders", "--foreground"])).exit).toBe(0);
+    await agreed(inFile, ["delete", "orders"]);
+    const l = await lakeProject("local", { extensionDir: ready.dir });
+    const before = await rows(l, "SELECT id, k, note FROM main.orders ORDER BY id");
+    const dir = join(l.p.stateDir, "trash", "orders");
+    const copy = () => cpSync(join(file.stateDir, "trash", "orders"), dir, { recursive: true });
+    mkdirSync(dir, { recursive: true });
+    copy();
+    writeFileSync(join(dir, "20260101T000000.000Z.duckdb"), "not a database");
+    await lake(l, (sql) => sql.exec("DELETE FROM main.orders WHERE id > 1"));
+    const pass = async () => {
+      const r = await exec(l, ["maintain"]);
+      expect(r.exit, r.stdout).toBe(0);
+    };
+    await pass();
+    expect(localFiles(l)).toEqual(["20260101T000000.000Z.duckdb"]);
+    // As if the pass had been cut off after the lake took the version and before the file was removed.
+    copy();
+    await pass();
+    expect(localFiles(l)).toEqual(["20260101T000000.000Z.duckdb"]);
+    expect(await rows(l, "SELECT count(*) FROM _croft.trash")).toEqual(["1"]);
+    // Tables of its own: nothing is pinned, so an older croft still reads the lake.
+    expect(await rows(l, "SELECT comment FROM duckdb_tables() WHERE database_name = current_database() AND schema_name = '_croft' AND table_name = 'meta'")).toEqual(["croft format 4"]);
+    const listed = (await exec(l, ["restore"])).json.data.versions as { path: string; rows: number }[];
+    expect(listed.filter((v) => v.path.startsWith("lake:"))).toEqual([expect.objectContaining({ rows: 20 })]);
+    const imported = listed.find((v) => v.path.startsWith("lake:"))! as unknown as { trashedAt: string };
+    await agreed(l, ["restore", "orders", "--at", imported.trashedAt]);
+    expect(await rows(l)).toEqual(before);
+  }, 240_000);
+
+  maybe("a renamed table's versions follow it: the rows deleted under its old name go back into it", async () => {
+    const l = await lakeProject("local", { extensionDir: ready.dir });
+    const before = await rows(l);
+    await agreed(l, ["delete", "orders", "--where", "k = 3"]);
+    const renamed = await exec(l, ["rename", "orders", "sales"]);
+    expect(renamed.exit, renamed.stdout).toBe(0);
+    const listed = (await exec(l, ["restore"])).json.data.versions as { asset: string }[];
+    expect(listed.map((v) => v.asset)).toEqual(["sales"]);
+    await agreed(l, ["restore", "sales"]);
+    expect(await rows(l, "SELECT id, k, note FROM main.sales ORDER BY id")).toEqual(before);
+  }, 240_000);
+
+  maybe("a deleted table's versions are kept apart from those of a table renamed onto its name", async () => {
+    const l = await lakeProject("local", { extensionDir: ready.dir, build: ["orders", "old"], files: { "assets/old.sql": "-- description: old\n-- key: id\nSELECT 1 AS id\n" } });
+    await agreed(l, ["delete", "old"]);
+    rmSync(join(l.p.root, "assets/old.sql"));
+    expect((await exec(l, ["rename", "orders", "old"])).exit).toBe(0);
+    const listed = (await exec(l, ["restore"])).json.data.versions as { asset: string; rows: number }[];
+    expect(listed.map((v) => `${v.asset} ${v.rows}`)).toEqual(["old_earlier 1"]);
+    await agreed(l, ["restore", "old_earlier"]);
+    expect(await rows(l, "SELECT id FROM main.old_earlier")).toEqual(["1"]);
+    expect((await rows(l, "SELECT count(*) FROM main.old"))).toEqual(["20"]);
+    expect(await rows(l, "SELECT name FROM _croft.assets ORDER BY name")).toEqual(["old", "old_earlier"]);
+  }, 240_000);
+});

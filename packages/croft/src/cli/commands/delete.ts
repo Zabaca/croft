@@ -402,7 +402,7 @@ function deleteAction(where: string | null): string {
 
 function toImpact(project: Project, i: DeleteImpact, at: Date): HashedImpact {
   return {
-    asset: i.asset, action: deleteAction(i.where), rows: i.rows, trashPath: plannedTrashPath(project.paths.stateDir, i.asset, at), downstream: i.downstream,
+    asset: i.asset, action: deleteAction(i.where), rows: i.rows, trashPath: plannedTrashPath(project.paths.stateDir, i.asset, { at, lake: !!project.config.lake }), downstream: i.downstream,
     generation: i.generation,
   };
 }
@@ -539,7 +539,9 @@ export const del: CommandImpl<DeleteData> = {
           approved = s.runs.approvedCode(asset);
           if (approved !== null) s.runs.putScheduleState(asset, { approvedCodeHash: null });
           try {
-            return await deleteTable(s.warehouse, asset, o);
+            // A lake writes these with the version, in the delete's own transaction.
+            const note = { ...(prev ? { catalog: prev } : {}), ...(approved !== null ? { approvedCodeHash: approved } : {}) };
+            return await deleteTable(s.warehouse, asset, { ...o, note });
           } catch (e) {
             if (approved !== null) s.runs.putScheduleState(asset, { approvedCodeHash: approved });
             throw e;
