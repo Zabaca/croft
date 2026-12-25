@@ -145,6 +145,14 @@ const WAYS: Record<string, { files: Record<string, string>; links?: Record<strin
     files: { "package.json": manifest({ "#t": "./lib/t.ts" }), "lib/t.ts": "export const t = 1; // one", "assets/a.ts": asset(`import t from "#t" with { type: "text" };`, "t") },
     edits: { "a comment in it": { "lib/t.ts": "export const t = 1; // two" } },
   },
+  "files that start with #!, the asset's too": {
+    files: {
+      "package.json": manifest({ "#x": "./lib/x.ts" }),
+      "lib/x.ts": `#!/usr/bin/env bun\nimport { y } from "./y.ts";\nexport const x = y;`, "lib/y.ts": `#!/usr/bin/env bun\nexport const y = 1;`,
+      "assets/a.ts": `#!/usr/bin/env bun\n${one("#x")}`,
+    },
+    edits: { "what the first imports": { "lib/y.ts": `#!/usr/bin/env bun\nexport const y = 2;` } },
+  },
   "a tsconfig that starts with a byte-order mark": {
     files: { "tsconfig.json": `\uFEFF{ "compilerOptions": { "baseUrl": "." } }`, "lib/x.ts": x(1), "assets/a.ts": one("lib/x") },
     edits: { "the file": { "lib/x.ts": x(2) } },
@@ -279,11 +287,11 @@ describe.concurrent("the code hash follows the project's own code", () => {
     const root = join(outer, "app");
     const cache = folder();
     // A file outside the project folder, and one only an own import reaches: neither's packages are looked up.
-    write(outer, { "shared/s.ts": `import a from "is-glob";\nexport const s = () => a;` });
+    write(outer, { "shared/s.ts": `import a from "is-glob";\nexport const s = () => a;`, "app/is-gone/package.json": `{ "main": "nope.js" }` });
     write(root, {
       "package.json": manifest({ "#dep": "left-pad", "#any/*": "*" }, { exports: { "./*": "./lib/*.ts" } }),
       "tsconfig.json": `{ "compilerOptions": { "baseUrl": "." } }`, "lib/x.ts": x(1), "lib/own.ts": `import p from "is-plain-object";\nexport const own = () => p;`,
-      "assets/a.ts": asset(`import a from "is-odd";\nimport b from "#dep";\nimport c from "#any/is-even";\nimport { s } from "../../shared/s.ts";\nimport { own } from "lib/own";\nconst d = () => require("is-number");`, "[a, b, c, d, s, own]"),
+      "assets/a.ts": asset(`import a from "is-odd";\nimport b from "#dep";\nimport c from "#any/is-even";\nimport { s } from "../../shared/s.ts";\nimport { own } from "lib/own";\nimport g from "is-gone";\nconst d = () => require("is-number");`, "[a, b, c, d, s, own, g]"),
     });
     const script = `const { tsFingerprint } = await import(${JSON.stringify(join(import.meta.dir, "ts-asset.ts"))});
 const { sourceHash } = await import(${JSON.stringify(join(import.meta.dir, "source-hash.ts"))});
@@ -318,6 +326,24 @@ await sourceHash(process.argv[1], project, Date.now());`;
       return hash(root);
     };
     expect(await hashIn("a-one", "b-two")).toBe(await hashIn("b-one", "a-two"));
+  }, 60_000);
+
+  // croft serve is one process for many ticks, and keeps the builds of files whose inputs have not changed.
+  test("in one process, a new file that takes over from a folder's index is seen", async () => {
+    const root = folder();
+    write(root, { "package.json": manifest({ "#x": "./lib/x.ts" }), "lib/x.ts": `export { y as x } from "./y";`, "lib/y/index.ts": `export const y = 1;`, "assets/a.ts": one("#x") });
+    const script = `const { bundleTs } = await import(${JSON.stringify(join(import.meta.dir, "ts-asset.ts"))});
+const { writeFileSync } = await import("node:fs");
+const counted = async () => { const b = await bundleTs(process.argv[1] + "/assets/a.ts"); return b.ok ? b.stands["#x"] : "failed"; };
+await Bun.sleep(30);
+const first = await counted();
+writeFileSync(process.argv[1] + "/lib/y.ts", "export const y = 2;");
+console.log(JSON.stringify([first, await counted()]));`;
+    const p = Bun.spawn([process.execPath, "-e", script, root], { cwd: root, stdout: "pipe", stderr: "pipe" });
+    const [out, err] = [await new Response(p.stdout).text(), await new Response(p.stderr).text()];
+    expect([await p.exited, err]).toEqual([0, ""]);
+    const [first, second] = JSON.parse(out) as string[];
+    expect(second).not.toBe(first);
   }, 60_000);
 
   test("an entry of package.json pointed elsewhere", async () => {

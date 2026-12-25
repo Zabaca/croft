@@ -223,6 +223,10 @@ const LOADERS: Record<string, "ts" | "tsx" | "js" | "jsx"> = {
   ".ts": "ts", ".mts": "ts", ".cts": "ts", ".tsx": "tsx", ".js": "js", ".mjs": "js", ".cjs": "js", ".jsx": "jsx",
 };
 
+/** What a source or a built output imports. A "#!" first line is Bun's to skip, and scanImports refuses it (1.3.14,
+ *  1.4.5); an entry's build keeps it. Its line stays, so line numbers hold. */
+const importsIn = (loader: "ts" | "tsx" | "js" | "jsx", text: string) => new Bun.Transpiler({ loader }).scanImports(text.replace(/^#![^\n]*/, ""));
+
 /** Follow the asset's imports through project files (lib/ and anything else outside node_modules), and through
  *  the files of local packages (linkedPackageFile), which are the user's code too.
  *  Type-only imports are skipped by the transpiler; dynamic import() and require() of string
@@ -244,7 +248,7 @@ export function scanImportGraph(entry: string, root: string, bundled?: ReadonlyS
     let imports: { path: string }[];
     try {
       text = readFileSync(file, "utf8");
-      imports = new Bun.Transpiler({ loader }).scanImports(text);
+      imports = importsIn(loader, text);
     } catch (e) {
       graph.unscanned.push({ file, message: (e as Error).message });
       continue;
@@ -514,10 +518,22 @@ function underBaseUrl(specifier: string, from: string): boolean {
   if (!base) return false;
   const at = resolve(base, specifier);
   const endings = [...CODE, ".json"];
-  const names = [at, ...endings.map((e) => at + e), join(at, "package.json"), ...endings.map((e) => join(at, `index${e}`))];
+  const names = [at, ...endings.map((e) => at + e), ...endings.map((e) => join(at, `index${e}`))];
   // TypeScript's way of naming a .ts file by what it compiles to.
   if (/\.[mc]?jsx?$/.test(at)) names.push(at.replace(/js(x?)$/, "ts$1"));
   if (at.endsWith(".js")) names.push(at.replace(/js$/, "tsx"));
+  // A folder with a main of its own: only one that names a file, since Bun fetches a package of the folder's name
+  // where it does not.
+  try {
+    const { main, module } = JSON.parse(readFileSync(join(at, "package.json"), "utf8")) as { main?: unknown; module?: unknown };
+    for (const to of [module, main]) {
+      if (typeof to !== "string") continue;
+      const file = resolve(at, to);
+      names.push(file, ...endings.map((e) => file + e), ...endings.map((e) => join(file, `index${e}`)));
+    }
+  } catch {
+    // No package.json there.
+  }
   return names.some((n) => {
     try {
       return statSync(n).isFile();
@@ -613,7 +629,7 @@ async function buildOne(entry: string, part = false): Promise<BundleResult> {
     return { ok: false, errors: (errors.length > 0 ? errors : result.logs).map(buildError) };
   }
   const code = await result.outputs[0]!.text();
-  const imports = new Bun.Transpiler({ loader: "js" }).scanImports(code).map((i) => i.path);
+  const imports = importsIn("js", code).map((i) => i.path);
   const { inputs, edges } = read((result as { metafile?: Metafile }).metafile, seen.linked);
   // Only what the build did leave to the run (an alias it bundled is not), and of the import statements only those the
   // output still has: one nothing uses is not loaded. A require() is in no list of the output's.
@@ -625,7 +641,7 @@ async function buildOne(entry: string, part = false): Promise<BundleResult> {
 
 /** The builds of files that own imports load, kept while nothing they read has changed: a file many assets share is
  *  built once a command, not once for each. */
-const builtParts = new Map<string, { read: string; built: BundleResult }>();
+const builtParts = new Map<string, { files: string[]; read: string; built: BundleResult }>();
 
 const stamps = (files: readonly string[]): string => files.map((f) => {
   try {
@@ -638,13 +654,14 @@ const stamps = (files: readonly string[]): string => files.map((f) => {
 
 async function buildPart(file: string): Promise<BundleResult> {
   const kept = builtParts.get(file);
-  if (kept?.built.ok && stamps([...kept.built.inputs, ...kept.built.reads]) === kept.read) return kept.built;
+  if (kept && stamps(kept.files) === kept.read) return kept.built;
   const since = Date.now();
   const built = await buildOne(file, true);
   if (built.ok) {
-    const files = [...built.inputs, ...built.reads];
+    // The folders too: a new file there can take over from another.
+    const files = [...built.inputs, ...built.reads, ...new Set(built.inputs.map((f) => dirname(f)))];
     // Not one written while it was being built: what it says now may not be what was read.
-    if (files.every((f) => !existsSync(f) || statSync(f).mtimeMs < since)) builtParts.set(file, { read: stamps(files), built });
+    if (files.every((f) => !existsSync(f) || statSync(f).mtimeMs < since)) builtParts.set(file, { files, read: stamps(files), built });
   }
   return built;
 }
@@ -670,14 +687,20 @@ async function countOwn(built: Built, done: Map<string, string>, parts: BuiltPar
       let counted = done.get(o.file);
       if (counted === undefined) {
         done.set(o.file, "cycle");
-        const part = await buildPart(o.file);
-        if (part.ok) {
-          parts.push({ ...part, entry: o.file });
-          const self = parts.at(-1)!;
-          await countOwn(self, done, parts);
-          counted = `code:${sha(normalizeBundle(self.code, o.file) + JSON.stringify(Object.entries(bundleVersions(self, o.file)).sort()))}`;
-        } else counted = bytesOf(o.file);
-        done.set(o.file, counted);
+        const before = parts.length;
+        try {
+          const part = await buildPart(o.file);
+          if (part.ok) {
+            parts.push({ ...part, entry: o.file });
+            const self = parts.at(-1)!;
+            await countOwn(self, done, parts);
+            counted = `code:${sha(normalizeBundle(self.code, o.file) + JSON.stringify(Object.entries(bundleVersions(self, o.file)).sort()))}`;
+          }
+        } catch {
+          // Whatever goes wrong in counting a file is no reason to stop the project: its bytes say it changed.
+          parts.length = before;
+        }
+        done.set(o.file, counted ??= bytesOf(o.file));
       }
       to = ATTRIBUTES.test(text(o.importer)) ? `${counted} ${bytesOf(o.file)}` : counted;
     }

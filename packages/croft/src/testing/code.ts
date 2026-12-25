@@ -7,7 +7,7 @@
 // `croft run` is a process of its own. A token an asset or a lib/ file keeps in a variable starts over, and what it
 // reads at its top level (a secret, the time) is that build's.
 import { existsSync, readdirSync, readFileSync, realpathSync } from "node:fs";
-import { isAbsolute, join, relative, sep } from "node:path";
+import { dirname, isAbsolute, join, relative, sep } from "node:path";
 import { bindProject as bindSql, type BoundProject } from "../cli/commands/validate.ts";
 import { CroftError } from "../core/errors.ts";
 import { captureOutput, collectingSink, type OutputSink } from "../core/output.ts";
@@ -129,6 +129,29 @@ function requireAll(store: Requests, files: readonly string[], awaits: ReadonlyM
   });
 }
 
+/** The files that relative imports of these lead to beyond them: scanImportGraph does not follow one out of the
+ *  project folder, and what is there can still give a spec its secrets. */
+function outsideOf(files: readonly string[]): string[] {
+  const all = [...files];
+  const seen = new Set(all);
+  for (const file of all) {
+    if (!/\.[mc]?[jt]sx?$/.test(file)) continue;
+    try {
+      // scan(), which takes a "#!" first line.
+      for (const { path } of new Bun.Transpiler({ loader: file.endsWith("x") ? "tsx" : "ts", macro: false } as object).scan(readFileSync(file, "utf8")).imports) {
+        if (!/^(\.\.?(\/|$)|\/)/.test(path)) continue;
+        const to = real(Bun.resolveSync(path, dirname(file)));
+        if (seen.has(to) || to.split(sep).includes("node_modules")) continue;
+        seen.add(to);
+        all.push(to);
+      }
+    } catch {
+      // Not to be read or followed: the import of it says so.
+    }
+  }
+  return all.slice(files.length);
+}
+
 /** Every string a source spells that could name a variable, as `const KEY = "SHOP_TOKEN"` does. */
 const SPELLED = /(["'`])([A-Za-z_][\w.-]*)\1/g;
 export const spelledIn = (files: readonly string[]): string[] =>
@@ -146,13 +169,26 @@ function bare(file: string): string {
 
 /** A `secrets` list of plain strings, whose names are read off the text. */
 const PLAIN_SECRETS = /\bsecrets["']?\s*:\s*\[\s*(?:(["'`])[A-Za-z_][\w.-]*\1\s*,?\s*)*\](?=\s*[,}])/g;
-/** Any other place a spec's `secrets` could come from: `secrets: KEYS`, `[KEY]`, `{ secrets }`, `.secrets =` (and
- *  `??=`), `get secrets()` and other members, and anything a module could export under the name, since a spec may
- *  spread the module: `export const secrets`, `function`, `class`, `{ KEYS as secrets }`, a destructured one. Read in
- *  what the transpiler prints, where the word follows what opens or separates a key or a name, or a word that
- *  declares one, so the word in the middle of a string ("see secrets: here") is not one. Missing a form shows a test
- *  file's top level a real key; taking one too many only hides a variable while the files load. */
-const OTHER_SECRETS = /(?:^|[{,;.[(*:]|\b(?:get|set|static|accessor|async|as|const|let|var|function|class|import)\b)\s*["'`]?secrets\b["'`]?\]?\s*(?:[:,;}=({]|\?\?=|\|\|=|&&=|from\b)/m;
+/** A string or a regular expression in what the transpiler prints (or in a JSON file). */
+const LITERALS = /"(?:\\.|[^"\\\n])*"|'(?:\\.|[^'\\\n])*'|`(?:\\[\s\S]|[^`\\])*`|(?<=(?:^|[(,=:[!&|?{};+\-*%<>~^]|\b(?:return|typeof|case|of|in|delete|void|throw|new|else|do|yield|await))[ \t]*)\/(?![/*])(?:\\.|\[(?:\\.|[^\]\\\n])*\]|[^/\\[\n])+\//gm;
+/** The code with what strings and regular expressions say taken out, but for a string that is only "secrets": a key. */
+const codeOnly = (code: string): string => code.replace(LITERALS, (s) => s.startsWith("/") ? "/./" : s.slice(1, -1) === "secrets" ? s : `""`);
+
+/** Any other place a spec's `secrets` could come from. Read in what the transpiler prints, without what its strings
+ *  say (codeOnly):
+ *  - a key or a name: `secrets: KEYS`, `[KEY]`, `{ secrets }`, `"secrets",`, `get secrets()`, `as secrets`;
+ *  - a member assigned or added to: `.secrets =`, `??=`, `["secrets"].push(`, `for (spec.secrets of`. One only read
+ *    cannot make a list;
+ *  - anything a module exports under the name, since a spec may spread the module.
+ *  Missing a form shows a test file's top level a real key; taking one too many only hides a variable while the files
+ *  load. Not seen, so that the build is refused after the top level has read the key: a key computed from a variable
+ *  or a sum (`spec[k]`), and names written in no quotes (Object.keys, an enum, a split string, a YAML list). */
+const OTHER_SECRETS = new RegExp([
+  /(?:^|[{,;[*:]|\((?=\s*["'`])|\b(?:get|set|static|accessor|async|as)\b)\s*["'`]?secrets\b["'`]?\]?\s*(?:[:,}(]|=(?![=>])|\?\?=|\|\|=|&&=|from\b)/,
+  /(?:\.\s*secrets\b|\[\s*["'`]secrets["'`]\s*\])\s*(?:\[[^\]\n]*\]\s*=(?!=)|=(?![=>])|\?\?=|\|\|=|&&=|\+=|\.\s*(?:push|unshift|splice)\b|of\b)/,
+  /\bexport\s+(?:(?:const|let|var)\b[^;=]*|(?:async\s+)?function\b\s*\*?\s*|class\s+)\bsecrets\b/,
+  /,\s*secrets\s*;/,
+].map((r) => r.source).join("|"), "m");
 
 /** Those of `names` that the environment has a value under. */
 export const inEnvironment = (names: readonly string[]): string[] => names.filter((name) => process.env[name] !== undefined);
@@ -190,10 +226,11 @@ async function load(project: Project): Promise<{ code: ProjectCode; beyond: stri
   // A name declared through a constant is known only once the top level has run, which is too late for that run. So
   // where one may be, whatever the sources spell, and the environment has under that name, is hidden while they load.
   // Where every list is of plain strings, nothing else of the environment is touched.
-  const files = [...new Set([...sources.map(real), ...modules])];
+  const inProject = [...new Set([...sources.map(real), ...modules])];
+  const files = [...inProject, ...outsideOf(inProject)];
   // The plain lists of every one of them: a list can be in a helper beside assets/ and lib/, or in a JSON file.
   const named = files.flatMap((f) => staticSecrets(readFileSync(f, "utf8")));
-  const indirect = files.some((f) => OTHER_SECRETS.test(bare(f).replace(PLAIN_SECRETS, "")));
+  const indirect = files.some((f) => OTHER_SECRETS.test(codeOnly(bare(f).replace(PLAIN_SECRETS, ""))));
   const settings = settingsSecrets(project.root);
   const early = [...dotenvNames(project), ...settings, ...named, ...(indirect ? inEnvironment(spelledIn(files)) : [])];
   // A package's await is waited out before anything require()s a file that imports it.

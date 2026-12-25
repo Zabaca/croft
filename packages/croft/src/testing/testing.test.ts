@@ -808,6 +808,12 @@ export default ingest(spec);
         "defineProperty": { "assets/a.ts": filled(`Object.defineProperty(spec, "secrets", { value: [KEY], enumerable: true });`) },
         "a plain list in a helper beside lib/": { "assets/a.ts": spread("../shared/common.ts"), "shared/common.ts": `export default { secrets: ["CROFT_KIT_FORMS"] };\n` },
         "a list in a JSON file": { "assets/a.ts": spread("../lib/common.json"), "lib/common.json": `{ "secrets": ["CROFT_KIT_FORMS"] }` },
+        "pushed onto an empty list": { "assets/a.ts": filled(`Object.assign(spec, { secrets: [] });\nspec.secrets.push(KEY);`) },
+        "pushed, the name in brackets": { "assets/a.ts": filled(`Object.assign(spec, { secrets: ["CROFT_KIT_FIRST"] });\nspec["secrets"].push(KEY);`) },
+        "an element assigned": { "assets/a.ts": filled(`Object.assign(spec, { secrets: [] });\nspec.secrets[0] = KEY;`) },
+        "a loop's target": { "assets/a.ts": filled(`for (spec.secrets of [[KEY]]) {}`) },
+        "after a regular expression with a quote": { "assets/a.ts": filled(`const bare = (s: string) => s.replace(/"/g, ""); spec.secrets = [KEY]; const q = "x y";`) },
+        "a list in a file outside the project": { "assets/a.ts": spread("../../shared-forms/common.ts"), "../shared-forms/common.ts": `export default { secrets: ["CROFT_KIT_FORMS"] };\n` },
       };
       for (const [form, files] of Object.entries(builds)) {
         const { v, saw } = await run(files, { CROFT_KIT_FORMS: "test" }).catch((e) => ({ v: String(e.message).split("\n")[0]!, saw: (globalThis as { kitSaw?: string[] }).kitSaw! }));
@@ -830,6 +836,25 @@ export default ingest(spec);
         kit.kitSaw = [];
         await run({ ...lib(code), "lib/keys.ts": `export const list = ["CROFT_KIT_FORMS"];\n` }, { CROFT_KIT_FORMS: "test" }).catch(() => {});
         expect([form, kit.kitSaw.length > 0 && !kit.kitSaw.includes("real")]).toEqual([form, true]);
+      }
+    });
+  });
+
+  test("code that only reads or says the word is not a secrets list: an ordinary variable reads as it did", async () => {
+    await withReal("CROFT_KIT_REGION", async () => {
+      process.env.CROFT_KIT_REGION = "eu";
+      const ordinary = {
+        "a member read": `export const read = (r: any) => r.secrets;`,
+        "a local of the name": `export const count = () => { const secrets = 3; return secrets; };`,
+        "words between semicolons": `export const a = "keys; secrets; tokens";`,
+        "words after a colon": `export const b = "never log: secrets, keys";`,
+        "words after as": `export const c = 'stored as secrets, not files';`,
+        "a template": `export const d = (n: number) => \`never: secrets, ${"$"}{n}\`;`,
+        "compared, and an arrow": `export const e = (secrets: unknown, x: unknown) => [x === secrets, [1].map((secrets) => secrets)];`,
+      };
+      for (const [what, code] of Object.entries(ordinary)) {
+        const root = makeProject({ "assets/a.ts": `import "../lib/common.ts";\n${REGION}`, "lib/common.ts": `${code}\n` });
+        expect([what, await value(root).catch((e) => String(e.message).split("\n")[0])]).toEqual([what, "eu"]);
       }
     });
   });

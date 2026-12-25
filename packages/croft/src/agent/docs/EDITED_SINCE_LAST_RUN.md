@@ -38,8 +38,9 @@ last run), then croft run <asset>.
 
 **Edits croft does not see.** Nothing says these changed, and the scheduler runs them without a run by hand:
 
-- in a file imported by a "#subpath", the package's own name or a baseUrl path that uses a macro: the file's own text
-  counts, what it imports does not;
+- what a file imports, where that file is imported by a "#subpath", the package's own name or a baseUrl path and
+  either uses a macro or is one Bun cannot build by itself (a .cjs with a return outside a function): the file's own
+  text counts, what it imports does not;
 - in a file reached through require.resolve or import.meta.resolve;
 - in a linked local package whose "exports" give require() another file than import, when it is loaded by require();
 - behind a "#..." entry of package.json with a target that names a package that is not installed;
