@@ -772,6 +772,68 @@ export default ingest({ secrets: [KEY], async *rows() { yield [{ id: 1 }]; } });
     });
   });
 
+  // What the spec may take `secrets` from without the asset naming them: the top level of the asset's file has run
+  // by the time the list is known, so the word has to be seen wherever it is.
+  test("a module spread into the spec, or an object filled in: each way of naming secrets hides the real one", async () => {
+    await withReal("CROFT_KIT_FORMS", async () => {
+      const key = `const KEY = "CROFT_KIT_FORMS";`;
+      const spread = (from: string) => `import { ingest } from "@zabaca/croft";
+import * as common from "${from}";
+${key}
+((globalThis as any).kitSaw ??= []).push(process.env[KEY] ?? "none");
+export default ingest({ ...(common as any).default ?? common, async *rows() { yield [{ id: 1, v: process.env[KEY] ?? "none" }]; } });
+`;
+      const filled = (body: string) => `import { ingest } from "@zabaca/croft";
+${key}
+((globalThis as any).kitSaw ??= []).push(process.env[KEY] ?? "none");
+const spec: any = { async *rows() { yield [{ id: 1, v: process.env[KEY] ?? "none" }]; } };
+${body}
+export default ingest(spec);
+`;
+      const lib = (code: string) => ({ "assets/a.ts": spread("../lib/common.ts"), "lib/common.ts": `${key}\n${code}\n` });
+      // Those whose value is a list build; the rest do not, and must still have shown the file nothing real.
+      const builds: Record<string, Record<string, string>> = {
+        "export const": lib(`export const secrets = [KEY];`),
+        "export let": lib(`export let secrets = [KEY];`),
+        "export var, typed": lib(`export var secrets: string[] = [KEY];`),
+        "a second declarator": lib(`export const schedule = "every hour", secrets = [KEY];`),
+        "export { secrets }": lib(`const secrets = [KEY];\nexport { secrets };`),
+        "export { as }": lib(`const list = [KEY];\nexport { list as secrets };`),
+        "export { as a string }": lib(`const list = [KEY];\nexport { list as "secrets" };`),
+        "a destructured export": lib(`export const { secrets } = { secrets: [KEY] };`),
+        "a renamed destructured export": lib(`export const { list: secrets } = { list: [KEY] };`),
+        "an array destructured export": lib(`export const [secrets] = [[KEY]];`),
+        "??=": { "assets/a.ts": filled(`spec.secrets ??= [KEY];`) },
+        "||=": { "assets/a.ts": filled(`spec["secrets"] ||= [KEY];`) },
+        "defineProperty": { "assets/a.ts": filled(`Object.defineProperty(spec, "secrets", { value: [KEY], enumerable: true });`) },
+        "a plain list in a helper beside lib/": { "assets/a.ts": spread("../shared/common.ts"), "shared/common.ts": `export default { secrets: ["CROFT_KIT_FORMS"] };\n` },
+        "a list in a JSON file": { "assets/a.ts": spread("../lib/common.json"), "lib/common.json": `{ "secrets": ["CROFT_KIT_FORMS"] }` },
+      };
+      for (const [form, files] of Object.entries(builds)) {
+        const { v, saw } = await run(files, { CROFT_KIT_FORMS: "test" }).catch((e) => ({ v: String(e.message).split("\n")[0]!, saw: (globalThis as { kitSaw?: string[] }).kitSaw! }));
+        expect([form, v, saw.length > 0 && !saw.includes("real")]).toEqual([form, "test", true]);
+      }
+      const others: Record<string, string> = {
+        "a function": `export function secrets() { return [KEY]; }`,
+        "an async function": `export async function secrets() { return [KEY]; }`,
+        "a generator": `export function* secrets() { yield KEY; }`,
+        "an async generator": `export async function* secrets() { yield KEY; }`,
+        "a class": `export class secrets {}`,
+        "export * as": `export * as secrets from "./keys.ts";`,
+        "a re-export": `export { list as secrets } from "./keys.ts";`,
+        "a method": `export default { async secrets() { return [KEY]; } };`,
+        "a generator method": `export default { *secrets() { yield KEY; } };`,
+        "an async generator method": `export default { async *secrets() { yield KEY; } };`,
+      };
+      for (const [form, code] of Object.entries(others)) {
+        const kit = globalThis as { kitSaw?: string[] };
+        kit.kitSaw = [];
+        await run({ ...lib(code), "lib/keys.ts": `export const list = ["CROFT_KIT_FORMS"];\n` }, { CROFT_KIT_FORMS: "test" }).catch(() => {});
+        expect([form, kit.kitSaw.length > 0 && !kit.kitSaw.includes("real")]).toEqual([form, true]);
+      }
+    });
+  });
+
   test("a secret croft.json's own settings name is not read either", async () => {
     await withReal("CROFT_KIT_ALERT", async () => {
       const { v, saw } = await run({
