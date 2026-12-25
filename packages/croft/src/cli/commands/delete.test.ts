@@ -428,7 +428,7 @@ describe("croft delete --no-undo", () => {
     const token = /croft confirm (c_[0-9a-f]{6})/.exec(asked.stdout)![1]!;
     expect(asked.stdout).toContain([
       "needs confirmation: delete orders, the whole table: 4 rows, keeping no copy",
-      "  then:  no copy is kept: croft restore cannot bring the rows back, and the 1 version of orders already in the trash is removed with them",
+      "  then:  no copy is kept: croft restore cannot bring the rows back, and the 1 version of orders already in the trash is removed with them and cannot be restored either",
       "         it is not erasure: backups made before still hold the rows",
     ].join("\n"));
     expect(asked.stdout).toContain("fix: then no copy is kept: croft restore cannot bring the rows back");

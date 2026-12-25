@@ -444,7 +444,7 @@ function keepsText(rebuild: readonly string[]): string {
 
 /** What a delete that keeps no copy says before it is agreed to. It promises no erasure (D221). */
 function noCopyLines(asset: string, versions: number, lake: boolean): string[] {
-  const older = versions ? `, and the ${plural(versions, "version")} of ${asset} already in the trash ${versions === 1 ? "is" : "are"} removed with them` : "";
+  const older = versions ? `, and the ${plural(versions, "version")} of ${asset} already in the trash ${versions === 1 ? "is" : "are"} removed with them and cannot be restored either` : "";
   return [
     `no copy is kept: croft restore cannot bring the rows back${older}`,
     `it is not erasure: ${lake ? "the lake's earlier snapshots still hold the rows (croft docs trash), as do backups made before" : "backups made before still hold the rows"}`,
