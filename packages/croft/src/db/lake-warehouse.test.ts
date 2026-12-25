@@ -13,7 +13,7 @@ import { retypeColumns } from "../load/evolve.ts";
 import { delayProxy } from "./delay-proxy-testkit.ts";
 import { forgetLostLeases, leftBehind } from "./lease-lost.ts";
 import { extensionPath, hostPlatform } from "./extension-files.ts";
-import { lakeRigReady, type LakeRig, RIG_SECRETS, rigConnection, startLakeRig, WRITER_KEY, WRITER_LOGIN } from "./lake-testkit.ts";
+import { lakeRigReady, type LakeRig, localLakeConnection, RIG_SECRETS, rigConnection, startLakeRig, WRITER_KEY, WRITER_LOGIN } from "./lake-testkit.ts";
 import { until } from "../run/testkit.ts";
 import { bookkeepingOf } from "./bookkeeping.ts";
 import { columnNames } from "./bookkeeping-testkit.ts";
@@ -171,12 +171,34 @@ describe("a warehouse that is a lake", () => {
         }
       }, { runId: "r2", signal: stopIn(500) });
       await expect(write, name).rejects.toMatchObject({ code: "INTERRUPTED" });
+      // The step's own error, for whoever asks what the statement said.
+      if (!swallows) expect(await write.catch((e: CroftError) => (e.cause as Error | undefined)?.message), name).toMatch(/interrupt/i);
       expect(over, name).toBe(true);
       await a.w.write("after", (tx) => tx.exec("INSERT INTO t VALUES (2)"), { runId: "r3", waitMs: 0 });
     }
     await expect(a.w.read((tx) => tx.all(long), { purpose: "long", signal: stopIn(500) })).rejects.toMatchObject({ code: "INTERRUPTED" });
     expect(await a.w.read((tx) => tx.all("SELECT a FROM t ORDER BY a"), { purpose: "rows" })).toEqual([{ a: 2 }, { a: 2 }]);
     expect(leftBehind.lake).toBe(false);
+  }, 60_000);
+
+  // A lake with no secrets, whose errors are not copied on their way out: the stop's own error comes back as it was thrown.
+  maybe("a body that throws the stop's own error: that error is not made its own cause, a chain with no end", async () => {
+    const root = mkdtempSync(join(tmpdir(), "croft-lakewh-"));
+    made.push(root);
+    const stateDir = join(root, ".croft");
+    mkdirSync(stateDir);
+    const lake = localLakeConnection({ dir: join(root, "lake"), stateDir, extensionDir: ready.dir });
+    const w = openWarehouse({ path: join(root, "w.duckdb"), timezone: "UTC", root, stateDir, lake, isTTY: false, register: false, mode: "read_write" });
+    await w.write("make t", (tx) => tx.exec("CREATE TABLE t (a INTEGER)"), { runId: "r1" });
+    const stop = new AbortController();
+    const why = new CroftError("INTERRUPTED", { message: "the run was stopped by SIGTERM", hint: "run it again" });
+    const thrown = await w.write("own", async () => {
+      setTimeout(() => stop.abort(why), 50);
+      await new Promise((r) => stop.signal.addEventListener("abort", r, { once: true }));
+      throw stop.signal.reason;
+    }, { runId: "r2", signal: stop.signal }).catch((e: CroftError) => e);
+    expect(thrown).toBe(why);
+    expect(why.cause).toBeUndefined();
   }, 60_000);
 
   maybe("a catalog connection that was ended between leases reconnects by itself", async () => {

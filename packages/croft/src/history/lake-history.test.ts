@@ -10,6 +10,7 @@ import { cli, cleanup, makeProject, type CliResult, writeFiles } from "../cli/co
 import { lakeRigReady, type LakeRig, rigConnection, type RigLake, startLakeRig, useLake } from "../db/lake-testkit.ts";
 import { closeAllWarehouses, openWarehouse } from "../db/warehouse.ts";
 import { currentIdentity } from "../core/proc.ts";
+import { pauseHooks } from "../db/test-pause.ts";
 import { signal, tree } from "../db/lease-machines-testkit.ts";
 import { until } from "../run/testkit.ts";
 import { writeChildRecord } from "./logs.ts";
@@ -663,6 +664,76 @@ export default ingest({ key: "id", async *rows() {
     expect([waited.exit, codes(waited)], waited.stdout).toEqual([1, ["RUN_OUTCOME_UNKNOWN"]]);
     expect((await croft(c, ["logs", "--runs", "--failed"])).json.data.runs.map((r: any) => r.runId ?? r.id)).toContain("r_0301_0000_dead");
     expect(await rig.pg.sql("SELECT coalesce(dead, 'none') FROM public.croft_lease WHERE name = 'writer'", lake.db)).toBe("none");
+  }, 180_000);
+
+  // What a command wrote moves the mark past its own commit only: a commit of another's between its read and its send
+  // is still to be read.
+  maybe("a run made while a command is between its read of the history and its own record is not passed over", async () => {
+    const lake = await rig.lake();
+    const a = machine(lake, "machine-a");
+    // Twice: after the first, this machine's maintenance clock is new to it, which by itself has the history read again.
+    await run(a);
+    await run(a);
+    const b = machine(lake, "machine-b", { from: a });
+    let theirs = "";
+    pauseHooks.set("send", async () => {
+      theirs = (await own(b, ["run", "--foreground"])).json.data.runId;
+    });
+    const asked = await croft(a, ["delete", "noisy"]);
+    expect([asked.exit, pauseHooks.has("send")], asked.stdout).toEqual([5, false]);
+    const listed = await croft(a, ["logs", "--runs"]);
+    expect(listed.json.data.runs.map((r: any) => r.runId ?? r.id), listed.stdout).toContain(theirs);
+  }, 180_000);
+
+  // A catalog restored from a backup, its tables the ones they were, reaches a snapshot number again with other snapshots.
+  // A snapshot with no commit tag of its own is told apart by its time.
+  for (const tagged of [true, false]) {
+    maybe(`a catalog put back to an earlier state that reaches the same snapshot number again hides nothing (${tagged ? "by the commit's tag" : "by the snapshot's time"})`, async () => {
+      const lake = await rig.lake();
+      const a = machine(lake, "machine-a");
+      await run(a);
+      const b = machine(lake, "machine-b", { from: a });
+      /** DuckLake's own tables, kept aside in a schema and put back in place. */
+      const eachTable = (body: string) => `DO $$ DECLARE t text; BEGIN ${body} END $$`;
+      const tables = "FOR t IN SELECT tablename FROM pg_tables WHERE schemaname = 'public' AND starts_with(tablename, 'ducklake_') LOOP";
+      await rig.pg.sql(`CREATE SCHEMA kept; ${eachTable(`${tables} EXECUTE format('CREATE TABLE kept.%I AS TABLE public.%I', t, t); END LOOP;`)}`, lake.db);
+      const top = () => rig.pg.sql("SELECT max(snapshot_id) FROM public.ducklake_snapshot", lake.db);
+      const untag = async () => {
+        if (!tagged) await rig.pg.sql("UPDATE public.ducklake_snapshot_changes SET commit_message = NULL WHERE snapshot_id = (SELECT max(snapshot_id) FROM public.ducklake_snapshot)", lake.db);
+      };
+      await run(a);
+      await untag();
+      // A machine that has read nothing yet reads the lake as it stands, so its mark is of that snapshot.
+      const reader = machine(lake, "machine-c", { from: a });
+      await own(reader, ["logs", "--runs"]);
+      const reached = await top();
+      await rig.pg.sql(eachTable(`${tables}
+        IF to_regclass('kept.' || quote_ident(t)) IS NULL THEN EXECUTE format('DROP TABLE public.%I', t);
+        ELSE EXECUTE format('TRUNCATE public.%I', t); EXECUTE format('INSERT INTO public.%I SELECT * FROM kept.%I', t, t); END IF; END LOOP;`), lake.db);
+      const theirs = (await own(b, ["run", "--foreground"])).json.data.runId;
+      await untag();
+      expect(await top()).toBe(reached);
+      const listed = await own(reader, ["logs", "--runs"]);
+      expect(listed.json.data.runs.map((r: any) => r.runId ?? r.id), listed.stdout).toContain(theirs);
+    }, 180_000);
+  }
+
+  maybe("a project pointed at another lake gives that lake its maintenance clock", async () => {
+    const [first, second] = [await rig.lake(), await rig.lake()];
+    const a = machine(first, "machine-a");
+    // Processes of their own: one process keeps the lake it first attached for a project's folder.
+    const ran = async (m: Machine, argv: string[]) => {
+      const r = await own(m, argv);
+      expect(r.exit, r.stdout).toBe(0);
+      return r;
+    };
+    await ran(a, ["run", "--foreground"]);
+    await ran(a, ["maintain"]);
+    useLake(a.root, { block: second.block, env: second.env });
+    const moved = { ...a, lake: second, env: { ...a.env, ...second.env } };
+    await ran(moved, ["run", "--foreground"]);
+    const status = await ran(machine(second, "machine-b", { from: moved }), ["status"]);
+    expect(status.json.data.lake.maintenance.lastOkAt, status.stdout).not.toBeNull();
   }, 180_000);
 
   maybe("a renamed asset keeps its history on every machine", async () => {

@@ -4,7 +4,7 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { cpSync, existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { basename, dirname, join, relative } from "node:path";
-import { cleanup, cli } from "../cli/commands/inspect-testkit.ts";
+import { cleanup, cli, makeProject } from "../cli/commands/inspect-testkit.ts";
 import { lakeProject, type LakeProject, ORDERS_SQL } from "../cli/commands/lake-project-testkit.ts";
 import { IN_CI } from "./extension-dir-testkit.ts";
 import { lakeRigReady, type LakeRig, READER_LOGIN, startLakeRig, WRITER_LOGIN } from "./lake-testkit.ts";
@@ -217,6 +217,112 @@ describe("croft backup of a lake", () => {
       expect([p?.code, p?.retryable ?? false], `${argv.join(" ")}: ${r.stdout.slice(0, 600)}`).toEqual(["LAKE_FILE_MISSING", false]);
       expect(p.message).toContain(file);
       expect(p.docs).toBe("croft docs LAKE_FILE_MISSING");
+    }
+  }, 240_000);
+
+  // A file that is there and not whole, and a store that says no, are not faults of the statement that met them either.
+  maybe("a command over a shared lake says when a file is cut short, and when the store refuses it", async () => {
+    const files = { "assets/big.sql": "-- description: b\nselect range as i from range(100000)\n", "assets/sum.sql": "-- description: s\nselect sum(i) as s from big\n" };
+    const l = await lakeProject("postgres", { rig, extensionDir: ready.dir, files, build: ["big", "sum"] });
+    const folder = join(rig.s3.root, l.shared!.bucket, l.shared!.folder);
+    const file = join(folder, readdirSync(folder, { recursive: true }).map(String).find((f) => f.includes("big") && f.endsWith(".parquet"))!);
+    const whole = readFileSync(file);
+    const commands = [["query", "select sum(i) from big"], ["run", "sum", "--rebuild", "--foreground"], ["preview", "sum"], ["describe", "big"], ["delete", "big", "--where", "i < 3"]];
+    const says = async (code: string, words: string) => {
+      for (const argv of commands) {
+        const r = await run(l, argv);
+        const p = r.json.problems.find((x: { severity: string }) => x.severity === "error");
+        expect([p?.code, p?.retryable ?? false], `${argv.join(" ")}: ${r.stdout.slice(0, 600)}`).toEqual([code, false]);
+        expect(p.message, argv.join(" ")).toContain(words);
+      }
+    };
+
+    // Cut in half, a range of its end starts past what is there; a few bytes short, the store sends less than asked.
+    writeFileSync(file, whole.subarray(0, whole.length >> 1));
+    await says("LAKE_FILE_MISSING", "back");
+    const doctor = await run(l, ["doctor"]);
+    expect(doctor.json.data.checks.find((c: { id: string }) => c.id === "lake.store")).toMatchObject({ status: "error", code: "LAKE_FILE_MISSING", text: expect.stringContaining(basename(file)) });
+    writeFileSync(file, whole.subarray(0, whole.length - 4));
+    await says("LAKE_FILE_MISSING", "back");
+    writeFileSync(file, whole);
+
+    const deny = (what: "denyReads" | "denyLists" | "expired", on: 0 | 1) => fetch(`http://${rig.s3.endpoint}/__control?${what}=${on}`, { method: "POST" });
+    await deny("denyReads", 1);
+    try {
+      await says("LAKE_STORE_REFUSED", "(HTTP 403)");
+    } finally {
+      await deny("denyReads", 0);
+    }
+    await deny("expired", 1);
+    try {
+      await says("LAKE_STORE_REFUSED", "the session token has expired");
+      // Doctor's own look at the bucket counts it as the key's refusal, not as a mistaken address to try again.
+      const looked = (await run(l, ["doctor"])).json.problems.find((x: { code: string; message: string }) => x.message.includes("could not read the lake's bucket"));
+      expect(looked, JSON.stringify(looked)).toMatchObject({ code: "LAKE_ATTACH_FAILED", retryable: false, hint: expect.stringContaining("refused the read-only bucket key") });
+    } finally {
+      await deny("expired", 0);
+    }
+    await deny("denyLists", 1);
+    try {
+      const r = await run(l, ["maintain", "--orphans"]);
+      expect(r.json.problems[0], r.stdout).toMatchObject({ code: "LAKE_STORE_REFUSED" });
+    } finally {
+      await deny("denyLists", 0);
+    }
+  }, 240_000);
+
+  // DuckDB quotes a value it cannot convert, so a table's own words are in its messages.
+  maybe("a value that holds the words of a lake's failure is a failed cast like any other, with a lake and without", async () => {
+    const lake = await lakeProject("postgres", { rig, extensionDir: ready.dir });
+    const file = makeProject({ files: { "files/x.csv": "a,b\n1,2\n" } });
+    const uuid = "01a2ab6f-2826-747b-97da-888813ee5e51";
+    // A file's warehouse is opened one way for a process's whole life, so the project without a lake runs the command as its own.
+    const alone = async (args: string[]) => {
+      const c = Bun.spawn([process.execPath, join(import.meta.dir, "..", "..", "bin", "croft.mjs"), ...args, "--json"], { cwd: file.root, stdout: "pipe", stderr: "ignore" });
+      const out = await new Response(c.stdout).text();
+      return { exit: await c.exited, stdout: out, json: JSON.parse(out) };
+    };
+    const cases = [[lake.p.root, (args: string[]) => run(lake, args)], [file.root, alone]] as const;
+    for (const [root, croft] of cases) {
+      // Without a lake too, the words name a folder a lake of this process has.
+      const folder = lake.bucket;
+      const words = [
+        "Content-Length from server mismatches requested range",
+        `HTTP Error: HTTP GET error reading '${folder}main/t/ducklake-${uuid}.parquet' (HTTP 403 Forbidden)`,
+        `IO Error: Cannot open file "${folder}main/t/ducklake-${uuid}.parquet": No such file or directory`,
+        "Request returned HTTP 403 for HTTP GET to 'https://api.example.com/x?X-Amz-Signature=SIG&sig=1'",
+      ];
+      const q = (v: string) => `'${v.replaceAll("'", "''")}'`;
+      writeFileSync(join(root, "assets", "logs.sql"), `-- description: l\nselect * from (values ${words.map((w, i) => `(${i}, ${q(w)})`).join(", ")}) t(id, msg)\n`);
+      expect((await croft(["run", "logs", "--foreground"])).exit).toBe(0);
+      for (const i of words.keys()) {
+        writeFileSync(join(root, "assets", "casted.sql"), `-- description: c\nselect msg::int as n from logs where id = ${i}\n`);
+        for (const argv of [["query", `select msg::int from logs where id = ${i}`], ["run", "casted", "--foreground"], ["delete", "logs", "--where", `id = ${i} and msg::int = 1`]]) {
+          const r = await croft(argv);
+          const errors = r.json.problems.filter((x: { severity: string }) => x.severity === "error");
+          expect(errors.length, `${argv.join(" ")}: ${r.stdout.slice(0, 600)}`).toBeGreaterThan(0);
+          for (const x of errors) expect(x.code, `${argv.join(" ")}: ${x.message}`).not.toStartWith("LAKE_");
+          expect(JSON.stringify(errors), argv.join(" ")).toContain("Could not convert");
+        }
+      }
+    }
+  }, 240_000);
+
+  maybe("a maintenance pass that meets a file the lake has lost says so, and not that nothing was lost", async () => {
+    const l = await lakeProject("local", { extensionDir: ready.dir, files: { "assets/big.sql": "-- description: b\nselect range as i from range(100000)\n" }, build: ["big"] });
+    // So many rows deleted that the pass rewrites the file.
+    const asked = await run(l, ["delete", "big", "--where", "i < 99000"]);
+    expect((await run(l, ["confirm", asked.json.confirmation.token])).exit).toBe(0);
+    const data = join(l.p.root, "lake", "data");
+    const file = readdirSync(data, { recursive: true }).map(String).find((f) => f.startsWith("main/big/") && f.endsWith(".parquet") && !f.includes("delete"))!;
+    rmSync(join(data, file));
+    const later = { CROFT_NOW: new Date(Date.now() + 40 * 86_400_000).toISOString() };
+    const passed = await run(l, ["maintain"], later);
+    const said = [passed.json.problems[0], (await run(l, ["status"], later)).json.problems.find((x: { code: string }) => x.code.startsWith("LAKE_"))];
+    for (const p of said) {
+      expect(p, passed.stdout.slice(0, 900)).toMatchObject({ code: "LAKE_FILE_MISSING", severity: "warning", message: expect.stringContaining(basename(file)) });
+      expect(p.hint).toContain("croft backup names every file");
+      expect(p.hint).not.toContain("nothing was lost");
     }
   }, 240_000);
 
