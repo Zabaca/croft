@@ -11,7 +11,8 @@
 // own. Each step is run by name instead, in this order:
 //   0. prune    croft's own bookkeeping log loses the rows a newer row of the same key has superseded (D154), and croft's bookkeeping that an
 //               older pass moved into files is brought back into the catalog (D179);
-//   1. flush    the rows DuckLake held inside the catalog become files, for the assets' schema only: croft's own bookkeeping (`_croft`)
+//   1. flush    the rows DuckLake held inside the catalog become files, for the assets' schema and the trash's copies (D221: a copy
+//               of a few rows would otherwise sit whole in the catalog for as long as it is kept). croft's own bookkeeping (`_croft`)
 //               stays in the catalog, because each read of it from a store costs a request or three once it is files (D162);
 //   2. expire   the snapshots outside the promise, by an explicit list of ids croft computes (planExpiry);
 //   3. merge    small files become fewer, larger ones (time travel is kept: the merged file remembers each row's snapshot);
@@ -25,7 +26,7 @@
 // snapshot a trashed version was taken from), or is the newest snapshot. Everything else is expired.
 import { CroftError } from "../core/errors.ts";
 import type { Sql } from "../core/types.ts";
-import { assetOfAside } from "../safety/aside.ts";
+import { assetOfAside, KEPT_SCHEMA } from "../safety/aside.ts";
 import type { TrashHeld } from "../safety/lake-trash.ts";
 import { TRASH_RETENTION } from "../safety/trash.ts";
 import { lakeNow, pruneHistory } from "../history/lake-history.ts";
@@ -533,11 +534,14 @@ export async function runPass(sql: Sql, o: PassOptions): Promise<PassReport> {
   await step("flush", async () => {
     // The assets' schema alone (D162): the rows of `_croft` are a few at a time, and read on every run, so they are kept where a read of them is
     // one round trip to the catalog, not a list and a range read of a Parquet file for each table in the store.
-    let rows: { rows_flushed: unknown }[];
+    // The trash's copies are read by a restore alone, and are flushed too (D221); a lake with none has no such schema.
+    const [copies] = await sql.all<{ n: unknown }>(`SELECT count(*) AS n FROM duckdb_schemas() WHERE database_name = '${LAKE_ALIAS}' AND schema_name = '${KEPT_SCHEMA}'`);
+    const schemas = num(copies?.n) > 0 ? [ASSET_SCHEMA, KEPT_SCHEMA] : [ASSET_SCHEMA];
+    const rows: { rows_flushed: unknown }[] = [];
     await sql.exec("BEGIN");
     try {
       await sql.exec(`CALL ${LAKE_ALIAS}.set_commit_message('croft', '${FLUSH_TAG}')`);
-      rows = await sql.all<{ rows_flushed: unknown }>(`CALL ducklake_flush_inlined_data('${LAKE_ALIAS}', schema_name => '${ASSET_SCHEMA}')`);
+      for (const schema of schemas) rows.push(...(await sql.all<{ rows_flushed: unknown }>(`CALL ducklake_flush_inlined_data('${LAKE_ALIAS}', schema_name => '${schema}')`)));
       await sql.exec("COMMIT");
     } catch (e) {
       await sql.exec("ROLLBACK").catch(() => {});

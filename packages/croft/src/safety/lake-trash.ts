@@ -18,12 +18,11 @@ import { CROFT_VERSION, ensureState } from "../db/state.ts";
 import { quoteIdent, quoteLiteral, readTableSchema } from "../load/evolve.ts";
 import { LAST_GOOD_KEY } from "../run/last-good.ts";
 import { isLakeVersion, type LakeTrashRow, versionId, versionPath } from "./lake-trash-mirror.ts";
-import { ASIDE_PREFIX, asideName, assetOfAside } from "./aside.ts";
+import { ASIDE_PREFIX, KEPT_SCHEMA, asideName, assetOfAside } from "./aside.ts";
 import { TRASH_RETENTION, type TrashEntry } from "./trash.ts";
 
 const TABLE = "trash";
 /** The schema of the tables that hold what was copied: rows, croft's rows about an asset, imported trash files. */
-const KEPT_SCHEMA = "_croft_trash";
 const COLUMNS = `id VARCHAR, asset VARCHAR, source VARCHAR, trashed_at VARCHAR, reason VARCHAR, run_id VARCHAR, kind VARCHAR, where_sql VARCHAR,
   "rows" BIGINT, kept VARCHAR, applied BOOLEAN, added_at VARCHAR, croft_version VARCHAR, host VARCHAR, note VARCHAR`;
 

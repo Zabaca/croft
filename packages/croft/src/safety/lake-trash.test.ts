@@ -7,6 +7,7 @@ import { cli, makeProject } from "../cli/commands/inspect-testkit.ts";
 import { lakeOption } from "../db/lake.ts";
 import { DuckDBInstance } from "@duckdb/node-api";
 import { extensionPath, hostPlatform } from "../db/extension-files.ts";
+import { METADATA_ALIAS } from "../db/lake-alias.ts";
 import { type LakeRig, lakeRigReady, sqliteLakeClock, startLakeRig, WRITER_KEY, WRITER_LOGIN } from "../db/lake-testkit.ts";
 import { deleteTable } from "./delete.ts";
 import { expiredRows } from "./lake-trash.ts";
@@ -358,5 +359,37 @@ describe("what a lake's trash holds", () => {
     expect(pass.json.data.report.trash).toMatchObject({ versions: 2, rows: 5000 });
     const said = await cli(["maintain"], { cwd: l.p.root, env: l.env });
     expect(said.stdout).toMatch(/the trash holds 2 versions: 5,000 rows, [\d.]+ [KM]B in files/);
+  }, 240_000);
+});
+
+describe("an undo copy of a few rows", () => {
+  /** What the catalog itself holds of the trash's copies: the rows DuckLake kept inside it, and the files it names. */
+  const held = (l: LakeProject) => lake(l, async (sql) => {
+    const M = METADATA_ALIAS;
+    const tables = await sql.all<{ id: unknown }>(`SELECT t.table_id AS id FROM ${M}.ducklake_table t JOIN ${M}.ducklake_schema s ON s.schema_id = t.schema_id WHERE s.schema_name = '_croft_trash'`);
+    const ids = tables.map((t) => Number(t.id));
+    let inline = 0;
+    for (const n of await sql.all<{ id: unknown; name: string }>(`SELECT table_id AS id, table_name AS name FROM ${M}.ducklake_inlined_data_tables`)) {
+      if (ids.includes(Number(n.id))) inline += Number((await sql.all<{ n: unknown }>(`SELECT count(*) AS n FROM ${M}."${n.name}"`))[0]!.n);
+    }
+    const [files] = await sql.all<{ n: unknown }>(`SELECT count(*) AS n FROM ${M}.ducklake_data_file WHERE table_id IN (${ids.join(", ") || "-1"})`);
+    return { inline, files: Number(files!.n) };
+  });
+
+  for (const kind of ["local", "postgres"] as const) maybe(`is in the catalog until a maintenance pass moves it to a file, and restores the same from there (${kind} lake)`, async () => {
+    const l = await lakeProject(kind, { extensionDir: ready.dir, ...(kind === "postgres" ? { rig } : {}) });
+    const before = await rows(l);
+    await agreed(l, ["delete", "orders", "--where", "k = 3"]);
+    const kept = await held(l);
+    expect(kept.files).toBe(0);
+    // The three rows, and croft's records of the version.
+    expect(kept.inline).toBeGreaterThan(3);
+    const pass = await exec(l, ["maintain"]);
+    expect(pass.exit, pass.stdout).toBe(0);
+    const after = await held(l);
+    expect(after.inline).toBe(0);
+    expect(after.files).toBeGreaterThan(0);
+    await agreed(l, ["restore", "orders"]);
+    expect(await rows(l)).toEqual(before);
   }, 240_000);
 });
