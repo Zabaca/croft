@@ -44,6 +44,13 @@ GRANT CREATE ON SCHEMA public TO <writer>;
 ALTER DEFAULT PRIVILEGES FOR ROLE <writer> IN SCHEMA public GRANT SELECT ON TABLES TO <reader>;
 ```
 
+- A reader login that was granted `SELECT` by hand, without default privileges, cannot read the tables 0.7 makes for the run history. After the upgrade, runs and `croft query` still work, but `croft status` on another machine warns `LAKE_CONNECTION_LOST` and `croft backup` fails with `LAKE_BACKUP_FAILED`. Before the upgrade, whoever runs the Postgres runs the first line below. If you have upgraded already, both.
+
+```sql
+ALTER DEFAULT PRIVILEGES FOR ROLE <writer> IN SCHEMA public GRANT SELECT ON TABLES TO <reader>;
+GRANT SELECT ON ALL TABLES IN SCHEMA public TO <reader>;
+```
+
 ### The order
 
 croft first, then on each machine `croft status` and after it `croft run` once, then Bun. To upgrade croft, in the project folder:
