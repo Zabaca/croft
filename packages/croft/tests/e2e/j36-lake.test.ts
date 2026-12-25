@@ -189,7 +189,8 @@ maybe("journey 36 (equal): a file and a lake given the same fixtures hold the sa
     const { project: file } = await initProject("equal-file");
     const lake = await lakeProject("postgres");
     const counts = async (p: Project) => {
-      const tables = (await run(p, ["query", "select table_name from duckdb_tables() where schema_name = 'main' order by 1"])).json.data.rows;
+      // Not the tables a lake's trash has set aside (D221): a file keeps its trash outside the warehouse.
+      const tables = (await run(p, ["query", "select table_name from duckdb_tables() where schema_name = 'main' and not starts_with(table_name, '_croft_trash__') order by 1"])).json.data.rows;
       const rows = (await run(p, ["query", "select name, row_count::INT as row_count from _croft.assets order by name"])).json.data.rows;
       const writes = (await run(p, ["query", "select asset, mode, rows_in::INT as rows_in, added::INT as added, updated::INT as updated, unchanged::INT as unchanged, deleted::INT as deleted from _croft.writes order by loaded_at, asset"])).json.data.rows;
       const cols = (await run(p, ["query", "select asset, name, type from _croft.columns order by asset, name"])).json.data.rows;
