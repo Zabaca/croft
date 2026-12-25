@@ -10,7 +10,7 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { join } from "node:path";
 import {
-  cleanupAll, codes, destructiveNext, type Envelope, findProblem, initProject, json, type MockApi, mockApi, type Project, show, trashVersions,
+  cleanupAll, codes, destructiveNext, type Envelope, findProblem, initProject, json, type MockApi, mockApi, type Project, show, trashOf, trashVersions,
 } from "./harness.ts";
 
 let api: MockApi;
@@ -106,10 +106,10 @@ describe("journey 24: the trash, delete and restore", () => {
     const asked = await p.json(["delete", "orders", "--where", "customer = 'test'"]);
     const c = needsConfirmation(asked, /^croft delete orders --where /);
     expect(c.impact).toMatchObject({ asset: "orders", rows: 2, downstream: ["order_totals"] });
-    expect(String(c.impact.trashPath)).toContain(join(".croft", "trash", "orders"));
+    expect(String(c.impact.trashPath)).toContain(trashOf("orders"));
     expect(asked.json.data).toMatchObject({ asset: "orders", where: "customer = 'test'", status: "needs_confirmation", rows: 2, rowsBefore: 6 });
     expect(await count(p)).toBe(6);
-    expect(trashVersions(p, "orders")).toEqual([]);
+    expect(await trashVersions(p, "orders")).toEqual([]);
     expect(await asset(p, "orders")).toMatchObject({ status: "ok", rows: 6, stale: false });
 
     // The human output says what would happen, and how to go ahead.
@@ -129,7 +129,7 @@ describe("journey 24: the trash, delete and restore", () => {
     expect(done.json.data.result).toMatchObject({ asset: "orders", status: "deleted", rows: 2, rowsAfter: 4, trashed: { rows: 2 } });
     expect(await count(p)).toBe(4);
     expect(await p.rows("select count(*)::INT AS n from orders where customer = 'test'")).toEqual([{ n: 0 }]);
-    expect(trashVersions(p, "orders")).toHaveLength(1);
+    expect(await trashVersions(p, "orders")).toHaveLength(1);
     const list = await p.json(["restore"]);
     expect(list.code, show(list)).toBe(0);
     expect(list.json.data.versions).toEqual([expect.objectContaining({ asset: "orders", kind: "rows", where: "customer = 'test'", rows: 2 })]);
@@ -165,7 +165,7 @@ describe("journey 24: the trash, delete and restore", () => {
     expect(await count(p)).toBe(6);
     expect(await p.rows("select id::INT AS id from orders where customer = 'test' order by id")).toEqual([{ id: 2 }, { id: 5 }]);
     // The table the restore replaced went to the trash first.
-    expect(trashVersions(p, "orders")).toHaveLength(2);
+    expect(await trashVersions(p, "orders")).toHaveLength(2);
     expect((await asset(p, "order_totals")).staleReasons).toContain("input_replaced");
     expect((await p.json(["run", "order_totals"])).code).toBe(0);
     expect(await totals(p)).toEqual([{ status: "paid", orders: 4 }, { status: "test", orders: 2 }]);
@@ -235,7 +235,7 @@ describe("journey 24: the trash, delete and restore", () => {
     expect(s!.details).toMatchObject({ reason: "impact_changed" });
     expect(s!.message).toContain("2 rows");
     expect(await count(p)).toBe(4);
-    expect(trashVersions(p, "orders")).toEqual([]);
+    expect(await trashVersions(p, "orders")).toEqual([]);
 
     // A new token counts the rows as they are now.
     const fresh = await p.json(["delete", "orders", "--where", "status = 'test'"]);

@@ -8,14 +8,14 @@
 // ago and 7 rows deleted from it, one a day, 50 to 44 (a version each, and a trash version each); `gone` deleted 29 days ago.
 //   a. the history builds, and a pass that is not yet due leaves it alone;
 //   b. one pass at T (croft maintain): it keeps what the promise keeps, and the lake reads back every version of it exactly: orders' 5 newest
-//      versions, 5 newest of rowsdel, and the one snapshot only the trash pins; the versions past both limits are gone, from the lake and from
+//      versions, 5 newest of rowsdel, and the snapshots only the trash pins; the versions past both limits are gone, from the lake and from
 //      the trash; what was deleted 29 days ago is restored from the trash, exactly;
 //   c. maintenance by itself: a run a day on is followed by a pass, status and doctor say when it last worked, and --dry-run is read-only;
 //   d. a week of hourly runs over five assets, then a pass, on this lake: the snapshots, files and tables fall to what the kept versions need
 //      (acceptance 1); and its cost in a steady state, a month of hourly runs with a pass a day (the numbers are in scripts/simulate-lake-maintenance.ts).
 //      It has a lake of its own and shares nothing with a to c, so its work starts in beforeAll and runs beside them; the test of d waits for it.
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
-import { existsSync, readdirSync } from "node:fs";
+import { existsSync } from "node:fs";
 import { join } from "node:path";
 import { golden } from "../golden/kit.ts";
 import { type LakeClock, openTestLake, postgresLakeClock, sqliteLakeClock } from "../../src/db/lake-testkit.ts";
@@ -70,6 +70,10 @@ if (!LAKE) {
       const r = await sql(`select count(*)::INT as n from rowsdel AT (VERSION => ${id})`);
       return r.code === 0 ? (r.rows[0]!.n as number) : null;
     };
+
+    /** The versions of an asset's trash, as croft restore lists them. */
+    const versionsOf = async (asset: string): Promise<number> =>
+      ((await p.json(["restore"], { env: { CROFT_NOW: iso(T) } })).json.data.versions as { asset: string }[]).filter((v) => v.asset === asset).length;
 
     const so: number[] = []; // orders' snapshot of version k, at index k
     const sd: number[] = []; // the snapshot of the delete of row k from rowsdel, at index k
@@ -149,9 +153,9 @@ if (!LAKE) {
       const gone = await confirmed(29, ["delete", "gone"]);
       expect(gone.json.data.result.status).toBe("deleted");
       before[8] = gone.id - 2;
-      // The trash holds a version for each deletion, and each notes the snapshot it was taken from.
-      const versions = readdirSync(join(p.stateDir, "trash", "rowsdel")).filter((f) => f.endsWith(".duckdb"));
-      expect(versions.length).toBe(7);
+      // The trash holds a version for each deletion, in the lake (D221): no file is made on this machine.
+      expect(await versionsOf("rowsdel")).toBe(7);
+      expect(existsSync(join(p.stateDir, "trash", "rowsdel"))).toBe(false);
       // Nothing was expired by anything so far: every version still reads back.
       for (let k = 1; k <= 8; k++) expect(await ordersAt(so[k]!), `orders v${k} before the pass`).toBe(k);
       expect(await rowsdelAt(sRowsdel)).toBe(40);
@@ -159,9 +163,10 @@ if (!LAKE) {
       const plan = golden("maintain", await p.croft(["maintain", "--dry-run", "--json"], { env: { CROFT_NOW: iso(T) } }));
       expect(plan.data.status).toBe("planned");
       expect(plan.data.plan.expire).toBeGreaterThan(0);
-      // The trash pins the snapshots its versions were taken from: the five newest deletions of rowsdel (the snapshot before each), and gone's
-      // (the snapshot before the last deletion). The two oldest versions of rowsdel are older than 30 days with five newer, so they pin nothing.
-      expect(plan.data.plan.pins).toEqual(before.slice(3, 9));
+      // The trash pins the snapshots its versions name: for the five newest deletions of rowsdel the snapshot before each and the delete's own
+      // (its rows are read from what that snapshot took away), and for gone's the snapshot before it. The two oldest versions of rowsdel are
+      // older than 30 days with five newer, so they pin nothing.
+      expect(plan.data.plan.pins).toEqual([...before.slice(3, 9), ...sd.slice(3, 8)].sort((a, b) => a - b));
     }, 600_000);
 
     test("b. one pass keeps exactly what the promise keeps, reads it back exactly, drops what is past both limits, and the 29-day-old delete is restored", async () => {
@@ -172,22 +177,20 @@ if (!LAKE) {
       expect(ran.data.report.plan.expired).toBeGreaterThan(0);
       expect(ran.data.report.after.snapshots).toBeLessThan(ran.data.report.before.snapshots);
       expect(ran.data.report.plan.assets).toMatchObject({ orders: 5, rowsdel: 5 });
-      expect(ran.data.report.plan.because.pinned).toBe(6);
+      expect(ran.data.report.plan.because.pinned).toBe(11);
       // orders: its 5 newest versions read back with the rows they had; the 3 older are gone.
       for (let k = 4; k <= 8; k++) expect(await ordersAt(so[k]!), `orders v${k} (the ${9 - k}th newest)`).toBe(k);
       for (let k = 1; k <= 3; k++) expect(await ordersAt(so[k]!), `orders v${k} is past both limits`).toBeNull();
       // rowsdel: after delete k there are 40 - k rows. The states after deletes 2 to 7 read back at the snapshots the trash pins (the newest when
-      // each later delete ran: before[k + 1], `gone`'s for the last), and the newest versions at their own data's snapshot. Not the third
-      // delete's own: the pass's flush of deletes is itself a change of the table, and takes one of the five. The creation and the first
-      // delete are gone.
+      // each later delete ran: before[k + 1], `gone`'s for the last), and the newest versions at their own data's snapshot. The creation and the
+      // first delete are gone.
       for (let k = 2; k <= 7; k++) expect(await rowsdelAt(before[k + 1]!), `rowsdel after delete ${k}: pinned by the trash`).toBe(40 - k);
       for (let k = 4; k <= 7; k++) expect(await rowsdelAt(sd[k]!), `rowsdel after delete ${k}`).toBe(40 - k);
       expect(await rowsdelAt(sd[1]!), "rowsdel after delete 1: past both limits").toBeNull();
       expect(await rowsdelAt(before[2]!), "rowsdel after delete 1, as its run's record left it: past both limits").toBeNull();
       expect(await rowsdelAt(sRowsdel), "rowsdel as made: past both limits").toBeNull();
       // The trash let go of its two oldest versions of rowsdel, by the same rule, and kept the five newest.
-      const versions = readdirSync(join(p.stateDir, "trash", "rowsdel")).filter((f) => f.endsWith(".duckdb"));
-      expect(versions.length).toBe(5);
+      expect(await versionsOf("rowsdel")).toBe(5);
       // What was deleted 29 days ago is in the trash and restores exactly; the lake read of it, as it was, is the pinned snapshot's.
       const list = (await p.json(["restore"], { env: { CROFT_NOW: iso(T) } })).json.data.versions as { asset: string }[];
       expect(list.filter((v) => v.asset === "gone").length).toBe(1);

@@ -376,11 +376,20 @@ export function destructiveNext(env: Envelope): string[] {
     .filter((c) => /croft confirm|--rebuild|--allow-shrink|croft delete|croft restore/.test(c));
 }
 
-/** The versions of `asset` in a project's trash (.croft/trash/<asset>/*.duckdb), oldest first. */
-export function trashVersions(p: Project, asset: string): string[] {
+/** The versions of `asset` in a project's trash, oldest first: .croft/trash/<asset>/*.duckdb, or on a lake what
+ *  croft restore lists (the trash is in the lake, D221). */
+export async function trashVersions(p: Project, asset: string): Promise<string[]> {
+  if (LAKE) {
+    const listed = await p.json(["restore"]);
+    expect(listed.code, show(listed)).toBe(0);
+    return (listed.json.data.versions as { asset: string; path: string }[]).filter((v) => v.asset === asset).map((v) => v.path).reverse();
+  }
   const dir = join(p.stateDir, "trash", asset);
   return existsSync(dir) ? readdirSync(dir).filter((f) => f.endsWith(".duckdb")).sort() : [];
 }
+
+/** Where an asset's trash versions are, as a path's start: the state folder's, or on a lake the lake's. */
+export const trashOf = (asset: string): string => (LAKE ? `lake:trash/${asset}` : join(".croft", "trash", asset));
 
 export const ISO_WITH_OFFSET = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d+)?[+-]\d{2}:\d{2}$/;
 export const RUN_ID = /^r_\d{4}_\d{4}_[0-9a-z]{4}$/;
