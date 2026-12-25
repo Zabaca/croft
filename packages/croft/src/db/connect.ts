@@ -16,7 +16,8 @@ import { availableParallelism, totalmem } from "node:os";
 import { physicalPath } from "../project/root.ts";
 import { basename, dirname, join, resolve } from "node:path";
 import { CroftError } from "../core/errors.ts";
-import { type ModeSpec, modeCredentialDigest, modeDirectories, modeIdentity, modePaths, prepareMode, startMode } from "./modes.ts";
+import { noteLakeFolder } from "./lake-file-missing.ts";
+import { lakeFolder, type ModeSpec, modeCredentialDigest, modeDirectories, modeIdentity, modePaths, prepareMode, startMode } from "./modes.ts";
 
 const DUCKDB_VERSION = version().replace(/^v(?=\d)/, "");
 
@@ -277,6 +278,8 @@ async function applySandbox(instance: DuckDBInstance, conn: DuckDBConnection, sp
   // does not fit) leaves it clean and a retry can succeed. Once the mode starts, any failure leaves the instance part
   // set up, and the instance is marked failed.
   const files = spec.mode ? await prepareMode(spec.mode, spec.profile) : null;
+  const folder = lakeFolder(spec.mode);
+  if (folder) noteLakeFolder(folder);
   try {
     if (spec.mode) await startMode(conn, spec.mode, files!);
     if (paths.length) await conn.run(`SET allowed_paths = [${paths.map(sqlString).join(", ")}]`);

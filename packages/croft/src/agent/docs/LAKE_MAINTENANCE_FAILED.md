@@ -8,11 +8,16 @@ four times with a pause (R2 answered HTTP 500 to three bulk deletes in five days
 worked). This is what is left when it still failed: details.step names it and the message holds its error, with every
 password and key taken out. The steps after it did not run.
 
-Nothing is lost and the lake is usable. Each step can be run again from where the last one stopped: files that a failed
-cleanup did not delete stay listed as waiting for deletion, and the next pass deletes them. Runs, reads and writes carry
-on; a failed pass never fails a run. `croft status` and `croft doctor` show it as a warning until a pass works.
-Another pass is due an hour after the failed one. Nothing runs by itself: the next croft run (or the scheduler's next
-tick, when `croft schedule` is on) makes it, so on a lake nobody runs, `croft maintain` is what tries again.
+A pass that stopped because a file of the lake is gone or cut short, or because the store refused it, is reported as
+LAKE_FILE_MISSING or LAKE_STORE_REFUSED instead (croft docs): waiting does not mend those, and what a lost file held
+cannot be read.
+
+The failed pass loses nothing, and the lake is usable. Each step can be run again from where the last one stopped:
+files that a failed cleanup did not delete stay listed as waiting for deletion, and the next pass deletes them. Runs,
+reads and writes carry on; a failed pass never fails a run. `croft status` and `croft doctor` show it as a warning
+until a pass works. Another pass is due an hour after the failed one. Nothing runs by itself: the next croft run (or
+the scheduler's next tick, when `croft schedule` is on) makes it, so on a lake nobody runs, `croft maintain` is what
+tries again.
 
 What to do:
 - Usually nothing: the next croft run after an hour makes another pass, and `croft doctor` shows whether it worked. A
