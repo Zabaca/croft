@@ -8,8 +8,10 @@
 // the multi-object delete. It checks only WHO is asking, not the request signature: an access key id it does not
 // know gets 403 InvalidAccessKeyId, and a read-only key that writes gets 403 AccessDenied, each echoing the key id
 // in the XML body the way a real store's refusal does (so a test can prove croft redacts it). A bucket it was not
-// given is 404 NoSuchBucket. Objects are files under <root>/<bucket>/.
-import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+// given is 404 NoSuchBucket. Objects are files under <root>/<bucket>/, and no object is held in memory: a GET is sent
+// from the file, an upload's parts wait in files under <root>/.uploads/. The store ends when the process that started
+// it is gone.
+import { closeSync, existsSync, mkdirSync, openSync, readdirSync, readSync, rmSync, statSync, writeSync } from "node:fs";
 import { dirname, join, relative } from "node:path";
 import { createHash, randomUUID } from "node:crypto";
 
@@ -31,16 +33,77 @@ const xml = (status: number, body: string, headers: Record<string, string> = {})
 const err = (status: number, code: string, message: string, extra = "") =>
   xml(status, `<Error><Code>${code}</Code><Message>${message}</Message>${extra}</Error>`);
 const esc = (s: string) => s.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
-const etag = (b: Uint8Array) => `"${createHash("md5").update(b).digest("hex")}"`;
+const uploads = new Map<string, Map<number, { file: string; md5: Buffer }>>();
 
-const uploads = new Map<string, Map<number, Uint8Array>>();
+/** The ETag of each object stored over HTTP, from its content, worked out as it arrived; with what the file was then. */
+const tags = new Map<string, { tag: string; size: number; mtime: number }>();
+
+/** An object's ETag. A file a test wrote or cut short itself is not the one that arrived: its size and time name it, so that the tag
+ *  still changes with the content and nothing is read to say it. */
+function etag(file: string, st: { size: number; mtimeMs: number }): string {
+  const t = tags.get(file);
+  return t && t.size === st.size && t.mtime === st.mtimeMs ? t.tag : `"${st.size.toString(16)}-${Math.trunc(st.mtimeMs * 1000).toString(16)}"`;
+}
+
+function remember(file: string, tag: string): Response {
+  const st = statSync(file);
+  tags.set(file, { tag, size: st.size, mtime: st.mtimeMs });
+  return new Response("", { status: 200, headers: { etag: tag } });
+}
+
+/** A request's body written to `file` as it arrives; its MD5. */
+async function receive(req: Request, file: string): Promise<Buffer> {
+  mkdirSync(dirname(file), { recursive: true });
+  const hash = createHash("md5");
+  const fd = openSync(file, "w");
+  try {
+    if (req.body) for await (const chunk of req.body) {
+      hash.update(chunk);
+      for (let at = 0; at < chunk.byteLength;) at += writeSync(fd, chunk, at);
+    }
+  } finally {
+    closeSync(fd);
+  }
+  return hash.digest();
+}
+
+/** One file of the parts, in their order. */
+function assemble(parts: readonly string[], file: string): void {
+  mkdirSync(dirname(file), { recursive: true });
+  const buf = Buffer.alloc(1 << 20);
+  const out = openSync(file, "w");
+  try {
+    for (const part of parts) {
+      const fd = openSync(part, "r");
+      try {
+        for (let n = readSync(fd, buf); n > 0; n = readSync(fd, buf)) {
+          for (let at = 0; at < n;) at += writeSync(out, buf, at, n - at);
+        }
+      } finally {
+        closeSync(fd);
+      }
+    }
+  } finally {
+    closeSync(out);
+  }
+}
+
+// A test process that is killed, or ends without its teardown, would leave this one serving for ever.
+const parent = process.ppid;
+setInterval(() => {
+  try {
+    process.kill(parent, 0);
+  } catch {
+    process.exit(0);
+  }
+}, 500);
 
 // Faults a test asks for over HTTP (POST /__control?failDeletes=N&status=500, GET /__control for the counts; no key needed, the
 // store is on 127.0.0.1 and a child of the test): the next N requests that delete objects (a bulk delete or a single one) answer
 // `status` and delete nothing, as R2 answered HTTP 500 to bulk deletes on a real lake. Counts say how many deletes were asked for
 // and how many objects went. POST /__control?denyLists=1 makes every listing 403 AccessDenied, as to a key that may read and write but
-// not list, until denyLists=0.
-const faults = { failDeletes: 0, status: 500, denyLists: 0 };
+// not list, until denyLists=0; denyReads=1 does the same to every read of an object, as to a key whose right to read was taken away.
+const faults = { failDeletes: 0, status: 500, denyLists: 0, denyReads: 0 };
 const counts = { deleteRequests: 0, failedDeletes: 0, objectsDeleted: 0 };
 
 function listFiles(dir: string): string[] {
@@ -69,6 +132,7 @@ const server = Bun.serve({
         faults.failDeletes = Number(url.searchParams.get("failDeletes") ?? faults.failDeletes);
         faults.status = Number(url.searchParams.get("status") ?? faults.status);
         faults.denyLists = Number(url.searchParams.get("denyLists") ?? faults.denyLists);
+        faults.denyReads = Number(url.searchParams.get("denyReads") ?? faults.denyReads);
       }
       return new Response(JSON.stringify({ ...faults, ...counts }), { headers: { "content-type": "application/json" } });
     }
@@ -117,7 +181,7 @@ const server = Bun.serve({
         const truncated = left.length > page.length;
         const contents = page.filter((e) => e.key).map((e) => {
           const st = statSync(join(root, bucket, e.name));
-          return `<Contents><Key>${esc(e.name)}</Key><LastModified>${st.mtime.toISOString()}</LastModified><ETag>"x"</ETag><Size>${st.size}</Size><StorageClass>STANDARD</StorageClass></Contents>`;
+          return `<Contents><Key>${esc(e.name)}</Key><LastModified>${st.mtime.toISOString()}</LastModified><ETag>${etag(join(root, bucket, e.name), st)}</ETag><Size>${st.size}</Size><StorageClass>STANDARD</StorageClass></Contents>`;
         });
         const prefixes = page.filter((e) => !e.key).map((e) => e.name);
         const all = page.map((e) => e.name);
@@ -139,46 +203,47 @@ const server = Bun.serve({
       return xml(200, `<InitiateMultipartUploadResult><Bucket>${bucket}</Bucket><Key>${esc(key)}</Key><UploadId>${id}</UploadId></InitiateMultipartUploadResult>`);
     }
     if (m === "PUT" && url.searchParams.has("uploadId")) {
-      const parts = uploads.get(url.searchParams.get("uploadId")!);
+      const id = url.searchParams.get("uploadId")!;
+      const parts = uploads.get(id);
       if (!parts) return err(404, "NoSuchUpload", "no such upload");
-      const body = new Uint8Array(await req.arrayBuffer());
-      parts.set(Number(url.searchParams.get("partNumber")), body);
-      return new Response("", { status: 200, headers: { etag: etag(body) } });
+      const n = Number(url.searchParams.get("partNumber"));
+      const part = join(root, ".uploads", id, String(n));
+      const md5 = await receive(req, part);
+      parts.set(n, { file: part, md5 });
+      return new Response("", { status: 200, headers: { etag: `"${md5.toString("hex")}"` } });
     }
     if (m === "POST" && url.searchParams.has("uploadId")) {
       const id = url.searchParams.get("uploadId")!;
       const parts = uploads.get(id);
       if (!parts) return err(404, "NoSuchUpload", "no such upload");
-      const buf = Buffer.concat([...parts.entries()].sort((a, b) => a[0] - b[0]).map(([, b]) => b));
-      mkdirSync(dirname(file), { recursive: true });
-      writeFileSync(file, buf);
+      const ordered = [...parts.entries()].sort((a, b) => a[0] - b[0]).map(([, p]) => p);
+      assemble(ordered.map((p) => p.file), file);
       uploads.delete(id);
-      return xml(200, `<CompleteMultipartUploadResult><Bucket>${bucket}</Bucket><Key>${esc(key)}</Key><ETag>"m"</ETag></CompleteMultipartUploadResult>`);
+      rmSync(join(root, ".uploads", id), { recursive: true, force: true });
+      // As S3 names a multipart object: the MD5 of the parts' MD5s, and how many there were.
+      const tag = `"${createHash("md5").update(Buffer.concat(ordered.map((p) => p.md5))).digest("hex")}-${ordered.length}"`;
+      remember(file, tag);
+      return xml(200, `<CompleteMultipartUploadResult><Bucket>${bucket}</Bucket><Key>${esc(key)}</Key><ETag>${tag}</ETag></CompleteMultipartUploadResult>`);
     }
-    if (m === "PUT") {
-      const body = new Uint8Array(await req.arrayBuffer());
-      mkdirSync(dirname(file), { recursive: true });
-      writeFileSync(file, body);
-      return new Response("", { status: 200, headers: { etag: etag(body) } });
-    }
+    if (m === "PUT") return remember(file, `"${(await receive(req, file)).toString("hex")}"`);
     if (m === "DELETE") {
       counts.objectsDeleted++;
       rmSync(file, { force: true });
       return new Response(null, { status: 204 });
     }
     if (m === "GET" || m === "HEAD") {
+      if (faults.denyReads) return m === "HEAD" ? new Response(null, { status: 403 }) : err(403, "AccessDenied", "Access Denied");
       if (!existsSync(file) || statSync(file).isDirectory()) return m === "HEAD" ? new Response(null, { status: 404 }) : err(404, "NoSuchKey", "The specified key does not exist.", `<Key>${esc(key)}</Key>`);
       const st = statSync(file);
-      const data = readFileSync(file);
-      const headers = { "last-modified": st.mtime.toUTCString(), etag: etag(data), "accept-ranges": "bytes" };
+      const headers = { "last-modified": st.mtime.toUTCString(), etag: etag(file, st), "accept-ranges": "bytes" };
       if (m === "HEAD") return new Response(null, { status: 200, headers: { ...headers, "content-length": String(st.size) } });
       const range = /^bytes=(\d+)-(\d*)$/.exec(req.headers.get("range") ?? "");
       if (range) {
         const from = Number(range[1]);
         const to = range[2] ? Math.min(Number(range[2]), st.size - 1) : st.size - 1;
-        return new Response(data.subarray(from, to + 1), { status: 206, headers: { ...headers, "content-range": `bytes ${from}-${to}/${st.size}` } });
+        return new Response(Bun.file(file).slice(from, to + 1), { status: 206, headers: { ...headers, "content-range": `bytes ${from}-${to}/${st.size}` } });
       }
-      return new Response(data, { status: 200, headers });
+      return new Response(Bun.file(file), { status: 200, headers });
     }
     return err(405, "MethodNotAllowed", "method not allowed");
   },
