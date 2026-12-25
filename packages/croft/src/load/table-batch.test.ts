@@ -1,15 +1,15 @@
 import { afterAll, describe, expect, test } from "bun:test";
-import { mkdirSync, mkdtempSync, realpathSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { mkdirSync, realpathSync } from "node:fs";
 import { join } from "node:path";
 import { CroftError } from "../core/errors.ts";
 import { closeAllWarehouses, type DuckWarehouse, openWarehouse } from "../db/warehouse.ts";
 import { kindOfType, tableBatch } from "./table-batch.ts";
+import { testDir } from "../core/temp-testkit.ts";
 
 afterAll(() => closeAllWarehouses());
 
 function warehouse(): DuckWarehouse {
-  const root = realpathSync(mkdtempSync(join(tmpdir(), "croft-tbatch-")));
+  const root = realpathSync(testDir("tbatch"));
   mkdirSync(join(root, ".croft"));
   mkdirSync(join(root, "files"));
   return openWarehouse({ path: join(root, "warehouse.duckdb"), mode: "read_write", timezone: "UTC", root, stateDir: join(root, ".croft"), register: false, isTTY: false });

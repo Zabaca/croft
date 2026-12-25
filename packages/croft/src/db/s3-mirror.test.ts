@@ -1,11 +1,11 @@
 // The read-only S3 client a lake's backup uses (db/s3-mirror.ts; DESIGN.md D151): the signature against AWS's published example, and a listing
 // and a download against the test store (which pages its listings at the size it is asked for).
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
-import { mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { mkdirSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { startS3, type TestS3 } from "./mode-testkit.ts";
 import { downloadObject, listObjects, objectSize, type S3Access, S3Failure, signV4 } from "./s3-mirror.ts";
+import { testDir } from "../core/temp-testkit.ts";
 
 describe("AWS signature version 4", () => {
   test("is AWS's own worked example (IAM ListUsers, 2015-08-30)", () => {
@@ -25,7 +25,7 @@ let s3: TestS3;
 let dir: string;
 beforeAll(async () => {
   s3 = await startS3({ buckets: ["lakeb"], keys: { RKEY: "ro", WKEY: "rw" } });
-  dir = mkdtempSync(join(tmpdir(), "croft-s3mirror-"));
+  dir = testDir("s3mirror");
   for (let i = 0; i < 25; i++) {
     const f = join(s3.root, "lakeb", "proj", "main", "t", `f${String(i).padStart(2, "0")} & more.parquet`);
     mkdirSync(join(f, ".."), { recursive: true });

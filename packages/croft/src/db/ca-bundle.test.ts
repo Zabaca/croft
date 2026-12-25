@@ -1,12 +1,12 @@
 // Finding this machine's CA bundle (db/ca-bundle.ts, DESIGN.md D159). The disk is a parameter, so no test depends on what this machine
 // happens to have installed.
 import { afterEach, describe, expect, test } from "bun:test";
-import { mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { rootCertificates } from "node:tls";
 import { CroftError } from "../core/errors.ts";
 import { bunRootsPath, CA_BUNDLES, caSource, findCaBundle, systemCaBundle } from "./ca-bundle.ts";
+import { testDir } from "../core/temp-testkit.ts";
 
 const has = (...paths: string[]) => (p: string) => paths.includes(p);
 
@@ -35,7 +35,7 @@ describe("the system CA bundle", () => {
 describe("a machine with no CA bundle", () => {
   const made: string[] = [];
   const temp = () => {
-    const d = mkdtempSync(join(tmpdir(), "croft-ca-"));
+    const d = testDir("ca");
     made.push(d);
     return d;
   };

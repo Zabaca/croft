@@ -2,12 +2,12 @@
 // hashes below are what the published croft 0.6.0 computes for these projects, on each Bun croft is tested on: to
 // make them again, run its tsFingerprint on the same files.
 import { afterAll, describe, expect, test } from "bun:test";
-import { mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { mkdirSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { tsFingerprint } from "./ts-asset.ts";
+import { testDir } from "../core/temp-testkit.ts";
 
-const base = realpathSync(mkdtempSync(join(tmpdir(), "croft-hash-06-")));
+const base = realpathSync(testDir("hash-06"));
 afterAll(() => rmSync(base, { recursive: true, force: true }));
 
 const dependency = (name: string, more: Record<string, unknown> = {}) => ({

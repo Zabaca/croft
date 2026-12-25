@@ -2,7 +2,7 @@
 // the ping; the after command, its environment, its time limit and what stops it. The addresses are a mock server's.
 import { afterAll, afterEach, beforeEach, describe, expect, spyOn, test } from "bun:test";
 import { existsSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
-import { join } from "node:path";
+import { basename, join } from "node:path";
 import type { Server } from "bun";
 import { closeAllWarehouses } from "../db/warehouse.ts";
 import * as leases from "../history/leases.ts";
@@ -160,7 +160,7 @@ describe("a good run", () => {
     // Told apart from an alert by its first words and by a field, with the source and since when.
     expect(alert()).toMatchObject({ ok: true, exit: 0, outcome: "old_data", oldSources: old, data: { status: "succeeded" } });
     const since = `${old[0]!.loadedAt.slice(0, 10)} ${old[0]!.loadedAt.slice(11, 16)} UTC`;
-    expect(alert().text).toStartWith("croft OK, old data: croft-run-");
+    expect(alert().text).toStartWith(`croft OK, old data: ${basename(root)}: `);
     expect(alert().text).toContain(`: The run succeeded and the after command ran, with old data: items since ${since} (`);
     expect(alert().text).toContain("See it with: croft logs items --failed");
 
@@ -232,7 +232,7 @@ export default transform({
     expect((await unattended(root, ["--job", "nightly"])).code).toBe(0);
     expect(alerts()).toHaveLength(1);
     const [first, second] = alerts()[0]!.body.split("\n");
-    expect(first).toStartWith("croft OK, old data: croft-run-");
+    expect(first).toStartWith(`croft OK, old data: ${basename(root)}`);
     expect(first).toEndWith(" (nightly)");
     expect(second).toStartWith("The run succeeded and the after command ran, with old data: items since ");
   });
@@ -675,11 +675,12 @@ describe("an alert or a ping that cannot be sent", () => {
 
 test("plain text posts one line each of title and message", async () => {
   world.down = 400;
-  const r = await unattended(project({ notify: { webhookSecret: "WEBHOOK_URL", webhookFormat: "text" } }));
+  const root = project({ notify: { webhookSecret: "WEBHOOK_URL", webhookFormat: "text" } });
+  const r = await unattended(root);
   expect(r.code).toBe(1);
   expect(alerts()).toHaveLength(1);
   expect(alerts()[0]!.type).toBe("text/plain; charset=utf-8");
-  expect(alerts()[0]!.body.split("\n")[0]).toStartWith("croft: croft-run-");
+  expect(alerts()[0]!.body.split("\n")[0]).toStartWith(`croft: ${basename(root)}`);
   expect(alerts()[0]!.body.split("\n")[1]).toStartWith("items failed in an unattended run: HTTP_ERROR: ");
 });
 

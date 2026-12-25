@@ -1,6 +1,5 @@
 import { afterAll, describe, expect, test } from "bun:test";
-import { mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { mkdirSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { CroftError } from "../core/errors.ts";
 import { scanJson } from "./json-locate.ts";
@@ -8,8 +7,9 @@ import {
   afterSecretNames, alertSecretNames, configProblems, findRoot, loadProject, looseAlertSettings, parseConfig, physicalPath, readConfig, relocationDir,
   syncedLocation, type ConfigIssue, validateConfig,
 } from "./root.ts";
+import { testDir } from "../core/temp-testkit.ts";
 
-const base = realpathSync(mkdtempSync(join(tmpdir(), "croft-root-")));
+const base = realpathSync(testDir("root"));
 afterAll(() => rmSync(base, { recursive: true, force: true }));
 
 let n = 0;

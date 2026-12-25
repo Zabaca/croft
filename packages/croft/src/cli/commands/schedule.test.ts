@@ -4,8 +4,8 @@
 // fraction of a second, and a fake scheduler view (schedule/due.ts is another builder's).
 import { afterAll, afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { spawnSync } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
-import { tmpdir, userInfo } from "node:os";
+import { existsSync, mkdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { userInfo } from "node:os";
 import { join } from "node:path";
 import { CroftError } from "../../core/errors.ts";
 import { RunsDb } from "../../history/runs-db.ts";
@@ -20,6 +20,7 @@ import { COMMANDS } from "./index.ts";
 import { cleanup, cli, makeProject, type TestProject } from "./inspect-testkit.ts";
 import { agoText, clockText, fireText, guardRealHome, homeShort, parseFor, passwdHome, readScheduling, runSchedule, schedule, type ScheduleDeps, schedulingJson, SINCE_KEY, staleProblem } from "./schedule.ts";
 import { spanText } from "../../core/time.ts";
+import { testDir } from "../../core/temp-testkit.ts";
 
 afterAll(async () => {
   cleanupChildren();
@@ -38,7 +39,7 @@ let env: Record<string, string>;
 let p: TestProject;
 
 beforeEach(() => {
-  tmp = realpathSync(mkdtempSync(join(tmpdir(), "croft-schedule-")));
+  tmp = realpathSync(testDir("schedule"));
   userHome = join(tmp, "Users", "ada");
   mkdirSync(userHome, { recursive: true });
   label = `dev.croft.test-${process.pid}-${Math.random().toString(36).slice(2, 8)}`;

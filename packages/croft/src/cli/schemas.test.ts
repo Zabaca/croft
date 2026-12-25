@@ -3,14 +3,14 @@
 // command the registry has, and schemaFor() serves them. How the generator maps a type is checked on small types
 // here; tests/golden runs every command's --json and validates it against these files.
 import { afterAll, describe, expect, test } from "bun:test";
-import { mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { buildSchemas, type JsonSchema, SCHEMAS_OUT, staleSchemaFiles, typeSchema, writeSchemas } from "../../scripts/build-schemas.ts";
 import { schemaKeywords, validate } from "../../tests/golden/validator.ts";
 import { CroftError } from "../core/errors.ts";
 import { COMMANDS } from "./commands/index.ts";
 import { envelopeSchema, isSchemaCommand, SCHEMA_COMMANDS, schemaFile, schemaFor, SCHEMAS_DIR } from "./schemas.ts";
+import { testDir } from "../core/temp-testkit.ts";
 
 const made: string[] = [];
 afterAll(() => {
@@ -18,7 +18,7 @@ afterAll(() => {
 });
 
 function temp(): string {
-  const d = mkdtempSync(join(tmpdir(), "croft-schemas-"));
+  const d = testDir("schemas");
   made.push(d);
   return d;
 }

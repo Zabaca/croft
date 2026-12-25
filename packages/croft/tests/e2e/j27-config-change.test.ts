@@ -11,7 +11,6 @@
 //      part stays with its cursor, and the next run asks the API for what comes after it;
 //   e. EMPTY_EXTRACT: an ingest with a lookback gets [] although its window held rows: a warning, nothing removed.
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
-import { join } from "node:path";
 import {
   cleanupAll, codes, destructiveNext, type Envelope, findProblem, initProject, json, type MockApi, mockApi, type Project, show, stepOf,
   trashVersions,

@@ -2,13 +2,13 @@
 // rows must pass before its parts may commit, and the staging that cuts the rows into parts and commits them.
 // The run half (commits through the write lease, crashes, resume) is in run/ingest-partial.test.ts.
 import { afterAll, afterEach, describe, expect, test } from "bun:test";
-import { existsSync, mkdtempSync, readFileSync, realpathSync, rmSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { existsSync, readFileSync, realpathSync, rmSync } from "node:fs";
 import { join } from "node:path";
 import { CroftError } from "../core/errors.ts";
 import { cursorValues, monotoneTracker, PARTIAL_COMMIT, PARTIAL_COMMIT_MS, PARTIAL_COMMIT_ROWS, PartialCommitFailed, stageInParts,
   type StageInPartsOptions } from "./partial.ts";
 import type { StageManifestFile } from "./stage.ts";
+import { testDir } from "../core/temp-testkit.ts";
 
 const rawJSON = (JSON as unknown as { rawJSON(text: string): unknown }).rawJSON;
 
@@ -185,7 +185,7 @@ describe("cursorValues", () => {
 // ---------------------------------------------------------------------------------------------------------
 
 function tempDir(): string {
-  const d = realpathSync(mkdtempSync(join(tmpdir(), "croft-partial-")));
+  const d = realpathSync(testDir("partial"));
   dirs.push(d);
   return d;
 }

@@ -1,6 +1,5 @@
 import { afterAll, describe, expect, test } from "bun:test";
-import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { mkdirSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { dirname, join, relative, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import ts from "typescript";
@@ -13,6 +12,7 @@ import {
   AGENT_PATH, agentMd, BLOCK_END, BLOCK_START, claudeBlock, croftJson, CROFT_VERSION, findBlock, gitignorePatterns,
   packageJson, scaffold, SKILL_PATH, skillMd, skillStamp, tsconfigJson, UnbalancedBlock, upsertBlock,
 } from "./templates.ts";
+import { testDir } from "../core/temp-testkit.ts";
 
 const DESIGN = readFileSync(new URL("../../../../DESIGN.md", import.meta.url), "utf8");
 
@@ -288,7 +288,7 @@ describe("project templates", () => {
 // all check a transform's rows against its inputs' columns. These tests type-check a project exactly as croft init
 // writes it, with the TypeScript this package pins, against this package's own source.
 describe("the tsconfig.json croft init writes takes in .croft/types", () => {
-  const base = realpathSync(mkdtempSync(join(tmpdir(), "croft-tsconfig-")));
+  const base = realpathSync(testDir("tsconfig"));
   afterAll(() => rmSync(base, { recursive: true, force: true }));
   const PKG = fileURLToPath(new URL("../../", import.meta.url));
   let n = 0;

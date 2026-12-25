@@ -120,6 +120,11 @@ jobs:
         run: |
           files=$(bun scripts/shard-files.ts ${{ matrix.shard }} 7)
           bun test --timeout 60000 $files
+      # A test's temp folder goes when its file has run (packages/croft/src/core/temp-testkit.ts). The runner's /tmp starts with none.
+      - name: the tests left no temp folder
+        run: |
+          left=$(find "${TMPDIR:-/tmp}" -maxdepth 1 -name 'croft-*')
+          test -z "$left" || { printf 'left behind:\n%s\n' "$left"; exit 1; }
 
   # Smoke: what every platform and Bun must do on a pull request, in a minute or two (scripts/smoke.ts, DESIGN.md D191): a fresh project
   # runs a pipeline and answers a query, croft serve starts in server mode, answers a key and stops, and the DuckDB extension files pinned for
@@ -204,6 +209,11 @@ jobs:
         env:
           CROFT_EXTENSION_DIR: ${{ runner.temp }}/croft-extensions
         run: bun scripts/random-edits.ts --bun "$(command -v bun)" --bun "$RUNNER_TEMP/bun-floor/node_modules/@oven/bun-linux-x64/bin/bun"
+      # A test's temp folder goes when its file has run (packages/croft/src/core/temp-testkit.ts). The runner's /tmp starts with none.
+      - name: the tests left no temp folder
+        run: |
+          left=$(find "${TMPDIR:-/tmp}" -maxdepth 1 -name 'croft-*')
+          test -z "$left" || { printf 'left behind:\n%s\n' "$left"; exit 1; }
 
   # The suite with croft's bookkeeping kept as a lake keeps it, an append-only log on a plain DuckDB file (DESIGN.md D132): no Postgres for
   # the lake, no lake. A job of its own, beside the others, so neither run lengthens the other. One platform is enough, since the log is
@@ -277,6 +287,11 @@ jobs:
           CROFT_BOOKKEEPING: log
           CROFT_EXTENSION_DIR: ${{ runner.temp }}/croft-extensions
         run: bun test --timeout 60000 --shard=${{ matrix.shard }}/2
+      # A test's temp folder goes when its file has run (packages/croft/src/core/temp-testkit.ts). The runner's /tmp starts with none.
+      - name: the tests left no temp folder
+        run: |
+          left=$(find "${TMPDIR:-/tmp}" -maxdepth 1 -name 'croft-*')
+          test -z "$left" || { printf 'left behind:\n%s\n' "$left"; exit 1; }
 
   # The end-to-end journeys again with every project's warehouse in a lake (DESIGN.md D146): a SQLite catalog and a local folder in one job,
   # a Postgres catalog and an S3-compatible store (children of the test, never services) in the other. Each is a job of its own with its own
@@ -342,6 +357,11 @@ jobs:
           CROFT_E2E_LAKE: local
           CROFT_EXTENSION_DIR: ${{ runner.temp }}/croft-extensions
         run: bun test --timeout 60000 --shard=${{ matrix.shard }}/4 tests/e2e
+      # A test's temp folder goes when its file has run (packages/croft/src/core/temp-testkit.ts). The runner's /tmp starts with none.
+      - name: the tests left no temp folder
+        run: |
+          left=$(find "${TMPDIR:-/tmp}" -maxdepth 1 -name 'croft-*')
+          test -z "$left" || { printf 'left behind:\n%s\n' "$left"; exit 1; }
 
   test-lake-postgres:
     name: ubuntu-24.04 · bun 1.3.14 · journeys on a Postgres lake · shard ${{ matrix.shard }}/5
@@ -422,6 +442,11 @@ jobs:
         run: |
           bun scripts/fetch-old-duckdb.ts "$RUNNER_TEMP/old-duckdb"
           CROFT_TEST_OLD_DUCKDB="$RUNNER_TEMP/old-duckdb/node" CROFT_TEST_OLD_EXTENSIONS="$RUNNER_TEMP/old-duckdb/ext" bun test --timeout 60000 src/db/lake-reader-recipe.test.ts src/db/old-extension-pins.test.ts
+      # A test's temp folder goes when its file has run (packages/croft/src/core/temp-testkit.ts). The runner's /tmp starts with none.
+      - name: the tests left no temp folder
+        run: |
+          left=$(find "${TMPDIR:-/tmp}" -maxdepth 1 -name 'croft-*')
+          test -z "$left" || { printf 'left behind:\n%s\n' "$left"; exit 1; }
 
   # Smoke: Alpine (musl) installs and prints its version, and a fresh project runs its example and answers a query.
   # Two machines writing one lake (DESIGN.md D215), each a container with its own disk, host name and processes, on the
@@ -471,6 +496,11 @@ jobs:
           CROFT_CONTAINERS: "1"
           CROFT_EXTENSION_DIR: ${{ runner.temp }}/croft-extensions
         run: bun test --timeout 600000 tests/containers
+      # A test's temp folder goes when its file has run (packages/croft/src/core/temp-testkit.ts). The runner's /tmp starts with none.
+      - name: the tests left no temp folder
+        run: |
+          left=$(find "${TMPDIR:-/tmp}" -maxdepth 1 -name 'croft-*')
+          test -z "$left" || { printf 'left behind:\n%s\n' "$left"; exit 1; }
 
   alpine:
     name: alpine smoke

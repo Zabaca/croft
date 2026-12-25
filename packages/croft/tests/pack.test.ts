@@ -7,9 +7,9 @@
 // has it. Skipped, with a note, where npm is not installed.
 import { afterAll, expect, test } from "bun:test";
 import { spawnSync } from "node:child_process";
-import { cpSync, existsSync, mkdtempSync, readFileSync, realpathSync, rmSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { cpSync, existsSync, readFileSync, realpathSync, rmSync } from "node:fs";
 import { dirname, join, relative, resolve, sep } from "node:path";
+import { testDir } from "../src/core/temp-testkit.ts";
 
 const PKG = resolve(import.meta.dir, "..");
 const NPM = Bun.which("npm");
@@ -22,7 +22,7 @@ afterAll(() => {
 
 /** The package as a clean checkout has it: no dist/ (git-ignored, built by prepack) and no node_modules. */
 function cleanCheckout(): string {
-  const dir = join(realpathSync(mkdtempSync(join(tmpdir(), "croft-pack-"))), "croft");
+  const dir = join(realpathSync(testDir("pack")), "croft");
   made.push(dirname(dir));
   cpSync(PKG, dir, {
     recursive: true,

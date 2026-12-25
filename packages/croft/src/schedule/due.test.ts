@@ -3,8 +3,7 @@
 // a tick with nothing changed from importing any asset code, keyed by everything a code hash covers, and never
 // importing code nobody has run.
 import { afterAll, describe, expect, test } from "bun:test";
-import { mkdtempSync, realpathSync, rmSync, utimesSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { realpathSync, rmSync, utimesSync, writeFileSync } from "node:fs";
 import { join, relative } from "node:path";
 import { problem } from "../core/errors.ts";
 import { currentIdentity } from "../core/proc.ts";
@@ -24,6 +23,7 @@ import {
   approveAll, built, DEAD, factsOf, imports, recordSkip, recordStep, rezone, type SchedProject, schedProject, scheduledIngest, scheduleStateOf,
   scheduling,
 } from "./scheduler-testkit.ts";
+import { testDir } from "../core/temp-testkit.ts";
 
 const outside: string[] = [];
 afterAll(() => {
@@ -423,7 +423,7 @@ describe("groups: one run per connected group of due assets", () => {
 
 describe("the facts cache covers everything a TS asset's code hash covers", () => {
   test("an edit to helpers/, a JSON map or code outside the project is seen; run by hand, it is released on the next look with no file change", async () => {
-    const away = mkdtempSync(join(tmpdir(), "croft-outside-"));
+    const away = testDir("outside");
     outside.push(away);
     const shared = join(away, "shared.ts");
     writeFileSync(shared, `export const shared = "s1";\n`);

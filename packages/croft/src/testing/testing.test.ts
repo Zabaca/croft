@@ -1,8 +1,9 @@
 import { afterAll, describe, expect, test } from "bun:test";
 import { execFileSync } from "node:child_process";
-import { existsSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, readdirSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
 import { Agent, request } from "node:http";
 import { join } from "node:path";
+import { testDir } from "../core/temp-testkit.ts";
 import { cleanupProjects, cli, makeProject, writeFiles } from "../run/testkit.ts";
 import { build, type TestRequest } from "./index.ts";
 import { maySetSecrets } from "./code.ts";
@@ -650,7 +651,8 @@ export default ingest({ secrets: [KEY], async *rows() { yield [{ id: 1, v: proce
   const run = async (files: Record<string, string>, secrets: Record<string, string>) => {
     const kit = globalThis as { kitSaw?: string[] };
     kit.kitSaw = [];
-    const built = await build("a", { root: makeProject(files), secrets });
+    // One folder down, so that a file a case keeps outside its project is in a folder of this file's.
+    const built = await build("a", { root: makeProject(files, { dir: join(realpathSync(testDir("kit")), "app") }), secrets });
     return { v: (built.rows("a")[0] as Record<string, string>).v, saw: kit.kitSaw };
   };
   const withReal = async (name: string, work: () => Promise<void>) => {

@@ -2,14 +2,14 @@
 // package, as in a user's project), and a Bun.serve mock API with the pagination styles and failure modes of
 // DESIGN.md §10 "End-to-end fixture projects". Not imported by the engine.
 import { type ChildProcess, spawn } from "node:child_process";
-import { mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { mkdirSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import type { Server } from "bun";
 import { bookkeepingEnv } from "../db/bookkeeping-testkit.ts";
 import { ProjectEnv } from "../project/env.ts";
 import { loadProject, type Project } from "../project/root.ts";
 import { executeRun, type RunnerOptions, type RunOutcome } from "./runner.ts";
+import { testDir } from "../core/temp-testkit.ts";
 
 export const PKG = resolve(import.meta.dir, "../..");
 export const MAIN = join(PKG, "src", "cli", "main.ts");
@@ -17,8 +17,8 @@ export const MAIN = join(PKG, "src", "cli", "main.ts");
 const made: string[] = [];
 
 /** A project in a temp folder: croft.json, node_modules/@zabaca/croft → this package, and the given files. */
-export function makeProject(files: Record<string, string>, o: { timezone?: string; config?: Record<string, unknown> } = {}): string {
-  const root = realpathSync(mkdtempSync(join(tmpdir(), "croft-run-")));
+export function makeProject(files: Record<string, string>, o: { timezone?: string; config?: Record<string, unknown>; dir?: string } = {}): string {
+  const root = o.dir ?? realpathSync(testDir("run"));
   made.push(root);
   mkdirSync(join(root, "node_modules", "@zabaca"), { recursive: true });
   symlinkSync(PKG, join(root, "node_modules", "@zabaca", "croft"));

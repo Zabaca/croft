@@ -1,14 +1,14 @@
 import { describe, expect, test } from "bun:test";
-import { existsSync, mkdtempSync, readFileSync, readdirSync, realpathSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { existsSync, readFileSync, readdirSync, realpathSync } from "node:fs";
 import { join } from "node:path";
 import { CroftError } from "../core/errors.ts";
 import {
   canonicalJson, cleanColumnName, ColumnNamer, MANIFEST_FILE, parseJsonLossless, readStageManifest, STAGE_FILE,
   UnserializableError, writeStage, type StageOptions,
 } from "./stage.ts";
+import { testDir } from "../core/temp-testkit.ts";
 
-const tmp = () => realpathSync(mkdtempSync(join(tmpdir(), "croft-stage-")));
+const tmp = () => realpathSync(testDir("stage"));
 const stage = (source: StageOptions["source"], o: Partial<StageOptions> = {}) =>
   writeStage({ dir: join(tmp(), "staging", "r_1", "a"), asset: "a", runId: "r_1", source, ...o });
 const lines = (path: string) => readFileSync(path, "utf8").trimEnd().split("\n").map((l) => JSON.parse(l));

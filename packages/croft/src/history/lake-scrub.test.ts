@@ -1,8 +1,7 @@
 // What a lake is not given (history/lake-scrub.ts, and the record lake-history.ts makes of a run): no .env value, and no
 // password or signature a URL holds, though nothing told croft of it.
 import { afterAll, describe, expect, test } from "bun:test";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { mkdirSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { ProjectEnv } from "../project/env.ts";
 import type { Project } from "../project/root.ts";
@@ -10,6 +9,7 @@ import { recordOf } from "./lake-history.ts";
 import { scrubRecord, scrubText, staysHere } from "./lake-scrub.ts";
 import { logDir, logPath } from "./logs.ts";
 import { RunsDb } from "./runs-db.ts";
+import { testDir } from "../core/temp-testkit.ts";
 
 const made: string[] = [];
 afterAll(() => {
@@ -18,7 +18,7 @@ afterAll(() => {
 
 /** A project folder whose .env holds `lines`. */
 function withEnv(...lines: string[]): { root: string; env: ProjectEnv } {
-  const root = mkdtempSync(join(tmpdir(), "croft-scrub-"));
+  const root = testDir("scrub");
   made.push(root);
   writeFileSync(join(root, ".env"), `${lines.join("\n")}\n`);
   return { root, env: ProjectEnv.load(root, {}) };

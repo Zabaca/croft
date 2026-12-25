@@ -29,7 +29,7 @@ let p: Project;
 let outside: string;
 beforeAll(async () => {
   ({ project: p } = await initProject());
-  outside = tempDir("croft-e2e-outside-");
+  outside = tempDir("e2e-outside");
   p.write("assets/orders.ts", ORDERS);
   const r = await p.json(["run", "orders"]);
   if (r.code !== 0) throw new Error(show(r));

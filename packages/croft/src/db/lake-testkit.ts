@@ -11,6 +11,7 @@ import type { LakeConnection } from "./lake.ts";
 import type { ModeSpec } from "./modes.ts";
 import type { DuckWarehouse } from "./warehouse.ts";
 import { postgresBin, startPostgres, startS3, type TestPostgres, type TestS3 } from "./mode-testkit.ts";
+import { testDir } from "../core/temp-testkit.ts";
 
 export const WRITER_LOGIN = { user: "lakew", password: "test-writer-password" };
 export const READER_LOGIN = { user: "laker", password: "test-reader-password" };
@@ -225,10 +226,8 @@ export interface TestLake {
  * registered under paths of their own, so one process holds many lakes.
  */
 export async function openTestLake(kind: TestLakeKind, o: { extensionDir: string; rig?: LakeRig; waits?: Partial<{ offTtyMs: number }>; stateDir?: string }): Promise<TestLake> {
-  const { mkdtempSync } = await import("node:fs");
-  const { tmpdir } = await import("node:os");
   const { openWarehouse } = await import("./warehouse.ts");
-  const root = mkdtempSync(join(tmpdir(), "croft-testlake-"));
+  const root = testDir("testlake");
   const stateDir = o.stateDir ?? join(root, ".croft");
   mkdirSync(stateDir, { recursive: true });
   let conn: LakeConnection;

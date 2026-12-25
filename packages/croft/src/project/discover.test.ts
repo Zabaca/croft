@@ -1,10 +1,10 @@
 import { afterAll, describe, expect, test } from "bun:test";
-import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { mkdirSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { discoverAssets, nameProblem, plural, sqlKeywordNames, suggestName } from "./discover.ts";
+import { testDir } from "../core/temp-testkit.ts";
 
-const base = realpathSync(mkdtempSync(join(tmpdir(), "croft-discover-")));
+const base = realpathSync(testDir("discover"));
 afterAll(() => rmSync(base, { recursive: true, force: true }));
 
 let n = 0;

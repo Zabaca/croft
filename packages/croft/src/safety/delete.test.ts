@@ -1,6 +1,5 @@
 import { afterAll, describe, expect, test } from "bun:test";
-import { mkdirSync, mkdtempSync, realpathSync, rmSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { mkdirSync, realpathSync, rmSync } from "node:fs";
 import { join } from "node:path";
 import { DuckDBInstance } from "@duckdb/node-api";
 import { CroftError } from "../core/errors.ts";
@@ -10,6 +9,7 @@ import { deleteImpact, deleteTable, deleteWhere, downstreamOf, replacedStamp } f
 import { detectOutOfBand } from "./guards.ts";
 import { listTrash } from "./trash.ts";
 import { seedState } from "../db/bookkeeping-testkit.ts";
+import { testDir } from "../core/temp-testkit.ts";
 
 const dirs: string[] = [];
 afterAll(async () => {
@@ -18,7 +18,7 @@ afterAll(async () => {
 });
 
 function warehouse(): { w: DuckWarehouse; state: string } {
-  const root = realpathSync(mkdtempSync(join(tmpdir(), "croft-delete-")));
+  const root = realpathSync(testDir("delete"));
   dirs.push(root);
   const state = join(root, ".croft");
   mkdirSync(join(root, "files"), { recursive: true });

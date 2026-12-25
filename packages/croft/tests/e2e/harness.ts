@@ -9,13 +9,14 @@
 // Run: `bun test tests/e2e` from packages/croft (it is also part of the whole `bun test`). Journeys that hit a
 // reported product bug keep their assertions in bugTest() (test.failing); `CROFT_E2E_BUGS=1 bun test tests/e2e`
 // runs those as plain tests to show each bug's actual failure.
-import { mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, symlinkSync, unlinkSync, writeFileSync, existsSync } from "node:fs";
+import { mkdirSync, readdirSync, readFileSync, realpathSync, symlinkSync, unlinkSync, writeFileSync, existsSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import type { Server } from "bun";
 import { expect, test } from "bun:test";
 import { BUN_FLOOR } from "../../src/cli/version.ts";
 import { bookkeepingEnv } from "../../src/db/bookkeeping-testkit.ts";
+import { testDir } from "../../src/core/temp-testkit.ts";
 import { resolveExtensionDir } from "../../src/db/extension-files.ts";
 import { lakeRigReady, type LakeRig, startLakeRig, useLake } from "../../src/db/lake-testkit.ts";
 
@@ -74,7 +75,6 @@ export interface CliResult {
 export type Envelope = Record<string, any>;
 
 const spawned = new Set<ReturnType<typeof Bun.spawn>>();
-const temps: string[] = [];
 
 /** A clean environment: no .env values from this process, no colors, fast retries between attempts. */
 export function baseEnv(extra: Record<string, string> = {}): Record<string, string> {
@@ -159,10 +159,8 @@ export async function until<T>(fn: () => T | undefined | null | false | Promise<
 // ---------------------------------------------------------------------------------------------------------
 // Projects
 
-export function tempDir(prefix = "croft-e2e-"): string {
-  const d = realpathSync(mkdtempSync(join(tmpdir(), prefix)));
-  temps.push(d);
-  return d;
+export function tempDir(label = "e2e"): string {
+  return realpathSync(testDir(label));
 }
 
 export class Project {
@@ -263,7 +261,7 @@ export async function lakeRig(): Promise<LakeRig> {
   return (rig ??= startLakeRig());
 }
 
-/** Kill whatever croft processes a test left behind and delete the temp folders. */
+/** Kill whatever croft processes a test left behind. Their temp folders go when the test file ends (tests/file-guard.ts). */
 export async function cleanupAll(): Promise<void> {
   if (rig) {
     const r = rig;
@@ -276,7 +274,6 @@ export async function cleanupAll(): Promise<void> {
     } catch { /* gone */ }
   }
   spawned.clear();
-  for (const d of temps.splice(0)) rmSync(d, { recursive: true, force: true });
 }
 
 /** Is a pid alive (signal 0)? */
@@ -411,7 +408,7 @@ let labels = 0;
  * ever installed; the real ~/.croft is never read or written.
  */
 export function schedulerEnv(): { HOME: string; CROFT_HOME: string; CROFT_JOB_LABEL: string } {
-  const home = tempDir("croft-home-");
+  const home = tempDir("home");
   mkdirSync(join(home, ".croft"), { recursive: true });
   return { HOME: home, CROFT_HOME: join(home, ".croft"), CROFT_JOB_LABEL: `dev.croft.e2e.${process.pid}.${++labels}` };
 }

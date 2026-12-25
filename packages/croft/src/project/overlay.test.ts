@@ -1,12 +1,12 @@
 // croft.server.json laid over croft.json when CROFT_ENV=server (D214): the merge, what is refused and where each
 // problem is, and every reader of the settings seeing the merged ones.
 import { afterEach, describe, expect, test } from "bun:test";
-import { existsSync, mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { existsSync, mkdirSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { CroftError } from "../core/errors.ts";
 import { ProjectEnv } from "./env.ts";
 import { configProblems, type ConfigIssue, hasLake, loadProject, parseConfig, stateDirProblem, type CroftConfig } from "./root.ts";
+import { testDir } from "../core/temp-testkit.ts";
 
 const made: string[] = [];
 afterEach(() => { for (const d of made.splice(0)) rmSync(d, { recursive: true, force: true }); });
@@ -25,7 +25,7 @@ const BASE = { timezone: "America/Los_Angeles", secretsFrom: { command: ["secret
 const SERVER = { CROFT_ENV: "server" };
 
 function project(base: unknown, over?: unknown, file = "croft.server.json"): string {
-  const root = realpathSync(mkdtempSync(join(tmpdir(), "croft-overlay-")));
+  const root = realpathSync(testDir("overlay"));
   made.push(root);
   writeFileSync(join(root, "croft.json"), typeof base === "string" ? base : JSON.stringify(base, null, 2));
   if (over !== undefined) writeFileSync(join(root, file), typeof over === "string" ? over : JSON.stringify(over, null, 2));

@@ -1,12 +1,12 @@
 import { afterAll, describe, expect, test } from "bun:test";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { existsSync, mkdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { DuckDBInstance } from "@duckdb/node-api";
 import { ensureState } from "../db/state.ts";
 import { closeAllWarehouses, type DuckWarehouse, openWarehouse } from "../db/warehouse.ts";
 import { listTrash, plannedTrashPath, pruneTrash, TRASH_RETENTION, trashStamp, trashTable } from "./trash.ts";
 import { seedState } from "../db/bookkeeping-testkit.ts";
+import { testDir } from "../core/temp-testkit.ts";
 
 const dirs: string[] = [];
 afterAll(async () => {
@@ -15,7 +15,7 @@ afterAll(async () => {
 });
 
 function warehouse(): { w: DuckWarehouse; root: string; state: string } {
-  const root = realpathSync(mkdtempSync(join(tmpdir(), "croft-trash-")));
+  const root = realpathSync(testDir("trash"));
   dirs.push(root);
   const state = join(root, ".croft");
   mkdirSync(join(root, "files"), { recursive: true });
@@ -145,7 +145,7 @@ function fakeVersion(state: string, asset: string, at: string, o: { sidecar?: bo
 }
 
 function tempState(): string {
-  const root = realpathSync(mkdtempSync(join(tmpdir(), "croft-retention-")));
+  const root = realpathSync(testDir("retention"));
   dirs.push(root);
   return join(root, ".croft");
 }

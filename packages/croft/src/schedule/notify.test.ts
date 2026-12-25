@@ -1,8 +1,7 @@
 // Failure notifications of scheduled runs. Nothing here shows a real notification: desktop notifications go
 // through a fake OsRunner (or CROFT_NOTIFY_DRY records them), and webhooks go to mock servers on port 0.
 import { afterAll, afterEach, beforeEach, describe, expect, test } from "bun:test";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { existsSync, mkdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { problem } from "../core/errors.ts";
 import type { Problem, StepResult } from "../core/types.ts";
@@ -15,12 +14,13 @@ import {
   type ScheduledFailure, sendWebhook, STOPPED_TIMEOUT_MS, WEBHOOK_ATTEMPTS,
 } from "./notify.ts";
 import type { ExecOptions, ExecResult, OsRunner } from "./os.ts";
+import { testDir } from "../core/temp-testkit.ts";
 
 let root: string;
 let stateDir: string;
 
 beforeEach(() => {
-  root = realpathSync(mkdtempSync(join(tmpdir(), "croft-notify-")));
+  root = realpathSync(testDir("notify"));
   stateDir = join(root, ".croft");
 });
 afterEach(() => rmSync(root, { recursive: true, force: true }));

@@ -3,12 +3,12 @@
 // The filesystem is simulated by the `cp` the probe runs: a script that refuses the clone flags, or one that accepts them.
 import { afterAll, describe, expect, test } from "bun:test";
 import { spawnSync } from "node:child_process";
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, realpathSync, rmSync, truncateSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { chmodSync, existsSync, mkdirSync, readdirSync, realpathSync, rmSync, truncateSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { CroftError } from "../core/errors.ts";
 import { loadProject } from "../project/root.ts";
 import { assertCopyPolicy, assessCopyPolicy, copyCostlyProblem, copyCostText, COPY_POLICY, notClonedProblem, probeClone, secondsText, sizeText } from "./copy-policy.ts";
+import { testDir } from "../core/temp-testkit.ts";
 
 const dirs: string[] = [];
 afterAll(() => {
@@ -16,7 +16,7 @@ afterAll(() => {
 });
 
 function temp(): string {
-  const d = realpathSync(mkdtempSync(join(tmpdir(), "croft-policy-")));
+  const d = realpathSync(testDir("policy"));
   dirs.push(d);
   return d;
 }

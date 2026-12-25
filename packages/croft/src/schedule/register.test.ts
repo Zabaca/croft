@@ -2,8 +2,8 @@
 // unique CROFT_JOB_LABEL: nothing here touches the real ~/Library/LaunchAgents, launchd or crontab.
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { spawnSync } from "node:child_process";
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync, utimesSync, writeFileSync } from "node:fs";
-import { tmpdir, userInfo } from "node:os";
+import { chmodSync, existsSync, mkdirSync, readFileSync, realpathSync, rmSync, statSync, utimesSync, writeFileSync } from "node:fs";
+import { userInfo } from "node:os";
 import { join } from "node:path";
 import { CroftError } from "../core/errors.ts";
 import { croftHome, type CroftHome } from "./home.ts";
@@ -13,6 +13,7 @@ import {
   plistXml, removeJob, upsertCronBlock,
 } from "./register.ts";
 import { tickScriptSource } from "./user-tick.ts";
+import { testDir } from "../core/temp-testkit.ts";
 
 let tmp: string;
 let userHome: string;
@@ -20,7 +21,7 @@ let home: CroftHome;
 let label: string;
 
 beforeEach(() => {
-  tmp = realpathSync(mkdtempSync(join(tmpdir(), "croft-register-")));
+  tmp = realpathSync(testDir("register"));
   userHome = join(tmp, "Users", "ada");
   mkdirSync(userHome, { recursive: true });
   label = `dev.croft.test-${process.pid}-${Math.random().toString(36).slice(2, 8)}`;

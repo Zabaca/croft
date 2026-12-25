@@ -1,12 +1,12 @@
 import { afterAll, describe, expect, test } from "bun:test";
-import { mkdirSync, mkdtempSync, realpathSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { mkdirSync, realpathSync } from "node:fs";
 import { join } from "node:path";
 import { CroftError } from "../core/errors.ts";
 import type { Sql } from "../core/types.ts";
 import { closeAllWarehouses, type DuckWarehouse, openWarehouse } from "../db/warehouse.ts";
 import { cursorTypeFor, DEFAULT_TIMESTAMP_LOOKBACK_MS, detectSinceIgnored, effectiveLookbackMs, nextCursor, parseFrom, renderSince,
   resolveCursorType, validateCursorSpec, zonedWallToInstant } from "./cursor.ts";
+import { testDir } from "../core/temp-testkit.ts";
 
 afterAll(() => closeAllWarehouses());
 
@@ -243,7 +243,7 @@ describe("parseFrom", () => {
 
 describe("typed maximum in DuckDB", () => {
   function warehouse(): DuckWarehouse {
-    const root = realpathSync(mkdtempSync(join(tmpdir(), "croft-cursor-")));
+    const root = realpathSync(testDir("cursor"));
     mkdirSync(join(root, ".croft"));
     return openWarehouse({ path: join(root, "warehouse.duckdb"), mode: "read_write", timezone: "UTC", root, stateDir: join(root, ".croft"), register: false, isTTY: false });
   }

@@ -1,14 +1,14 @@
 import { afterAll, describe, expect, test } from "bun:test";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { existsSync, mkdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { hookSettings, SETTINGS_FILE } from "../../agent/hook.ts";
 import { CROFT_VERSION, SKILL_PATH, skillMd } from "../../agent/templates.ts";
 import type { InitResult } from "../../project/init.ts";
 import { main, type MainIO } from "../main.ts";
 import { describe as describeInit, HOOK_LINE, nextSteps } from "./init.ts";
+import { testDir } from "../../core/temp-testkit.ts";
 
-const base = realpathSync(mkdtempSync(join(tmpdir(), "croft-initcmd-")));
+const base = realpathSync(testDir("initcmd"));
 afterAll(() => rmSync(base, { recursive: true, force: true }));
 let n = 0;
 const fresh = () => {

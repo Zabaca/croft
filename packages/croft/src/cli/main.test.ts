@@ -1,6 +1,5 @@
 import { afterAll, describe, expect, test } from "bun:test";
-import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { mkdirSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { CroftError, problem } from "../core/errors.ts";
 import { systemTimeZone } from "../core/time.ts";
@@ -9,8 +8,9 @@ import { type Command, lazyCommand } from "./command.ts";
 import { COMMANDS } from "./commands/index.ts";
 import { type Dispatch, dispatchOf, main, scanArgv, shellQuote, trimStack, type MainIO } from "./main.ts";
 import { CROFT_VERSION, versionAtLeast } from "./version.ts";
+import { testDir } from "../core/temp-testkit.ts";
 
-const base = realpathSync(mkdtempSync(join(tmpdir(), "croft-main-")));
+const base = realpathSync(testDir("main"));
 afterAll(() => rmSync(base, { recursive: true, force: true }));
 let n = 0;
 

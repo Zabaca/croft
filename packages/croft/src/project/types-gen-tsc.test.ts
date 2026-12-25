@@ -6,10 +6,10 @@
 // types still compile, and that a project without the folder compiles as before. croft preview writes the types of
 // an asset it built that was never run.
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { cleanupProjects, cli, cliEnv, makeProject, PKG, writeFiles } from "../run/testkit.ts";
+import { testDir } from "../core/temp-testkit.ts";
 
 let root: string;
 let home: string;
@@ -157,7 +157,7 @@ export default transform({
 `;
 
 beforeAll(async () => {
-  home = realpathSync(mkdtempSync(join(tmpdir(), "croft-types-home-")));
+  home = realpathSync(testDir("types-home"));
   root = makeProject({
     "assets/events.ts": EVENTS_TS,
     "assets/all_types.sql": ALL_TYPES_SQL,

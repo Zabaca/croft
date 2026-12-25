@@ -1,7 +1,6 @@
 import { afterAll, describe, expect, test } from "bun:test";
 import { spawnSync } from "node:child_process";
-import { appendFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { appendFileSync, existsSync, mkdirSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { CroftError, problem } from "../core/errors.ts";
 import { bootId, currentIdentity, procStart } from "../core/proc.ts";
@@ -12,13 +11,14 @@ import {
 } from "./detach.ts";
 import { croftError, isRetryable, StepProgress } from "./ingest.ts";
 import { eventsPath, EventLog, jsonSafe } from "./runner.ts";
+import { testDir } from "../core/temp-testkit.ts";
 
 const dirs: string[] = [];
 afterAll(() => {
   for (const d of dirs) rmSync(d, { recursive: true, force: true });
 });
 function stateDir(): string {
-  const d = realpathSync(mkdtempSync(join(tmpdir(), "croft-detach-")));
+  const d = realpathSync(testDir("detach"));
   dirs.push(d);
   return d;
 }

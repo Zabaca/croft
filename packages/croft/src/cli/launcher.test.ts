@@ -1,13 +1,13 @@
 import { afterAll, describe, expect, test } from "bun:test";
-import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { mkdirSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { binOf, bunInstall, declaresCroft, launch, LAUNCH_ENV, launcherEnv, type LaunchPlan, OUTSIDE_PROJECT, planLaunch, type PlanInput, scanCommand, SELF_ROOT } from "./launcher.ts";
 import { CROFT_VERSION } from "./version.ts";
+import { testDir } from "../core/temp-testkit.ts";
 
 const BIN = fileURLToPath(new URL("../../bin/croft.mjs", import.meta.url));
-const base = realpathSync(mkdtempSync(join(tmpdir(), "launcher-")));
+const base = realpathSync(testDir("launcher"));
 afterAll(() => rmSync(base, { recursive: true, force: true }));
 let n = 0;
 

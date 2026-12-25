@@ -27,6 +27,13 @@ process.env.CROFT_TEST_HARNESS = "1";
 import { setDefaultTimeout } from "bun:test";
 setDefaultTimeout(60_000);
 
+// What runs that were killed left in the temp folder, taken once per run (src/core/temp-testkit.ts says which folders).
+import { removeTestDirs, sweepLeftovers } from "../src/core/temp-testkit.ts";
+sweepLeftovers();
+// Once, after the last file: for what no file's own end covers (a fixture run as a test, a file that did not load).
+import { afterAll } from "bun:test";
+afterAll(removeTestDirs);
+
 // The leak guard (tests/leak-guard.ts, DESIGN.md §10): every test file gets a last afterAll that fails the file, by name, when a process it
 // started is still running. A hook registered here belongs to the run, not to a file [V: Bun 1.3.14, a preload afterAll ran once, after the
 // last file], so the plugin appends an import of tests/file-guard.ts to each test file as it loads; the query makes that a module of its

@@ -3,8 +3,8 @@
 // against a real Postgres and a test bucket, as in lake-mirror.test.ts.
 import { Database } from "bun:sqlite";
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
-import { cpSync, existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
-import { hostname, tmpdir } from "node:os";
+import { cpSync, existsSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { hostname } from "node:os";
 import { join } from "node:path";
 import { cli, cleanup, makeProject, type CliResult, writeFiles } from "../cli/commands/inspect-testkit.ts";
 import { lakeRigReady, type LakeRig, rigConnection, type RigLake, startLakeRig, useLake } from "../db/lake-testkit.ts";
@@ -19,6 +19,7 @@ import { applyHistory, ensureHistory, KEEP_HISTORY, type LakeRun, pruneHistory, 
 import { takeUnsent } from "./lake-unsent.ts";
 import { CroftError } from "../core/errors.ts";
 import { ProjectEnv } from "../project/env.ts";
+import { testDir } from "../core/temp-testkit.ts";
 
 const ready = lakeRigReady();
 if (!ready.ready) console.warn(`[lake-history.test] SKIPPING the lake history tests: ${ready.skipReason}`);
@@ -188,7 +189,7 @@ describe("a lake's history on a second machine", () => {
   }, 180_000);
 
   test("a send that fails as a whole is said, and one that only waits for another machine is not", async () => {
-    const root = mkdtempSync(join(tmpdir(), "croft-unsent-"));
+    const root = testDir("unsent");
     const runs = RunsDb.open(join(root, ".croft"));
     try {
       const run = runs.createRun({ trigger: "manual", human: true, argv: ["run"], timeZone: "UTC" });
@@ -211,7 +212,7 @@ describe("a lake's history on a second machine", () => {
   });
 
   test("a command with nothing to send but a record the lake refused today opens no lake and says it is unsent", async () => {
-    const root = mkdtempSync(join(tmpdir(), "croft-unsent-"));
+    const root = testDir("unsent");
     const runs = RunsDb.open(join(root, ".croft"));
     try {
       const run = runs.createRun({ trigger: "manual", human: true, argv: ["run"], timeZone: "UTC" });
@@ -785,7 +786,7 @@ describe("the records themselves", () => {
   };
 
   test("a note that a run crashed is not taken while that run's process is alive on this machine", () => {
-    const stateDir = mkdtempSync(join(tmpdir(), "croft-history-note-"));
+    const stateDir = testDir("history-note");
     const db = RunsDb.open(stateDir);
     try {
       const note = (id: string) => {
@@ -808,7 +809,7 @@ describe("the records themselves", () => {
   // A statement of more rows than the lake inlines writes them as a file of the bucket, read at every machine's next look.
   maybe("many records at once stay in the catalog, in statements no longer than the lake inlines", async () => {
     const lake = await rig.lake();
-    const dir = mkdtempSync(join(tmpdir(), "croft-history-"));
+    const dir = testDir("history");
     const stateDir = join(dir, ".croft");
     const warehouse = openWarehouse({ path: join(dir, "w.duckdb"), mode: "read_write", timezone: "UTC", root: dir, stateDir, isTTY: false, register: false, lake: rigConnection(rig, lake, { stateDir, extensionDir: ready.dir }) });
     try {
@@ -826,7 +827,7 @@ describe("the records themselves", () => {
 
   maybe("a machine that slept while the lake was asked the time is not called wrong by it; one whose clock is wrong is", async () => {
     const lake = await rig.lake();
-    const dir = mkdtempSync(join(tmpdir(), "croft-history-"));
+    const dir = testDir("history");
     const stateDir = join(dir, ".croft");
     const warehouse = openWarehouse({ path: join(dir, "w.duckdb"), mode: "read_write", timezone: "UTC", root: dir, stateDir, isTTY: false, register: false, lake: rigConnection(rig, lake, { stateDir, extensionDir: ready.dir }) });
     try {
@@ -846,7 +847,7 @@ describe("the records themselves", () => {
 
   // A machine killed just after its record landed finds its run unfinished when it next runs, and calls it crashed.
   test("a crash found later replaces no record of how a run ended", async () => {
-    const dir = mkdtempSync(join(tmpdir(), "croft-history-"));
+    const dir = testDir("history");
     const warehouse = openWarehouse({ path: join(dir, "w.duckdb"), mode: "read_write", timezone: "UTC", root: dir, stateDir: join(dir, ".croft") });
     try {
       const as = (id: string, status: LakeRun["run"]["status"]) => {
@@ -868,7 +869,7 @@ describe("the records themselves", () => {
   });
 
   test("a token spent in the lake stays spent when a machine that does not know it sends it again", async () => {
-    const dir = mkdtempSync(join(tmpdir(), "croft-history-"));
+    const dir = testDir("history");
     const warehouse = openWarehouse({ path: join(dir, "w.duckdb"), mode: "read_write", timezone: "UTC", root: dir, stateDir: join(dir, ".croft") });
     try {
       const token = { token: "c_aaaaaa", command: "croft delete a", impact: "{}", impact_hash: "h", created_at: NOW.toISOString(), expires_at: NOW.toISOString(), used_at: null };
@@ -886,7 +887,7 @@ describe("the records themselves", () => {
   });
 
   test("sending a record again leaves one, and pruning keeps 90 days and the newest 20 of each job", async () => {
-    const dir = mkdtempSync(join(tmpdir(), "croft-history-"));
+    const dir = testDir("history");
     const warehouse = openWarehouse({ path: join(dir, "w.duckdb"), mode: "read_write", timezone: "UTC", root: dir, stateDir: join(dir, ".croft") });
     try {
       const old = KEEP_HISTORY.days + 10;

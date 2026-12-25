@@ -2,16 +2,16 @@
 // node_modules from another machine) breaks only the commands that need DuckDB (§2 "Install-time failures").
 import { afterAll, describe, expect, test } from "bun:test";
 import { DuckDBInstance } from "@duckdb/node-api";
-import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { mkdirSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { lazyCommand } from "../command.ts";
 import { COMMANDS } from "./index.ts";
+import { testDir } from "../../core/temp-testkit.ts";
 
 const SRC = fileURLToPath(new URL("../../", import.meta.url));
 const BIN = fileURLToPath(new URL("../../../bin/croft.mjs", import.meta.url));
-const base = realpathSync(mkdtempSync(join(tmpdir(), "croft-registry-")));
+const base = realpathSync(testDir("registry"));
 afterAll(() => rmSync(base, { recursive: true, force: true }));
 
 // Bun resolves every @duckdb/* import to an error, as when the platform binding was never installed.

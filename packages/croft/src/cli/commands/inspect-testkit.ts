@@ -3,8 +3,7 @@
 // through a private DuckDB instance (closed again, so croft's own read-only instance can open it), runs.sqlite
 // rows, and a main() runner that captures output. Not imported by any command.
 import { DuckDBInstance } from "@duckdb/node-api";
-import { mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { mkdirSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { seedState, sqlOver, stateDdl } from "../../db/bookkeeping-testkit.ts";
 import { FORMAT_VERSION } from "../../db/state.ts";
@@ -16,6 +15,7 @@ import { loadProject, type Project } from "../../project/root.ts";
 import type { Command } from "../command.ts";
 import { main, type MainIO } from "../main.ts";
 import { COMMANDS } from "./index.ts";
+import { testDir } from "../../core/temp-testkit.ts";
 
 export const PKG = resolve(import.meta.dir, "../../..");
 export const SRC = resolve(import.meta.dir, "../..");
@@ -26,7 +26,7 @@ export interface TestProject { root: string; project: Project; database: string;
 
 /** A project folder: croft.json, node_modules/@zabaca/croft linked to this package, and `files` written. */
 export function makeProject(o: { timezone?: string; files?: Record<string, string> } = {}): TestProject {
-  const root = realpathSync(mkdtempSync(join(tmpdir(), "croft-inspect-")));
+  const root = realpathSync(testDir("inspect"));
   made.push(root);
   writeFileSync(join(root, "croft.json"), JSON.stringify({ database: "warehouse.duckdb", timezone: o.timezone ?? "America/Los_Angeles" }));
   mkdirSync(join(root, "node_modules", "@zabaca"), { recursive: true });

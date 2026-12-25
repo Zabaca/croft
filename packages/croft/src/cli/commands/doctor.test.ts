@@ -1,8 +1,7 @@
 import { afterAll, describe, expect, test } from "bun:test";
 import { DuckDBInstance } from "@duckdb/node-api";
 import { type ChildProcess, spawn } from "node:child_process";
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { chmodSync, existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { join, relative, sep } from "node:path";
 import { CODES } from "../../core/errors.ts";
 import { offsetSeconds } from "../../core/time.ts";
@@ -27,8 +26,9 @@ import {
   defaultDeps, type DoctorCheck, type DoctorDeps, type DuckdbProbe, duckdbOffsets, formatBytes, formatDoctor, probeDuckdb, runDoctor,
 } from "./doctor.ts";
 import { agoText, SINCE_KEY } from "./schedule.ts";
+import { testDir } from "../../core/temp-testkit.ts";
 
-const base = realpathSync(mkdtempSync(join(tmpdir(), "doctor-")));
+const base = realpathSync(testDir("doctor"));
 const children: ChildProcess[] = [];
 afterAll(() => {
   children.forEach((c) => c.kill("SIGKILL"));
