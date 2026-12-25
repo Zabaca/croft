@@ -53,7 +53,7 @@ import { mkdtempSync } from "node:fs";
 test("t", () => { mkdtempSync(process.env.TMPDIR + "/croft-${name}-"); });`;
     const r = runFiles(tmp, { "a.test.ts": file("first"), "b.test.ts": file("second") }, { RUNNER_TEMP: log });
     expect(r.code, r.out).toBe(0);
-    const noted = readFileSync(join(log, "croft-temp-left"), "utf8").trim().split("\n").map((l) => l.split(" "));
+    const noted = readFileSync(join(log, "croft-temp-left"), "utf8").trim().split("\n").sort().map((l) => l.split(" ")); // sorted: which file runs first is bun's choice
     expect(noted.map(([name, by]) => [name!.split("-")[1], basename(by!)])).toEqual([["first", "a.test.ts"], ["second", "b.test.ts"]]);
   });
 
