@@ -155,7 +155,9 @@ The lake keeps 90 days of history and always the last 20 runs of each job; the m
 A job may say how long it can go without a good run, with `"jobs": {"nightly": {"overdueAfterHours": 26}}` in
 croft.json (`croft docs JOB_OVERDUE`).
 
-What stays on its machine: the whole logs, the scheduler's approvals and state, and the trash. A run made before this
+What stays on its machine: the whole logs, the scheduler's approvals and state, and the trash. The trash holds croft's
+undo copies, and they stay on the machine that made them: `croft restore` is run there, and a machine that is lost or
+wiped takes its copies with it (the lake's snapshots are the second way back, croft docs trash). A run made before this
 croft stays on the machine that ran it, so `croft status` shows a write no history has as `2 h ago, elsewhere`, with no
 run id.
 

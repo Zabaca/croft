@@ -46,7 +46,11 @@ bun -e 'try { new (require("bun:sqlite").Database)(".croft/runs.sqlite",
 
 If `croft.json` sets `stateDir`, or `croft init` moved the state folder out of a synced folder, use that folder in place of `.croft` in both commands. 0.7 added columns that 0.6 does not read, so nothing is lost, and upgrading again needs nothing.
 
-In a lake on Postgres, upgrade every machine that writes it at the same time, and go back on all of them together: 0.6 takes no turns, so beside 0.7 both can write at once.
+Upgrade in this order: croft first, then `croft run` once on each machine, then Bun. croft 0.7 records what each TypeScript asset's code hash was made from, so that a later move of Bun is not taken for an edit; a Bun moved together with croft, or before it, leaves nothing to compare with.
+
+In a lake on Postgres, every machine runs one croft version: upgrade every machine that writes it at the same time, and go back on all of them together. 0.6 takes no turns, so beside 0.7 both can write at once.
+
+Two things can read differently after the upgrade. An asset that imports the project's own code by a `"#subpath"`, by the package's name or by a tsconfig `baseUrl` path reads as edited once (`croft docs EDITED_SINCE_LAST_RUN`), and a test with `@zabaca/croft/test` that sent through `node:http`, or read a secret it should not have, now fails (`croft docs testing`).
 
 ## What it installs
 

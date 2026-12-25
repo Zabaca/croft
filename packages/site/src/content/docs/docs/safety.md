@@ -55,6 +55,8 @@ A restore puts the current table in the trash first, so a restore can itself be 
 
 `.croft/` holds the trash and the backups croft makes before a DuckDB upgrade, so it is not a cache. Never delete it, and never run `git clean -X` in a croft project.
 
+In a [lake](/docs/guides/lake/) too, these copies stay on the machine that made them: `croft restore` is run there.
+
 See [The trash](/docs/guides/trash/) for the details.
 
 ## Backups
