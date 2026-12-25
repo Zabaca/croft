@@ -684,7 +684,7 @@ function applyDue(step: PlannedStep, due: DuePlanning): void {
 function viewOf(a: ResolvedAsset, inputs: readonly string[], entry: (name: string) => CatalogAsset | null): StaleView {
   return {
     asset: a.name, file: a.file, kind: a.kind ?? "ingest", incremental: a.incremental.kind === "new-rows", inputs,
-    ...(a.codeHash ? { codeHash: a.codeHash } : {}), entry: entry(a.name),
+    ...(a.codeHash ? { codeHash: a.codeHash } : {}), ...(a.ts?.uncounted ? { uncounted: a.ts.uncounted } : {}), entry: entry(a.name),
     inputEntries: Object.fromEntries(inputs.map((x) => [x, entry(x)])),
     ...(a.timeZoneChanged ? { builtInZone: a.timeZoneChanged.from } : {}),
     ...(a.engineChanged ? { engineChanged: a.engineChanged } : {}),

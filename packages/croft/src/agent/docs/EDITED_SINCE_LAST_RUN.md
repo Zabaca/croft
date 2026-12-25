@@ -36,8 +36,18 @@ by a "#subpath" of package.json, by the project's own package name, or by a bare
 croft 0.6.0 and older left out of the code hash. Check those files (croft cannot tell whether one changed since the
 last run), then croft run <asset>.
 
-croft counts such a file when its own code changes, its comments not. It does not see an edit behind require.resolve or
-import.meta.resolve, and a require() of an installed package does not count the package's version.
+**Edits croft does not see.** Nothing says these changed, and the scheduler runs them without a run by hand:
+
+- what a file imports, where that file is imported by a "#subpath", the package's own name or a baseUrl path and
+  either uses a macro or is one Bun cannot build by itself (a .cjs with a return outside a function): the file's own
+  text counts, what it imports does not;
+- in a file reached through require.resolve or import.meta.resolve;
+- in a linked local package whose "exports" give require() another file than import, when it is loaded by require();
+- behind a "#..." entry of package.json with a target that names a package that is not installed;
+- behind a baseUrl that only a package a tsconfig extends sets, where that package is not installed;
+- a new version of an installed package that only require() loads.
+
+Run such an asset by hand after editing those.
 
 What the next run does depends on the kind of asset:
 

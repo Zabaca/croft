@@ -141,8 +141,17 @@ A `secrets` list of plain strings is all the kit needs. Where one holds anything
 are looked for in what the code spells, and an ordinary variable whose name it spells is touched too: it reads as a
 stand-in while the project loads, and as unset at the top of a file that did not load with the stand-in, and in the
 other assets of that build. Pass it like a secret, `build("a", { secrets: { REGION: "eu" } })`, or write the lists as
-plain strings. A name the code puts together as it runs, or takes from a package, is not known in time: the build
-fails and says to write it out.
+plain strings. Other uses of the word `secrets` count too, since one may be a step to a list: a member only read
+(`r.secrets`), a variable of that name, a string such as `"stored as secrets, not files"`, a list the code only reads
+(in a JSON file, say). A build that fails for a variable the kit hid says which, why and how to pass it.
+
+A name the code puts together as it runs, or takes from a package, is not known in time: the build fails and says to
+write it out. So do these, and by then the top of the file has run once with the real value:
+
+- a key computed from a variable: `spec[k] = [...]`;
+- a list there already, changed by `.fill("TOKEN")` or by a function it is passed to: `add(spec.secrets)`;
+- a list in a file reached only by a tsconfig alias that leads outside the project folder;
+- names never written in quotes: `Object.keys({ TOKEN: 1 })`, an enum, `"TOKEN OTHER".split(" ")`, a YAML file.
 
 On Bun 1.4 a hidden name is not one of the environment object's own keys. Reading it by name is right everywhere,
 but through `Bun.env`, `import.meta.env` or a `process.env` you kept in a variable:
