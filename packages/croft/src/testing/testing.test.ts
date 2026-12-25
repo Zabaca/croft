@@ -810,6 +810,8 @@ export default ingest(spec);
         "a list in a JSON file": { "assets/a.ts": spread("../lib/common.json"), "lib/common.json": `{ "secrets": ["CROFT_KIT_FORMS"] }` },
         "pushed onto an empty list": { "assets/a.ts": filled(`Object.assign(spec, { secrets: [] });\nspec.secrets.push(KEY);`) },
         "pushed, the name in brackets": { "assets/a.ts": filled(`Object.assign(spec, { secrets: ["CROFT_KIT_FIRST"] });\nspec["secrets"].push(KEY);`) },
+        "pushed only if there": { "assets/a.ts": filled(`Object.assign(spec, { secrets: [] });\nspec.secrets?.push(KEY);`) },
+        "handed to push": { "assets/a.ts": filled(`Object.assign(spec, { secrets: [] });\nArray.prototype.push.call(spec.secrets, KEY);`) },
         "an element assigned": { "assets/a.ts": filled(`Object.assign(spec, { secrets: [] });\nspec.secrets[0] = KEY;`) },
         "a loop's target": { "assets/a.ts": filled(`for (spec.secrets of [[KEY]]) {}`) },
         "after a regular expression with a quote": { "assets/a.ts": filled(`const bare = (s: string) => s.replace(/"/g, ""); spec.secrets = [KEY]; const q = "x y";`) },

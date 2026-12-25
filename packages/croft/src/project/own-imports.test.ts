@@ -335,7 +335,6 @@ await sourceHash(process.argv[1], project, Date.now());`;
     const script = `const { bundleTs } = await import(${JSON.stringify(join(import.meta.dir, "ts-asset.ts"))});
 const { writeFileSync } = await import("node:fs");
 const counted = async () => { const b = await bundleTs(process.argv[1] + "/assets/a.ts"); return b.ok ? b.stands["#x"] : "failed"; };
-await Bun.sleep(30);
 const first = await counted();
 writeFileSync(process.argv[1] + "/lib/y.ts", "export const y = 2;");
 console.log(JSON.stringify([first, await counted()]));`;

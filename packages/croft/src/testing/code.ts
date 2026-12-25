@@ -177,15 +177,17 @@ const codeOnly = (code: string): string => code.replace(LITERALS, (s) => s.start
 /** Any other place a spec's `secrets` could come from. Read in what the transpiler prints, without what its strings
  *  say (codeOnly):
  *  - a key or a name: `secrets: KEYS`, `[KEY]`, `{ secrets }`, `"secrets",`, `get secrets()`, `as secrets`;
- *  - a member assigned or added to: `.secrets =`, `??=`, `["secrets"].push(`, `for (spec.secrets of`. One only read
- *    cannot make a list;
+ *  - a member assigned, added to or handed on with more: `.secrets =`, `??=`, `["secrets"].push(`,
+ *    `for (spec.secrets of`, `push.call(spec.secrets, KEY)`. One only read cannot make a list;
  *  - anything a module exports under the name, since a spec may spread the module.
  *  Missing a form shows a test file's top level a real key; taking one too many only hides a variable while the files
  *  load. Not seen, so that the build is refused after the top level has read the key: a key computed from a variable
- *  or a sum (`spec[k]`), and names written in no quotes (Object.keys, an enum, a split string, a YAML list). */
+ *  or a sum (`spec[k]`), a list added to under another name (`const l = spec.secrets`), and names written in no quotes
+ *  (Object.keys, an enum, a split string, a YAML list). */
 const OTHER_SECRETS = new RegExp([
   /(?:^|[{,;[*:]|\((?=\s*["'`])|\b(?:get|set|static|accessor|async|as)\b)\s*["'`]?secrets\b["'`]?\]?\s*(?:[:,}(]|=(?![=>])|\?\?=|\|\|=|&&=|from\b)/,
-  /(?:\.\s*secrets\b|\[\s*["'`]secrets["'`]\s*\])\s*(?:\[[^\]\n]*\]\s*=(?!=)|=(?![=>])|\?\?=|\|\|=|&&=|\+=|\.\s*(?:push|unshift|splice)\b|of\b)/,
+  /(?:\.\s*secrets\b|\[\s*["'`]secrets["'`]\s*\])\s*(?:\[[^\]\n]*\]\s*=(?!=)|=(?![=>])|\?\?=|\|\|=|&&=|\+=|\??\.\s*(?:push|unshift|splice)\b|of\b)/,
+  /\.\s*secrets\b\s*,/,
   /\bexport\s+(?:(?:const|let|var)\b[^;=]*|(?:async\s+)?function\b\s*\*?\s*|class\s+)\bsecrets\b/,
   /,\s*secrets\s*;/,
 ].map((r) => r.source).join("|"), "m");
