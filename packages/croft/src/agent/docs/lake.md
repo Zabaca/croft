@@ -15,7 +15,8 @@ minutes": a Postgres, a bucket folder, two logins and two bucket keys. Turning i
 ## Setting it up (shared lake)
 
 Whoever runs the Postgres and the bucket makes:
-- a Postgres database for the catalog, with two logins: a writer that owns it, and a read-only login (SELECT only);
+- a Postgres database for the catalog, with two logins: a writer that owns it, and a read-only login (SELECT only; what
+  croft itself gives it is under "What the reader login may read");
 - a bucket and, in it, a folder that holds NOTHING BUT this lake: DuckLake's own cleanup deletes any file in the folder
   that it does not recognise, so never put anything else there (croft doctor says so);
 - two bucket keys: one that writes the folder (it lists, reads, writes and deletes there; on AWS that includes
@@ -192,11 +193,9 @@ machine: a laptop by hand today, a server on a schedule tonight. On the machine,
 naming the holder; a writer that was killed is reclaimed by the next.
 
 Between machines, a lake with a Postgres catalog has a **lease**: a row of the table `public.croft_lease` in the
-catalog's database, which croft makes with the writer's login (and grants SELECT on to the lake block's reader login,
-so that `pg_dump` and `croft backup` keep working; grant any other login that dumps the catalog yourself). A writer
-that may not create in `public` (Postgres 15 and later) is refused, with the statements that whoever runs the Postgres
-runs once: `GRANT CREATE ON SCHEMA public`, which DuckLake's own tables there need too, and default privileges so that
-the reader reads what the writer makes. A run takes it before it reads what is built and holds it to its end, so two
+catalog's database, which croft makes with the writer's login. A writer that may not create in `public` (Postgres 15
+and later) is refused, with the statement that whoever runs the Postgres runs once: `GRANT CREATE ON SCHEMA public`,
+which DuckLake's own tables there need too. A run takes it before it reads what is built and holds it to its end, so two
 machines never run the project's pipeline at once and never ask an API for the same page twice; `delete`, `restore`,
 `rename` and `maintain` hold it while they change the lake. The processes of one machine that share a state folder
 share one lease.
@@ -235,6 +234,20 @@ own lease.
 A lost connection is mended by croft: a read whose catalog connection dropped is tried again, and a write is tried again
 as a whole after croft checks by the tag its commit carries whether the commit landed (a landed commit is never run
 again). What is left is LAKE_CONNECTION_LOST or LAKE_COMMIT_UNCERTAIN.
+
+## What the reader login may read
+
+`croft query`, `status` and `serve` read the catalog's tables with the lake block's reader login, and `croft backup`
+dumps them with it. A command that writes the lake or backs it up gives that login what it lacks of this, with the
+writer's: SELECT on the lease's table and on the catalog tables the writer owns, and default privileges in `public` for
+what the writer makes from then on (every table it makes there, so keep the database croft's own). So a setup that
+granted SELECT by hand needs nothing more. croft 0.7.0 grants the lease's table only: with it, whoever runs the Postgres
+sets the default privileges (`ALTER DEFAULT PRIVILEGES FOR ROLE <writer> IN SCHEMA public GRANT SELECT ON TABLES TO
+<reader>`) and, for tables made before them, `GRANT SELECT ON ALL TABLES IN SCHEMA public TO <reader>`.
+
+croft does not give a table that another login owns, and no other login (an analyst's, below). A SELECT taken from the
+reader by hand comes back at the next write: to shut the reader out, remove its login or change its password. What the
+catalog refuses a login is LAKE_ATTACH_FAILED, naming the login and the table.
 
 ## Maintenance: croft keeps the lake short, and keeps the trash's promise
 

@@ -92,7 +92,8 @@ croft docs lake: a writer and a read-only login, a writer and a read-only key). 
 2. Restore the catalog as the writer: pg_restore -O -h <host> -p <port> -U <writer> -d <new database> catalog.dump (the
    password in PGPASSWORD, not on the command line; for a catalog on another machine also PGSSLMODE=verify-full and
    PGSSLROOTCERT=<the CA file>, the same sslmode the project uses, or the password and the catalog cross the network unprotected). Tables the writer creates are readable by the read-only login by
-   the setup's default privileges; without them, GRANT SELECT again as the setup does.
+   the setup's default privileges. Without them, croft newer than 0.7.0 grants it at the next command that writes the
+   lake; with 0.7.0, GRANT SELECT again as the setup does.
 3. Copy lake-data/ into the new bucket folder with the tool you use for buckets (aws s3 sync, rclone, mc), keeping the
    names; the folder must then hold the lake and nothing else.
 4. The catalog stores where the data is; tell it the new place, as the writer, in the new database:

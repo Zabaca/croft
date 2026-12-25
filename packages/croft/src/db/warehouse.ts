@@ -42,7 +42,7 @@ import {
   isCommitFailure, isConflict, isConnectionError, LAKE_RETRY, type LakeConnection, lakeBackoffMs, landedTag, LakeWriteLock, newCommitTag, TX_VARIABLE, WRITER_PREFIX, writerKey, writerRecord, type Crossing,
 } from "./lake.ts";
 import { lakeFileMissing } from "./lake-file-missing.ts";
-import { LAKE_ALIAS, modeSecrets, scrub, scrubThrown } from "./modes.ts";
+import { LAKE_ALIAS, modeSecrets, scrub, scrubThrown, catalogDenied, DENIED } from "./modes.ts";
 import { storeTlsError } from "./store-tls.ts";
 import { now as clockNow } from "../core/time.ts";
 import { checkFormat, ensureState, hasState } from "./state.ts";
@@ -621,6 +621,13 @@ export class DuckWarehouse implements Warehouse {
     this.formatChecked = false;
   }
 
+  /** A statement the catalog refused this process's login, said as that (catalogDenied), else the error as it is. */
+  private refusal(e: unknown): unknown {
+    const m = this.spec.mode;
+    if (m?.kind !== "lake" || (e instanceof CroftError && e.code !== "QUERY_FAILED" && e.code !== "INTERNAL_ERROR")) return e;
+    return catalogDenied(e, m.lake.catalog, m.lake.access) ?? e;
+  }
+
   /** The lake's error with its credentials taken out: the password, the key id and secret and the session token. */
   private scrub(e: unknown): unknown {
     const clean = this.spec.mode ? scrubThrown(e, modeSecrets(this.spec.mode)) : e;
@@ -714,7 +721,7 @@ export class DuckWarehouse implements Warehouse {
           }
           throw this.scrub(this.lost(e));
         }
-        throw this.scrub(e);
+        throw this.scrub(this.refusal(e));
       }
     }
   }
@@ -824,7 +831,8 @@ export class DuckWarehouse implements Warehouse {
             await conn.run("ROLLBACK");
           } catch {} // already rolled back by a failed COMMIT, or by the body
           const lostConnection = isConnectionError(e);
-          const unsure = ran && (isCommitFailure(e) || lostConnection);
+          // A commit the server refused for a right the login lacks did not land.
+          const unsure = ran && !DENIED.test(e instanceof Error ? e.message : String(e)) && (isCommitFailure(e) || lostConnection);
           const conflict = isConflict(e) && !lostConnection;
           if (!lostConnection && !unsure && !conflict) throw e;
           if (unsure) {

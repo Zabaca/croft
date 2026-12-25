@@ -3,12 +3,12 @@
 // the process that started it.
 import { describe, expect, test } from "bun:test";
 import { spawnSync } from "node:child_process";
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join, resolve } from "node:path";
+import { basename, join, resolve } from "node:path";
 import { postgresBin } from "../db/mode-testkit.ts";
 import { until } from "../run/testkit.ts";
-import { removeTestDirs, sweepLeftovers, testDir } from "./temp-testkit.ts";
+import { openPaths, removeTestDirs, sweepLeftovers, testDir } from "./temp-testkit.ts";
 
 const PKG = resolve(import.meta.dir, "../..");
 /** No process has this id: macOS ends at 99999 and Linux at 4194304. */
@@ -16,11 +16,12 @@ const GONE = 99_999_999;
 const DAY_MS = 86_400_000;
 
 /** Run test files of their own with the suite's preload, their temp folder being `tmp`. */
-function runFiles(tmp: string, files: Record<string, string>): { code: number | null; out: string } {
+function runFiles(tmp: string, files: Record<string, string>, env: Record<string, string> = {}): { code: number | null; out: string } {
   const dir = testDir("temp-run");
   writeFileSync(join(dir, "bunfig.toml"), `[test]\npreload = [${JSON.stringify(join(PKG, "tests", "preload.ts"))}]\n`);
   for (const [name, text] of Object.entries(files)) writeFileSync(join(dir, name), text);
-  const r = spawnSync(process.execPath, ["test"], { cwd: dir, encoding: "utf8", env: { ...process.env, TMPDIR: tmp } });
+  const { RUNNER_TEMP: _, ...own } = process.env;
+  const r = spawnSync(process.execPath, ["test"], { cwd: dir, encoding: "utf8", env: { ...own, TMPDIR: tmp, ...env } });
   return { code: r.status, out: r.stdout + r.stderr };
 }
 
@@ -43,6 +44,17 @@ test("after", () => { expect(readdirSync(process.env.TMPDIR).filter((n) => n.sta
     expect(r.out).toContain("1 pass");
     expect(r.out).toContain("1 fail");
     expect(made(tmp)).toEqual([]);
+  });
+
+  test("that a file made by hand and left is noted as that file's, for CI to name", () => {
+    const [tmp, log] = [testDir("temp-of-a-leaker"), testDir("runner")];
+    const file = (name: string) => `import { test } from "bun:test";
+import { mkdtempSync } from "node:fs";
+test("t", () => { mkdtempSync(process.env.TMPDIR + "/croft-${name}-"); });`;
+    const r = runFiles(tmp, { "a.test.ts": file("first"), "b.test.ts": file("second") }, { RUNNER_TEMP: log });
+    expect(r.code, r.out).toBe(0);
+    const noted = readFileSync(join(log, "croft-temp-left"), "utf8").trim().split("\n").sort().map((l) => l.split(" ")); // sorted: which file runs first is bun's choice
+    expect(noted.map(([name, by]) => [name!.split("-")[1], basename(by!)])).toEqual([["first", "a.test.ts"], ["second", "b.test.ts"]]);
   });
 
   test("is gone at exit where no test file made it", () => {
@@ -100,6 +112,29 @@ describe("what killed runs left", () => {
     expect(sweepLeftovers({ root, now: later(), open: () => null })).toEqual([]);
     expect(sweepLeftovers({ root, now: later(), open: () => [join(real, "f")] })).toEqual([beside]);
     expect(existsSync(join(root, held))).toBe(true);
+  });
+
+  test("stays when a listed name with an escape in it may be inside", () => {
+    const root = testDir("sweep-escaped");
+    const held = folder(root, `croft-t-${GONE}-held-abc123`);
+    const free = folder(root, `croft-t-${GONE}-free-abc123`);
+    // As under a locale that cannot print the root's own name: it is cut at the first escape.
+    const real = realpathSync(root);
+    expect(sweepLeftovers({ root, now: later(), open: () => [`${real}/croft-t-${GONE}-held\\xc3\\xa9`, "/elsewhere/\\xc3\\xa9"] })).toEqual([free]);
+    expect(sweepLeftovers({ root, now: later(), open: () => [`${real.slice(0, -3)}\\xc3\\xa9`] })).toEqual([]);
+    expect(existsSync(join(root, held))).toBe(true);
+  });
+
+  test("is not told by an lsof that did not finish: killed, or past its time", () => {
+    const fake = (name: string, then: string) => {
+      const path = join(testDir(`lsof-${name}`), "lsof");
+      writeFileSync(path, `#!/bin/sh\nprintf 'n%s\\n' "$(pwd -P)"\n${then}\n`);
+      chmodSync(path, 0o755);
+      return path;
+    };
+    expect(openPaths(fake("whole", "exit 1"))).toEqual([realpathSync(process.cwd())]);
+    expect(openPaths(fake("killed", "kill -KILL $$"))).toBeNull();
+    expect(openPaths(fake("slow", "exec sleep 30"), 500)).toBeNull();
   });
 
   test.skipIf(!Bun.which("lsof"))("is told by lsof: a folder that is a process's working directory stays", async () => {

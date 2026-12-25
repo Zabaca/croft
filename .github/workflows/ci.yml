@@ -124,7 +124,11 @@ jobs:
       - name: the tests left no temp folder
         run: |
           left=$(find "${TMPDIR:-/tmp}" -maxdepth 1 -name 'croft-*')
-          test -z "$left" || { printf 'left behind:\n%s\n' "$left"; exit 1; }
+          test -z "$left" && exit 0
+          printf 'left behind:\n%s\n' "$left"
+          # The test file each appeared during (packages/croft/tests/file-guard.ts notes it).
+          for dir in $left; do grep "^${dir##*/} " "$RUNNER_TEMP/croft-temp-left" || true; done
+          exit 1
 
   # Smoke: what every platform and Bun must do on a pull request, in a minute or two (scripts/smoke.ts, DESIGN.md D191): a fresh project
   # runs a pipeline and answers a query, croft serve starts in server mode, answers a key and stops, and the DuckDB extension files pinned for
@@ -213,7 +217,11 @@ jobs:
       - name: the tests left no temp folder
         run: |
           left=$(find "${TMPDIR:-/tmp}" -maxdepth 1 -name 'croft-*')
-          test -z "$left" || { printf 'left behind:\n%s\n' "$left"; exit 1; }
+          test -z "$left" && exit 0
+          printf 'left behind:\n%s\n' "$left"
+          # The test file each appeared during (packages/croft/tests/file-guard.ts notes it).
+          for dir in $left; do grep "^${dir##*/} " "$RUNNER_TEMP/croft-temp-left" || true; done
+          exit 1
 
   # The suite with croft's bookkeeping kept as a lake keeps it, an append-only log on a plain DuckDB file (DESIGN.md D132): no Postgres for
   # the lake, no lake. A job of its own, beside the others, so neither run lengthens the other. One platform is enough, since the log is
@@ -291,7 +299,11 @@ jobs:
       - name: the tests left no temp folder
         run: |
           left=$(find "${TMPDIR:-/tmp}" -maxdepth 1 -name 'croft-*')
-          test -z "$left" || { printf 'left behind:\n%s\n' "$left"; exit 1; }
+          test -z "$left" && exit 0
+          printf 'left behind:\n%s\n' "$left"
+          # The test file each appeared during (packages/croft/tests/file-guard.ts notes it).
+          for dir in $left; do grep "^${dir##*/} " "$RUNNER_TEMP/croft-temp-left" || true; done
+          exit 1
 
   # The end-to-end journeys again with every project's warehouse in a lake (DESIGN.md D146): a SQLite catalog and a local folder in one job,
   # a Postgres catalog and an S3-compatible store (children of the test, never services) in the other. Each is a job of its own with its own
@@ -361,7 +373,11 @@ jobs:
       - name: the tests left no temp folder
         run: |
           left=$(find "${TMPDIR:-/tmp}" -maxdepth 1 -name 'croft-*')
-          test -z "$left" || { printf 'left behind:\n%s\n' "$left"; exit 1; }
+          test -z "$left" && exit 0
+          printf 'left behind:\n%s\n' "$left"
+          # The test file each appeared during (packages/croft/tests/file-guard.ts notes it).
+          for dir in $left; do grep "^${dir##*/} " "$RUNNER_TEMP/croft-temp-left" || true; done
+          exit 1
 
   test-lake-postgres:
     name: ubuntu-24.04 · bun 1.3.14 · journeys on a Postgres lake · shard ${{ matrix.shard }}/5
@@ -446,7 +462,11 @@ jobs:
       - name: the tests left no temp folder
         run: |
           left=$(find "${TMPDIR:-/tmp}" -maxdepth 1 -name 'croft-*')
-          test -z "$left" || { printf 'left behind:\n%s\n' "$left"; exit 1; }
+          test -z "$left" && exit 0
+          printf 'left behind:\n%s\n' "$left"
+          # The test file each appeared during (packages/croft/tests/file-guard.ts notes it).
+          for dir in $left; do grep "^${dir##*/} " "$RUNNER_TEMP/croft-temp-left" || true; done
+          exit 1
 
   # Smoke: Alpine (musl) installs and prints its version, and a fresh project runs its example and answers a query.
   # Two machines writing one lake (DESIGN.md D215), each a container with its own disk, host name and processes, on the
@@ -500,7 +520,11 @@ jobs:
       - name: the tests left no temp folder
         run: |
           left=$(find "${TMPDIR:-/tmp}" -maxdepth 1 -name 'croft-*')
-          test -z "$left" || { printf 'left behind:\n%s\n' "$left"; exit 1; }
+          test -z "$left" && exit 0
+          printf 'left behind:\n%s\n' "$left"
+          # The test file each appeared during (packages/croft/tests/file-guard.ts notes it).
+          for dir in $left; do grep "^${dir##*/} " "$RUNNER_TEMP/croft-temp-left" || true; done
+          exit 1
 
   alpine:
     name: alpine smoke

@@ -28,8 +28,9 @@ import { setDefaultTimeout } from "bun:test";
 setDefaultTimeout(60_000);
 
 // What runs that were killed left in the temp folder, taken once per run (src/core/temp-testkit.ts says which folders).
-import { removeTestDirs, sweepLeftovers } from "../src/core/temp-testkit.ts";
+import { noteLeft, removeTestDirs, sweepLeftovers } from "../src/core/temp-testkit.ts";
 sweepLeftovers();
+noteLeft(""); // what is there before the first file
 // Once, after the last file: for what no file's own end covers (a fixture run as a test, a file that did not load).
 import { afterAll } from "bun:test";
 afterAll(removeTestDirs);
