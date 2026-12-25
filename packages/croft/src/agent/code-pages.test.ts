@@ -3,8 +3,7 @@
 // happens and what to do; `croft docs <CODE>` serves it (never the generated summary), and `croft docs --list` lists
 // every code. agent/contract.test.ts checks every page for commands and flags this build lacks.
 import { afterAll, describe, expect, test } from "bun:test";
-import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { existsSync, readFileSync, rmSync } from "node:fs";
 import { join } from "node:path";
 import type { Ctx } from "../cli/command.ts";
 import { docs, DOCS_DIR } from "../cli/commands/docs.ts";
@@ -13,6 +12,7 @@ import { BUN_FLOOR } from "../cli/version.ts";
 import { type Code, CODES } from "../core/errors.ts";
 import { HTTP_DEFAULTS } from "../http/http.ts";
 import { DEFAULT_LIMIT } from "../read/wire.ts";
+import { testDir } from "../core/temp-testkit.ts";
 
 const ALL = Object.keys(CODES) as Code[];
 
@@ -107,7 +107,7 @@ describe("a page covers every case its code is raised for", () => {
 
 describe("the CLI serves them", () => {
   const cli = async (args: string[]): Promise<{ exit: number; out: string }> => {
-    const cwd = mkdtempSync(join(tmpdir(), "croft-code-pages-"));
+    const cwd = testDir("code-pages");
     dirs.push(cwd);
     let out = "";
     const exit = await main(args, {

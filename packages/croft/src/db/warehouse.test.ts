@@ -1,8 +1,7 @@
 import { afterAll, describe, expect, test } from "bun:test";
 import type { DuckDBConnection, DuckDBInstance } from "@duckdb/node-api";
 import { type ChildProcess, spawn } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { existsSync, mkdirSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { CroftError } from "../core/errors.ts";
 import type { LockHolder } from "../core/types.ts";
@@ -10,6 +9,7 @@ import { connect, openInstance } from "./connect.ts";
 import { heldCount, listIntents, liveIntents } from "./intent.ts";
 import { until } from "../run/testkit.ts";
 import { backoffMs, closeAllWarehouses, DuckWarehouse, openWarehouse, type WarehouseOptions, warehouseFor } from "./warehouse.ts";
+import { testDir } from "../core/temp-testkit.ts";
 
 const children: ChildProcess[] = [];
 afterAll(async () => {
@@ -20,7 +20,7 @@ afterAll(async () => {
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
 function project() {
-  const root = realpathSync(mkdtempSync(join(tmpdir(), "croft-wh-")));
+  const root = realpathSync(testDir("wh"));
   const stateDir = join(root, ".croft");
   mkdirSync(join(root, "files"));
   mkdirSync(stateDir);
@@ -107,7 +107,7 @@ function track(proc: ChildProcess): Child {
 
 let scriptDir: string | undefined;
 function writerScript(): string {
-  scriptDir ??= realpathSync(mkdtempSync(join(tmpdir(), "wh-child-")));
+  scriptDir ??= realpathSync(testDir("wh-child"));
   const file = join(scriptDir, "writer.mjs");
   writeFileSync(file, WRITER);
   return file;
@@ -656,7 +656,7 @@ describe("handoff with an intent-honoring reader", () => {
 
 describe("DDL_AFTER_DML with a catalog-qualified name", () => {
   test("DELETE on warehouse.t then ALTER t is caught at the ALTER", async () => {
-    const dir = mkdtempSync(join(tmpdir(), "croft-catalog-"));
+    const dir = testDir("catalog");
     const stateDir = join(dir, ".croft");
     const w = openWarehouse({ path: join(dir, "warehouse.duckdb"), mode: "read_write", timezone: "UTC", root: dir, stateDir, isTTY: false, register: false });
     try {

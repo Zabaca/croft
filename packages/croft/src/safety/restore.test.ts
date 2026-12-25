@@ -1,6 +1,5 @@
 import { afterAll, describe, expect, test } from "bun:test";
-import { existsSync, mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { existsSync, mkdirSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { CroftError } from "../core/errors.ts";
 import { ensureState } from "../db/state.ts";
@@ -10,6 +9,7 @@ import { detectOutOfBand } from "./guards.ts";
 import { listVersions, restoreImpact, restoreVersion } from "./restore.ts";
 import { listTrash, type TrashEntry, trashStamp, trashTable } from "./trash.ts";
 import { seedState } from "../db/bookkeeping-testkit.ts";
+import { testDir } from "../core/temp-testkit.ts";
 
 const dirs: string[] = [];
 afterAll(async () => {
@@ -18,7 +18,7 @@ afterAll(async () => {
 });
 
 function warehouse(): { w: DuckWarehouse; state: string } {
-  const root = realpathSync(mkdtempSync(join(tmpdir(), "croft-restore-")));
+  const root = realpathSync(testDir("restore"));
   dirs.push(root);
   const state = join(root, ".croft");
   mkdirSync(join(root, "files"), { recursive: true });

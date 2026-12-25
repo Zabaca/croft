@@ -1,15 +1,15 @@
 import { describe, expect, test } from "bun:test";
 import { spawn } from "node:child_process";
-import { mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { mkdirSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { bootId, currentIdentity, procStart } from "../core/proc.ts";
 import {
   acquire, heldCount, intentDir, intentFileName, isHolderAlive, listIntents, liveIntents, purgeDead, release, resume,
   waitForNoIntents, withdraw,
 } from "./intent.ts";
+import { testDir } from "../core/temp-testkit.ts";
 
-const stateDir = () => realpathSync(mkdtempSync(join(tmpdir(), "croft-intent-")));
+const stateDir = () => realpathSync(testDir("intent"));
 
 function plant(state: string, id: { pid: number; procStart: string; bootId: string }, runId = "r_old") {
   mkdirSync(intentDir(state), { recursive: true });

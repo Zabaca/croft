@@ -3,8 +3,7 @@
 // transform is handed, and catch a renamed column) are in types-gen-tsc.test.ts.
 import { DuckDBInstance } from "@duckdb/node-api";
 import { afterAll, describe, expect, test } from "bun:test";
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, utimesSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, utimesSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { type CatalogAsset, type CatalogColumn, putCatalog } from "../history/catalog.ts";
 import { RunsDb } from "../history/runs-db.ts";
@@ -12,6 +11,7 @@ import { renderRows } from "../db/values.ts";
 import { previewDirectory } from "../run/preview.ts";
 import type { StepResult } from "../core/types.ts";
 import { generateInputTypes, renderTypes, rowTypeName, type TypeSource, TYPES_DIR, tsType, typeSources, vouchedNotNull } from "./types-gen.ts";
+import { testDir } from "../core/temp-testkit.ts";
 
 const made: string[] = [];
 afterAll(() => {
@@ -19,7 +19,7 @@ afterAll(() => {
 });
 
 function tempRoot(): string {
-  const root = realpathSync(mkdtempSync(join(tmpdir(), "croft-types-")));
+  const root = realpathSync(testDir("types"));
   made.push(root);
   writeFileSync(join(root, "croft.json"), JSON.stringify({ database: "warehouse.duckdb", timezone: "UTC" }));
   return root;

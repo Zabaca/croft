@@ -2,14 +2,14 @@
 // 127.0.0.1 (extension-repo-testkit.ts) and to small files pinned in place of DuckDB's; the real servers are reached by hand, once
 // (DESIGN.md D195's record), and never by a test.
 import { afterAll, afterEach, describe, expect, test } from "bun:test";
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, rmSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { CroftError } from "../core/errors.ts";
 import { DEFAULT_REPOSITORY, extensionUrl, fetchExtension, fetchExtensions, fetchingOff, fetchMissingModeFiles, repositoryOf } from "./extension-fetch.ts";
 import { extensionPath, hostPlatform, verifyExtension } from "./extension-files.ts";
 import { DUCKDB_VERSION } from "./extension-names.ts";
 import { pinStandIn, repoPath, type StandInRepo, startStandInRepo } from "./extension-repo-testkit.ts";
+import { testDir } from "../core/temp-testkit.ts";
 
 const platform = hostPlatform();
 const t = platform ? test : test.skip;
@@ -25,7 +25,7 @@ afterAll(() => {
 });
 
 const folder = (): string => {
-  const d = realpathSync(mkdtempSync(join(tmpdir(), "croft-fetch-")));
+  const d = realpathSync(testDir("fetch"));
   made.push(d);
   return d;
 };

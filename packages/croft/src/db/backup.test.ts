@@ -4,8 +4,7 @@
 // version is injected throughout: these tests never depend on the DuckDB this machine has.
 import { afterAll, afterEach, describe, expect, test } from "bun:test";
 import { DuckDBInstance } from "@duckdb/node-api";
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { chmodSync, existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { CroftError } from "../core/errors.ts";
 import { RunsDb } from "../history/runs-db.ts";
@@ -17,8 +16,9 @@ import {
 } from "./backup.ts";
 import { listIntents } from "./intent.ts";
 import { closeAllWarehouses, openWarehouse } from "./warehouse.ts";
+import { testDir } from "../core/temp-testkit.ts";
 
-const base = realpathSync(mkdtempSync(join(tmpdir(), "croft-backup-")));
+const base = realpathSync(testDir("backup"));
 afterEach(async () => {
   await closeAllWarehouses();
 });
@@ -112,7 +112,7 @@ describe("compareEngineVersions", () => {
     expect(compareEngineVersions("v2.0.0", "v1.10.9")).toBeGreaterThan(0);
     expect(compareEngineVersions("v2.0.0", "v2.0.0-dev3")).toBeGreaterThan(0);
     expect(compareEngineVersions("2.1.0", "v2.0.10")).toBeGreaterThan(0);
-    const state = mkdtempSync(join(tmpdir(), "croft-backups-2-"));
+    const state = testDir("backups-2");
     try {
       mkdirSync(join(state, BACKUPS_DIR));
       writeFileSync(join(state, BACKUPS_DIR, "20261028T120000.123Z-1.5.5-to-2.0.0.duckdb"), "x");

@@ -1,6 +1,5 @@
 import { afterAll, describe, expect, test } from "bun:test";
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { chmodSync, existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { dirname, join, relative, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import { CroftError } from "../core/errors.ts";
@@ -8,8 +7,9 @@ import { isValidTimeZone } from "../core/time.ts";
 import { AGENT_PATH, agentMd, claudeBlock, CROFT_VERSION, SKILL_PATH, skillMd, skillStamp } from "../agent/templates.ts";
 import { appInstructions, appRootOf, bunInstall, claimingWorkspace, detectTimeZone, initProject, relocationPlan, type InitOptions } from "./init.ts";
 import { loadProject, relocationDir } from "./root.ts";
+import { testDir } from "../core/temp-testkit.ts";
 
-const base = realpathSync(mkdtempSync(join(tmpdir(), "croft-init-")));
+const base = realpathSync(testDir("init"));
 afterAll(() => rmSync(base, { recursive: true, force: true }));
 let n = 0;
 function fresh(files: Record<string, string> = {}): string {

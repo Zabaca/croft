@@ -1,7 +1,6 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { spawn } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { CroftError } from "../core/errors.ts";
 import { croftHome, type CroftHome } from "./home.ts";
@@ -9,12 +8,13 @@ import {
   addProject, LOCK_STALE_MS, listProjects, MISSING_PRUNE_DAYS, type PresenceFs, projectPresence, pruneRegistry, registryLockDbPath,
   registryLockPath, removeProject, volumeRoots, withRegistryLock,
 } from "./registry.ts";
+import { testDir } from "../core/temp-testkit.ts";
 
 let tmp: string;
 let home: CroftHome;
 
 beforeEach(() => {
-  tmp = realpathSync(mkdtempSync(join(tmpdir(), "croft-registry-")));
+  tmp = realpathSync(testDir("registry"));
   home = croftHome({ HOME: join(tmp, "user"), CROFT_HOME: join(tmp, "croft-home"), CROFT_JOB_LABEL: `dev.croft.test-${process.pid}-${Date.now()}` });
 });
 afterEach(() => rmSync(tmp, { recursive: true, force: true }));

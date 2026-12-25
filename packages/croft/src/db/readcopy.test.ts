@@ -16,6 +16,7 @@ import { cleanupProjects, makeProject, runIn } from "../run/testkit.ts";
 import { listIntents } from "./intent.ts";
 import { type ReadCopyHooks, type ReadCopyOutcome, READ_COPY_LOG, READ_COPY_SETTING, readCopyStatus, refreshReadCopy } from "./readcopy.ts";
 import { closeAllWarehouses, openWarehouse, warehouseFor } from "./warehouse.ts";
+import { testDir } from "../core/temp-testkit.ts";
 
 const sleep = (ms: number) => new Promise<void>((r) => setTimeout(r, ms));
 const savedNow = process.env.CROFT_NOW;
@@ -497,11 +498,12 @@ describe("readCopyStatus: how current the copy is, for doctor and status (R32-11
   });
 });
 
+let copies: string | undefined;
+
 /** A temp folder for files a test writes outside any project. */
 function copyOfDir(): string {
-  const dir = join(process.env.TMPDIR ?? "/tmp", `croft-readcopy-${process.pid}`);
-  mkdirSync(dir, { recursive: true });
-  return join(dir, "x");
+  copies ??= testDir("readcopy");
+  return join(copies, "x");
 }
 
 test("readCopyStatus renders the copy's time in the project offset", async () => {

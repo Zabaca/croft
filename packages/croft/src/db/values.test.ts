@@ -1,11 +1,11 @@
 import { afterAll, describe, expect, test } from "bun:test";
-import { mkdtempSync, realpathSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { realpathSync } from "node:fs";
 import { join } from "node:path";
 import type { DuckDBConnection } from "@duckdb/node-api";
 import { formatInstant as formatZoned, offsetSeconds, parseInstant } from "../core/time.ts";
 import { openMemory } from "./connect.ts";
 import { formatDate, formatInstant, renderRows, renderValueRows, resultColumns, resultShape, type RenderContext } from "./values.ts";
+import { testDir } from "../core/temp-testkit.ts";
 
 const LA = "America/Los_Angeles";
 const dbs: { close(): void }[] = [];
@@ -153,7 +153,7 @@ describe("ts mode (§3e)", () => {
   });
 
   test("HUGEINT survives a Parquet snapshot as DECIMAL(38,0) and arrives as bigint", async () => {
-    const state = mkdtempSync(join(tmpdir(), "croft-values-"));
+    const state = testDir("values");
     const db = await openMemory({ timezone: LA, stateDir: state });
     dbs.push(db);
     const c = await db.connect();

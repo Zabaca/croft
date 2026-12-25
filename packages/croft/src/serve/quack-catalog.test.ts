@@ -5,8 +5,7 @@
 // closed: the client's catalog query is not recognised, the gate refuses it, and no one can attach.
 import { afterAll, describe, expect } from "bun:test";
 import { DuckDBInstance, DuckDBScalarFunction, BOOLEAN, VARCHAR } from "@duckdb/node-api";
-import { mkdirSync, mkdtempSync, realpathSync, rmSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { mkdirSync, realpathSync, rmSync } from "node:fs";
 import { join } from "node:path";
 import { instanceConfig } from "../db/connect.ts";
 import { extensionPath, hostPlatform, readFooter } from "../db/extension-files.ts";
@@ -15,6 +14,7 @@ import { cleanup } from "../read/testkit.ts";
 import { QUACK_BUILD, SCHEMA_QUERY, TABLES_QUERY, TRANSACTION_TEXTS } from "./quack-catalog.ts";
 import { QuackClients } from "./quack-client-testkit.ts";
 import { extensionFiles } from "./readers-testkit.ts";
+import { testDir } from "../core/temp-testkit.ts";
 
 const { ext, withExt } = extensionFiles("quack-catalog.test");
 const clients = new QuackClients();
@@ -51,7 +51,7 @@ describe("the pinned quack build", () => {
     await conn.run("SET GLOBAL quack_authentication_function = 'capture_authn'");
     await conn.run("SET GLOBAL quack_authorization_function = 'capture_authz'");
     await conn.run("CREATE TABLE memory.main.orders AS SELECT range AS id FROM range(10)");
-    const dir = realpathSync(mkdtempSync(join(tmpdir(), "croft-quack-catalog-")));
+    const dir = realpathSync(testDir("quack-catalog"));
     dirs.push(dir);
     const secrets = join(dir, "secrets");
     mkdirSync(secrets, { recursive: true });

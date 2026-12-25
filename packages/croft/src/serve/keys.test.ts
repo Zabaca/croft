@@ -1,18 +1,18 @@
 // A key per person (serve/keys.ts, D122): made once and shown once, kept as a hash, checked on every request, removed at
 // once, and never in a file or a log in readable form. Real files in a temporary state folder.
 import { afterAll, describe, expect, test } from "bun:test";
-import { mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, statSync, utimesSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { mkdirSync, readFileSync, readdirSync, realpathSync, rmSync, statSync, utimesSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { CroftError } from "../core/errors.ts";
 import { hashKey, KEY_NAME, KEY_PREFIX, KeyStore, KEYS_FILE, KEYS_USED_FILE, newKey } from "./keys.ts";
+import { testDir } from "../core/temp-testkit.ts";
 
 const dirs: string[] = [];
 afterAll(() => {
   for (const d of dirs) rmSync(d, { recursive: true, force: true });
 });
 const stateDir = () => {
-  const d = realpathSync(mkdtempSync(join(tmpdir(), "croft-keys-")));
+  const d = realpathSync(testDir("keys"));
   dirs.push(d);
   return d;
 };

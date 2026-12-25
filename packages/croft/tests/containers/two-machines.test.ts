@@ -3,14 +3,14 @@
 // runs only under CROFT_CONTAINERS=1, as CI's job of its own does; db/lake-lease.test.ts has the cases that need no
 // container. The containers use the host's network (Linux, or a Docker Desktop or OrbStack that offers it).
 import { afterAll, afterEach, beforeAll, describe, expect, test } from "bun:test";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { mkdirSync, rmSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { delayProxy } from "../../src/db/delay-proxy-testkit.ts";
 import { extensionsReady } from "../../src/db/extension-dir-testkit.ts";
 import { feedAsset, paidApi } from "../../src/db/lease-testkit.ts";
 import { type LakeRig, type RigLake, startLakeRig, useLake } from "../../src/db/lake-testkit.ts";
 import { until } from "../../src/run/testkit.ts";
+import { testDir } from "../../src/core/temp-testkit.ts";
 
 const on = process.env.CROFT_CONTAINERS === "1";
 const here = on ? test : test.skip;
@@ -28,7 +28,7 @@ let rig: LakeRig;
 let n = 0;
 
 function temp(): string {
-  const dir = mkdtempSync(join(tmpdir(), "croft-machines-"));
+  const dir = testDir("machines");
   made.push(dir);
   return dir;
 }

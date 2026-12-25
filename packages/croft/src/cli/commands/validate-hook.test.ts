@@ -5,12 +5,12 @@
 // - exit 0 with hookSpecificOutput.additionalContext on stdout hands text to Claude without blocking: warnings;
 // - any other exit is a non-blocking "hook error" notice for the user: croft's own failures (exit 1).
 import { afterAll, afterEach, describe, expect, test } from "bun:test";
-import { mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { mkdirSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { basename, dirname, join } from "node:path";
 import { HOOK_IO, hookCommand } from "../../agent/hook.ts";
 import { putCatalog } from "../../history/catalog.ts";
 import { cleanup, cli, ISSUES_CATALOG, ISSUES_TS, makeProject, PKG, runsDb, type TestProject, writeFiles } from "./inspect-testkit.ts";
+import { testDir } from "../../core/temp-testkit.ts";
 
 const realStdin = HOOK_IO.readStdin;
 afterEach(() => { HOOK_IO.readStdin = realStdin; });
@@ -272,7 +272,7 @@ describe("croft validate --hook: problems go to Claude", () => {
     expect(fromAssets.stderr).toContain("error UNKNOWN_COLUMN  open_issues.sql:1:12");
     // Claude works outside the project: absolute paths. A temp folder of its own: the app folder's parent can be
     // / (the project in /tmp on Linux), which a normal user cannot write.
-    const elsewhere = realpathSync(mkdtempSync(join(tmpdir(), "croft-elsewhere-")));
+    const elsewhere = realpathSync(testDir("elsewhere"));
     try {
       const outside = await hook(p, "", { stdin: at(elsewhere, "assets/open_issues.sql") });
       expect(outside.stderr).toContain(`error UNKNOWN_COLUMN  ${join(p.root, "assets/open_issues.sql")}:1:12`);

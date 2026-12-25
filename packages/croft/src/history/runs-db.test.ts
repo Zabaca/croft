@@ -1,20 +1,20 @@
 import { AFTER_PENDING_RECORD, writeRunRecord } from "./logs.ts";
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { Database } from "bun:sqlite";
-import { existsSync, mkdtempSync, rmSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { existsSync, rmSync } from "node:fs";
 import { join } from "node:path";
 import { CroftError, problem } from "../core/errors.ts";
 import { currentIdentity } from "../core/proc.ts";
 import type { StepResult } from "../core/types.ts";
 import { isRunId, newRunId, RunsDb, SCHEMA_VERSION } from "./runs-db.ts";
+import { testDir } from "../core/temp-testkit.ts";
 
 let dir: string;
 let clock: number;
 let db: RunsDb;
 
 beforeEach(() => {
-  dir = mkdtempSync(join(tmpdir(), "croft-runsdb-"));
+  dir = testDir("runsdb");
   clock = Date.parse("2026-09-22T17:00:00.000Z");
   db = RunsDb.open(dir, { now: () => new Date(clock) });
 });
@@ -112,7 +112,7 @@ describe("schema", () => {
     expect(err).toBeInstanceOf(CroftError);
     expect((err as CroftError).code).toBe("DB_NEWER_FORMAT");
     rmSync(dir, { recursive: true, force: true });
-    dir = mkdtempSync(join(tmpdir(), "croft-runsdb-"));
+    dir = testDir("runsdb");
     db = RunsDb.open(dir);   // for afterEach
   });
 

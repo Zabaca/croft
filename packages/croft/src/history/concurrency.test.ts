@@ -2,8 +2,7 @@
 // DuckDB file) with this test process.
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, test } from "bun:test";
 import { spawn, type ChildProcess } from "node:child_process";
-import { existsSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { existsSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { createInterface } from "node:readline";
 import { DuckDBInstance, type DuckDBValue } from "@duckdb/node-api";
@@ -12,6 +11,7 @@ import type { Sql, Warehouse } from "../core/types.ts";
 import { acquire, holderOf, listLeases, tryAcquire } from "./leases.ts";
 import { reconcile } from "./reconcile.ts";
 import { RunsDb } from "./runs-db.ts";
+import { testDir } from "../core/temp-testkit.ts";
 
 const RUNS_DB = JSON.stringify(join(import.meta.dir, "runs-db.ts"));
 const LEASES = JSON.stringify(join(import.meta.dir, "leases.ts"));
@@ -22,13 +22,13 @@ let dir: string;
 let children: ChildProcess[] = [];
 
 beforeAll(() => {
-  scripts = mkdtempSync(join(tmpdir(), "croft-scripts-"));
+  scripts = testDir("scripts");
 });
 afterAll(() => {
   rmSync(scripts, { recursive: true, force: true });
 });
 beforeEach(() => {
-  dir = mkdtempSync(join(tmpdir(), "croft-conc-"));
+  dir = testDir("conc");
 });
 afterEach(() => {
   for (const c of children) if (c.exitCode === null && c.signalCode === null) c.kill("SIGKILL");

@@ -1,13 +1,13 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
-import { appendFileSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { appendFileSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { CroftError } from "../core/errors.ts";
 import { DEFAULT_TAIL_LINES, follow, logPath, openLog, tail } from "./logs.ts";
+import { testDir } from "../core/temp-testkit.ts";
 
 let dir: string;
 beforeEach(() => {
-  dir = mkdtempSync(join(tmpdir(), "croft-logs-"));
+  dir = testDir("logs");
 });
 afterEach(() => {
   rmSync(dir, { recursive: true, force: true });

@@ -3,13 +3,13 @@
 // Nothing here needs DuckDB's extension files.
 import { afterAll, describe, expect, setDefaultTimeout, test } from "bun:test";
 import { DuckDBInstance } from "@duckdb/node-api";
-import { existsSync, mkdtempSync, readFileSync, rmSync, statSync, utimesSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { existsSync, readFileSync, rmSync, statSync, utimesSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { RunsDb } from "../history/runs-db.ts";
 import { readCopyStatus } from "../db/readcopy.ts";
 import { cleanup, makeProject, type TempProject } from "../read/testkit.ts";
 import { type CopyNeed, CopyMaker } from "./copy-maker.ts";
+import { testDir } from "../core/temp-testkit.ts";
 
 setDefaultTimeout(60_000); // as readers-testkit.ts: real child processes
 const makers: CopyMaker[] = [];
@@ -148,7 +148,7 @@ describe("ending a real refresh in the middle of its copy", () => {
     }
   };
   const control = () => {
-    const d = mkdtempSync(join(tmpdir(), "croft-refresh-"));
+    const d = testDir("refresh");
     controls.push(d);
     return d;
   };

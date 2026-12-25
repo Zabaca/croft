@@ -1,6 +1,5 @@
 import { afterAll, describe, expect, test } from "bun:test";
-import { cpSync, existsSync, mkdirSync, mkdtempSync, realpathSync, renameSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { cpSync, existsSync, mkdirSync, realpathSync, renameSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { dirname, join, relative, resolve, sep } from "node:path";
 import { CroftError } from "../core/errors.ts";
 import type { Problem } from "../core/types.ts";
@@ -13,13 +12,14 @@ import {
   type ValidateOptions,
 } from "./ts-asset.ts";
 import { parseDuration } from "../core/time.ts";
+import { testDir } from "../core/temp-testkit.ts";
 
 // ---------------------------------------------------------------------------------------------------
 // Fixture projects: a temp folder with node_modules/@zabaca/croft linked to this package, so asset
 // files import "@zabaca/croft" exactly as they do in a user's project.
 
 const PKG = resolve(import.meta.dir, "../..");
-const base = realpathSync(mkdtempSync(join(tmpdir(), "croft-ts-asset-")));
+const base = realpathSync(testDir("ts-asset"));
 afterAll(() => rmSync(base, { recursive: true, force: true }));
 
 let n = 0;

@@ -15,6 +15,7 @@ import { lakeRigReady, type LakeRig, type RigLake, useLake } from "./lake-testki
 import { isStoreTls, storeCaFile, storeTlsProblem } from "./store-tls.ts";
 import { makeStoreCerts, startTlsLakeRig, storeCertsReady, type StoreCerts } from "./store-tls-testkit.ts";
 import { closeAllWarehouses, closeWarehousesUnder } from "./warehouse.ts";
+import { testDir } from "../core/temp-testkit.ts";
 
 const ready = lakeRigReady();
 const certsOk = storeCertsReady();
@@ -159,13 +160,12 @@ describe("a lake whose store is served over HTTPS", () => {
   // (measured: no CA and the wrong CA both read and wrote). croft pins the check on and the curl client; a prepare hook that runs before the lock
   // forces httplib back, as a default or a setting of the machine's could, and the read must still be refused (D160).
   maybe("with the httplib client forced, the wrong CA is still refused, and the right one works", async () => {
-    const { mkdtempSync, mkdirSync } = await import("node:fs");
-    const { tmpdir } = await import("node:os");
+    const { mkdirSync } = await import("node:fs");
     const { openWarehouse } = await import("./warehouse.ts");
     const { rigConnection } = await import("./lake-testkit.ts");
     const lake = await rig!.lake();
     const open = (caFile: string) => {
-      const root = mkdtempSync(join(tmpdir(), "croft-httplib-"));
+      const root = testDir("httplib");
       const stateDir = join(root, ".croft");
       mkdirSync(stateDir, { recursive: true });
       const base = rigConnection(rig!, lake, { stateDir, extensionDir: ready.dir });

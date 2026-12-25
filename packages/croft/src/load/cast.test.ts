@@ -1,6 +1,5 @@
 import { afterAll, describe, expect, test } from "bun:test";
-import { mkdirSync, mkdtempSync, realpathSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { mkdirSync, realpathSync } from "node:fs";
 import { join } from "node:path";
 import { CroftError } from "../core/errors.ts";
 import type { CursorType, Fix } from "../core/types.ts";
@@ -12,6 +11,7 @@ import { ident } from "./classify.ts";
 import { readTableSchema } from "./evolve.ts";
 import { parseJsonLossless, STAGE_FILE, type StageOptions, writeStage } from "./stage.ts";
 import type { KnownColumn } from "./types.ts";
+import { testDir } from "../core/temp-testkit.ts";
 
 const dbs: { close(): void }[] = [];
 afterAll(async () => {
@@ -22,7 +22,7 @@ afterAll(async () => {
 type Load = { batch: TypedBatchResult; rows: Record<string, unknown>[]; types: Record<string, string> };
 
 async function testDb(timezone = "UTC") {
-  const dir = realpathSync(mkdtempSync(join(tmpdir(), "croft-cast-")));
+  const dir = realpathSync(testDir("cast"));
   const db = await openMemory({ timezone, stateDir: dir });
   dbs.push(db);
   const conn = await db.connect();
@@ -618,7 +618,7 @@ describe("castExpr and lossExpr (shared with file ingests)", () => {
 
 describe("inside a real warehouse write lease", () => {
   test("the sandbox lets read_json reach .croft/staging, and the batch commits with the write", async () => {
-    const root = realpathSync(mkdtempSync(join(tmpdir(), "croft-cast-wh-")));
+    const root = realpathSync(testDir("cast-wh"));
     const stateDir = join(root, ".croft");
     mkdirSync(join(root, "files"));
     mkdirSync(stateDir);
@@ -634,7 +634,7 @@ describe("inside a real warehouse write lease", () => {
     expect(out).toEqual([{ id: 1, amount: 2.5, at: "2024-01-01T00:00:00.000000Z" }]);
 
     // Staging outside the project's allowed directories is refused by the sandbox.
-    const outside = join(realpathSync(mkdtempSync(join(tmpdir(), "croft-outside-"))), "s");
+    const outside = join(realpathSync(testDir("outside")), "s");
     const elsewhere = await writeStage({ dir: outside, asset: "orders", runId: "r_2", source: [{ id: 2 }] });
     const err = await w.write("orders", (tx) => buildTypedBatch(tx, { manifest: elsewhere, knownColumns: [] }), { runId: "r_2" }).catch((e) => e);
     expect(String(err)).toContain("Permission Error");

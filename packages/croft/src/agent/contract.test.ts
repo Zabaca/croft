@@ -17,8 +17,7 @@
 // docs line or a log line reaches the agent just the same. core/phase.ts is exempt: it names every phase's
 // commands on purpose (the SKILL.md notes it renders are checked below).
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
-import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { mkdirSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { join, relative } from "node:path";
 import ts from "typescript";
 import { analyzeChecks, parseChecks, probeSql } from "../checks/parse.ts";
@@ -35,6 +34,7 @@ import { docs } from "../cli/commands/docs.ts";
 import { COMMANDS } from "../cli/commands/index.ts";
 import { EXEMPT, type Finding, registered, scan, sourceFiles, sourceStrings, SRC } from "./contract-testkit.ts";
 import { agentMd, claudeBlock, scaffold, skillMd, tsconfigJson } from "./templates.ts";
+import { testDir } from "../core/temp-testkit.ts";
 
 // ---------------------------------------------------------------------------------------------------------
 // What the agent reads
@@ -290,7 +290,7 @@ describe("the templates in croft docs pages are valid assets", () => {
 
   beforeAll(async () => {
     templates = await docsTemplates();
-    dir = realpathSync(mkdtempSync(join(tmpdir(), "croft-docs-templates-")));
+    dir = realpathSync(testDir("docs-templates"));
     mkdirSync(join(dir, "assets"));
     mkdirSync(join(dir, "node_modules", "@zabaca"), { recursive: true });
     symlinkSync(join(SRC, ".."), join(dir, "node_modules", "@zabaca", "croft"));

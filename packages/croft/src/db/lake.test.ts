@@ -2,19 +2,19 @@
 // messages DuckDB, DuckLake and Postgres really gave in the spike and in db/lake-warehouse.test.ts), croft's lock on the writes of a machine
 // (taken, waited for, reclaimed from a writer that was killed), the types a lake cannot hold, and the record of which machine wrote.
 import { afterAll, describe, expect, test } from "bun:test";
-import { existsSync, mkdirSync, mkdtempSync, rmSync, utimesSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { existsSync, mkdirSync, rmSync, utimesSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { CroftError } from "../core/errors.ts";
 import { catalogMismatch } from "./modes.ts";
 import { isCommitFailure, isConflict, isConnectionError, lakeInexactColumns, lakeRefusedColumns, refuseInexactTypes, LakeWriteLock, machineId, newCommitTag, parseWriter, refuseUnfitLakeColumns, writerRecord, writerReport } from "./lake.ts";
+import { testDir } from "../core/temp-testkit.ts";
 
 const made: string[] = [];
 afterAll(() => {
   for (const d of made) rmSync(d, { recursive: true, force: true });
 });
 const folder = (): string => {
-  const d = mkdtempSync(join(tmpdir(), "croft-lake-"));
+  const d = testDir("lake");
   made.push(d);
   return d;
 };

@@ -1,17 +1,17 @@
 import { afterAll, describe, expect, test } from "bun:test";
-import { mkdirSync, mkdtempSync, realpathSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { mkdirSync, realpathSync } from "node:fs";
 import { join } from "node:path";
 import { CroftError } from "../core/errors.ts";
 import { bookkeepingOf, defaultBookkeeping, STATE_TABLE_NAMES } from "./bookkeeping.ts";
 import { assertFormat, checkFormat, CROFT_VERSION, ensureState, FORMAT_VERSION, hasState, LOG_FORMAT_VERSION, readMeta } from "./state.ts";
 import { closeAllWarehouses, openWarehouse } from "./warehouse.ts";
 import { seedState } from "./bookkeeping-testkit.ts";
+import { testDir } from "../core/temp-testkit.ts";
 
 afterAll(() => closeAllWarehouses());
 
 function warehouse() {
-  const root = realpathSync(mkdtempSync(join(tmpdir(), "croft-state-")));
+  const root = realpathSync(testDir("state"));
   mkdirSync(join(root, ".croft"));
   return openWarehouse({ path: join(root, "warehouse.duckdb"), mode: "read_write", timezone: "UTC", root, stateDir: join(root, ".croft"), register: false, isTTY: false });
 }

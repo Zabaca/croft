@@ -10,8 +10,7 @@
 // Slow suite (real processes, ~30 s): it runs in the whole `bun test`. A test that meets a reported croft bug keeps
 // its assertions in bugTest (test.failing) with the bug named.
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
-import { mkdtempSync, realpathSync, rmSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { realpathSync, rmSync } from "node:fs";
 import { join } from "node:path";
 import {
   addSale, CI, cleanupAll, foreignHolder, Gate, gatedAsset, initProject, intentFiles, json, killChildren, type MockApi, mockApi,
@@ -19,6 +18,7 @@ import {
 } from "./cc-testkit.ts";
 import { RunsDb } from "../../src/history/runs-db.ts";
 import { bugTest, findProblem } from "../e2e/harness.ts";
+import { testDir } from "../../src/core/temp-testkit.ts";
 
 let api: MockApi;
 const homes: string[] = [];
@@ -213,7 +213,7 @@ describe("runs and readers (slow: real processes)", () => {
     const { project: p } = await initProject();
     const gate = new Gate();
     gated(p, "feed", "c4/feed", gate, { schedule: "every hour" });
-    const home = realpathSync(mkdtempSync(join(tmpdir(), "croft-cc-home-")));
+    const home = realpathSync(testDir("cc-home"));
     homes.push(home);
     // Two hours ahead: the hourly schedule has fired since the runs by hand, which use the real clock.
     const later = new Date(Date.now() + 2 * 3600_000).toISOString();
@@ -285,7 +285,7 @@ describe("runs and readers (slow: real processes)", () => {
     const slowImport = `if (existsSync(${JSON.stringify(flag)})) {\n  writeFileSync(${JSON.stringify(`${flag}.seen`)}, "1");\n  await Bun.sleep(${CI ? 4000 : 2500});\n}\n`;
     p.write("assets/feed.ts", `import { existsSync, writeFileSync } from "node:fs";
 ${gatedAsset(`${api.url}/c4b/feed`, { schedule: "every hour" }).replace('import { ingest } from "@zabaca/croft";\n', `import { ingest } from "@zabaca/croft";\n${slowImport}`)}`);
-    const home = realpathSync(mkdtempSync(join(tmpdir(), "croft-cc-home-")));
+    const home = realpathSync(testDir("cc-home"));
     homes.push(home);
     const base = { HOME: home, CROFT_HOME: join(home, ".croft"), CROFT_JOB_LABEL: `dev.croft.test.${process.pid}.${Date.now()}` };
     const sched = { ...base, CROFT_NOW: new Date(Date.now() + 2 * 3600_000).toISOString() };
@@ -323,7 +323,7 @@ ${gatedAsset(`${api.url}/c4b/feed`, { schedule: "every hour" }).replace('import 
   // user (<the temp HOME>)".
   test("croft schedule on --no-os-job works with a temp HOME and CROFT_HOME under the test tripwire", async () => {
     const { project: p } = await initProject();
-    const home = realpathSync(mkdtempSync(join(tmpdir(), "croft-cc-home-")));
+    const home = realpathSync(testDir("cc-home"));
     homes.push(home);
     const on = await p.json(["schedule", "on", "--no-os-job"], {
       env: { HOME: home, CROFT_HOME: join(home, ".croft"), CROFT_JOB_LABEL: `dev.croft.test.${process.pid}.${Date.now()}` },

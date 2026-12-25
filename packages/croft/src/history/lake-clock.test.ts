@@ -1,14 +1,13 @@
 // A time another machine wrote that is ahead of this one's clock (history/lake-history.ts, D216): a machine's clock can
 // be wrong by months, and what it wrote stays in the lake.
 import { expect, test } from "bun:test";
-import { mkdtempSync, rmSync } from "node:fs";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { rmSync } from "node:fs";
 import { believable, maintenanceDue, mergeClock, readState, type SharedClock, writeState } from "../db/lake-maintenance-state.ts";
 import { overdueJobs } from "../schedule/overdue.ts";
 import { Confirmations, CONFIRMATION_TTL_MS } from "../safety/confirm.ts";
 import { applyHistory, type LakeRun } from "./lake-history.ts";
 import { RunsDb } from "./runs-db.ts";
+import { testDir } from "../core/temp-testkit.ts";
 
 const NOW = new Date("2026-06-30T12:00:00.000Z");
 const FAR = new Date(NOW.getTime() + 400 * 86_400_000).toISOString();
@@ -27,7 +26,7 @@ test("a clock written by a machine far ahead holds no pass back; a few minutes' 
 });
 
 test("a run, its requests and a token from a machine far ahead count as of now", () => {
-  const stateDir = mkdtempSync(join(tmpdir(), "croft-clock-"));
+  const stateDir = testDir("clock");
   const db = RunsDb.open(stateDir, { now: () => NOW });
   try {
     writeState(db, { baselineAt: DAY_AGO, lastAttemptAt: FAR, lastOkAt: FAR, last: null, lastError: null, running: null, spawnedAt: null });
@@ -40,7 +39,7 @@ test("a run, its requests and a token from a machine far ahead count as of now",
     applyHistory(db, stateDir, { runs: [{ rev: "x", record }], confirmations: [token], clock: { baselineAt: DAY_AGO, lastAttemptAt: FAR, lastOkAt: FAR, last: null, lastError: null } });
     expect(db.getRun("r_1")!.finishedAt).toBe(NOW.toISOString());
     // And a fresh machine takes none of the lake's future stamps.
-    const fresh = mkdtempSync(join(tmpdir(), "croft-clock-"));
+    const fresh = testDir("clock");
     const other = RunsDb.open(fresh, { now: () => NOW });
     applyHistory(other, fresh, { runs: [], confirmations: [], clock: { baselineAt: DAY_AGO, lastAttemptAt: FAR, lastOkAt: FAR, last: null, lastError: null } });
     expect([readState(other)!.lastOkAt, readState(other)!.lastAttemptAt]).toEqual([null, null]);
@@ -62,7 +61,7 @@ test("a run, its requests and a token from a machine far ahead count as of now",
 });
 
 test("what another machine wrote is read by this one's clock: a request and a token from the lake's, moved by how far this one is off", () => {
-  const stateDir = mkdtempSync(join(tmpdir(), "croft-clock-"));
+  const stateDir = testDir("clock");
   // This machine is two hours behind the lake.
   const mine = new Date(NOW.getTime() - 2 * 3_600_000);
   const db = RunsDb.open(stateDir, { now: () => mine });

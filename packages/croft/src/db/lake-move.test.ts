@@ -3,9 +3,10 @@
 // proof and the undo, and what DuckLake changes on the way in, with no project and no CLI; the command is cli/commands/move-to-lake.test.ts and the
 // journey tests/e2e/j39-lake-move.test.ts.
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
-import { mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { CroftError } from "../core/errors.ts";
+import { testDir } from "../core/temp-testkit.ts";
 import { seed, makeProject, cleanup } from "../cli/commands/inspect-testkit.ts";
 import { ISSUES_SEED } from "../cli/commands/inspect-testkit.ts";
 import { loadProject } from "../project/root.ts";
@@ -270,16 +271,11 @@ for (const kind of ["local", "postgres"] as const) {
 
 describe("fingerprints", () => {
   test("a child process hashes the files, a missing one is null", async () => {
-    const dir = join(process.env.TMPDIR ?? "/tmp", `croft-fp-${process.pid}`);
-    mkdirSync(dir, { recursive: true });
+    const dir = testDir("fp");
     writeFileSync(join(dir, "a"), "hello");
-    try {
-      const [a, b] = await fingerprints([join(dir, "a"), join(dir, "missing")]);
-      expect(a).toEqual({ sha256: "2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824", bytes: 5 });
-      expect(b).toBeNull();
-    } finally {
-      rmSync(dir, { recursive: true, force: true });
-    }
+    const [a, b] = await fingerprints([join(dir, "a"), join(dir, "missing")]);
+    expect(a).toEqual({ sha256: "2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824", bytes: 5 });
+    expect(b).toBeNull();
   });
 });
 

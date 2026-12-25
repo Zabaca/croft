@@ -8,8 +8,9 @@ import { join } from "node:path";
 import { $ } from "bun";
 import { spawnSync } from "node:child_process";
 import { captureImport, captureOutput, collectingSink, currentSink, guardImport } from "./output.ts";
+import { testDir } from "./temp-testkit.ts";
 
-const dir = mkdtempSync(join(tmpdir(), "croft-output-"));
+const dir = testDir("output");
 afterAll(() => rmSync(dir, { recursive: true, force: true }));
 
 /** Run a script that imports this module in its own bun process (fd-level capture changes the process's fds). */

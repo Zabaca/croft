@@ -1,12 +1,12 @@
 // croft serve's scheduler loop: a fresh `croft tick` subprocess every interval while scheduling is on, never
 // two at once. The spawner is injected, except in the tests of spawnTick itself, which start a harmless script.
 import { afterAll, describe, expect, test } from "bun:test";
-import { existsSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { existsSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { RunsDb } from "../history/runs-db.ts";
 import type { SchedulingSetting } from "../schedule/os.ts";
 import { type LoopEvent, startLoop, spawnTick, TICK_INTERVAL_MS, tickCommand, tickEnv, tickLogPath, type TickSpawner } from "./loop.ts";
+import { testDir } from "../core/temp-testkit.ts";
 
 const dirs: string[] = [];
 afterAll(() => {
@@ -14,7 +14,7 @@ afterAll(() => {
 });
 
 function temp(): string {
-  const d = realpathSync(mkdtempSync(join(tmpdir(), "croft-loop-")));
+  const d = realpathSync(testDir("loop"));
   dirs.push(d);
   return d;
 }

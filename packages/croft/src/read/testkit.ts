@@ -2,12 +2,12 @@
 // the file or stand in for a live writer, and a croft-serve-like /query mock. Not imported by read.ts.
 import { DuckDBInstance } from "@duckdb/node-api";
 import { type ChildProcess, spawn } from "node:child_process";
-import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { mkdirSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { bootId, procStart } from "../core/proc.ts";
 import { type Project, loadProject } from "../project/root.ts";
+import { testDir } from "../core/temp-testkit.ts";
 
 export interface TempProject {
   root: string;
@@ -21,7 +21,7 @@ const children: ChildProcess[] = [];
 
 /** A croft project in a temp folder: croft.json, files/, .croft/ and a warehouse seeded with `seed`. */
 export async function makeProject(o: { timezone?: string; seed?: string[]; config?: Record<string, unknown>; sub?: string } = {}): Promise<TempProject> {
-  const base = realpathSync(mkdtempSync(join(tmpdir(), "croft-read-")));
+  const base = realpathSync(testDir("read"));
   made.push(base);
   const root = o.sub ? join(base, o.sub) : base;
   mkdirSync(join(root, "files"), { recursive: true });

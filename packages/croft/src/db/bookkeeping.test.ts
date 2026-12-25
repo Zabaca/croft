@@ -3,8 +3,7 @@
 // catalog and a local folder, no Postgres), and every table reads the same through `_croft.<table>` in all three.
 import { afterAll, describe, expect, test } from "bun:test";
 import { DuckDBInstance, type DuckDBConnection } from "@duckdb/node-api";
-import { mkdirSync, mkdtempSync, realpathSync, rmSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { mkdirSync, realpathSync, rmSync } from "node:fs";
 import { join } from "node:path";
 import { CroftError } from "../core/errors.ts";
 import type { Sql } from "../core/types.ts";
@@ -18,6 +17,7 @@ import { tableBatch } from "../load/table-batch.ts";
 import { writeBatch } from "../load/write.ts";
 import { cleanupProjects, cli, makeProject } from "../run/testkit.ts";
 import { closeAllWarehouses, LeaseSql, openWarehouse } from "./warehouse.ts";
+import { testDir } from "../core/temp-testkit.ts";
 
 const cleanup: (() => void | Promise<void>)[] = [];
 afterAll(async () => {
@@ -45,7 +45,7 @@ const norm = (rows: unknown[]): unknown[] => JSON.parse(JSON.stringify(rows, (_k
 const orderOf = (table: StateTableName) => STATE_SPECS[table].key.join(", ");
 
 function fileTarget(kind: BookkeepingKind): Target {
-  const root = realpathSync(mkdtempSync(join(tmpdir(), "croft-bk-")));
+  const root = realpathSync(testDir("bk"));
   cleanup.push(() => rmSync(root, { recursive: true, force: true }));
   mkdirSync(join(root, ".croft"));
   const w = openWarehouse({ path: join(root, "warehouse.duckdb"), mode: "read_write", timezone: "UTC", root, stateDir: join(root, ".croft"), register: false, isTTY: false });
@@ -57,7 +57,7 @@ function fileTarget(kind: BookkeepingKind): Target {
 }
 
 async function lakeTarget(): Promise<Target> {
-  const root = realpathSync(mkdtempSync(join(tmpdir(), "croft-bk-lake-")));
+  const root = realpathSync(testDir("bk-lake"));
   cleanup.push(() => rmSync(root, { recursive: true, force: true }));
   mkdirSync(join(root, "data"));
   mkdirSync(join(root, "secrets"));

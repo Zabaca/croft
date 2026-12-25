@@ -1,6 +1,5 @@
 import { afterAll, describe, expect, test } from "bun:test";
-import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { copyFileSync, existsSync, mkdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { basename, dirname, join } from "node:path";
 import { CroftError } from "../core/errors.ts";
 import type { Sql } from "../core/types.ts";
@@ -16,6 +15,7 @@ import {
 } from "./files.ts";
 import { type KnownColumn, normalizePins } from "./types.ts";
 import { type WriteResult, writeBatch } from "./write.ts";
+import { testDir } from "../core/temp-testkit.ts";
 
 const FIXTURES = join(import.meta.dir, "fixtures");
 const cleanups: (() => void | Promise<void>)[] = [];
@@ -45,7 +45,7 @@ interface Project {
 }
 
 function project(o: { timezone?: string; asset?: string } = {}): Project {
-  const root = realpathSync(mkdtempSync(join(tmpdir(), "croft-files-")));
+  const root = realpathSync(testDir("files"));
   const stateDir = join(root, ".croft");
   mkdirSync(join(root, "files"), { recursive: true });
   mkdirSync(stateDir);
@@ -167,7 +167,7 @@ describe("formats and names", () => {
 
 describe("DuckDB and Bun behaviors this module relies on", () => {
   async function memory() {
-    const dir = realpathSync(mkdtempSync(join(tmpdir(), "croft-files-v-")));
+    const dir = realpathSync(testDir("files-v"));
     const db = await openMemory({ timezone: "UTC", stateDir: dir });
     cleanups.push(() => db.close());
     const conn = await db.connect();
@@ -286,7 +286,7 @@ describe("DuckDB and Bun behaviors this module relies on", () => {
   });
 
   test("Bun.Glob returns root-relative matches, skips dot folders, and takes absolute patterns", async () => {
-    const root = realpathSync(mkdtempSync(join(tmpdir(), "croft-glob-")));
+    const root = realpathSync(testDir("glob"));
     for (const f of ["files/b.csv", "files/a.csv", "files/sub/c.csv", "files/.hidden/d.csv"]) {
       mkdirSync(dirname(join(root, f)), { recursive: true });
       writeFileSync(join(root, f), "x");
@@ -1268,7 +1268,7 @@ describe("Parquet", () => {
     p.put("files/p/1.parquet", { fixture: "types-2.parquet" });
     await run(p, { file: "files/p/*.parquet", incremental: true });
     // A second file where int32 is text.
-    const dir = realpathSync(mkdtempSync(join(tmpdir(), "croft-pq-")));
+    const dir = realpathSync(testDir("pq"));
     const db = await openMemory({ timezone: "UTC", stateDir: dir });
     cleanups.push(() => db.close());
     const sql = new LeaseSql(await db.connect(), { mode: "ts", timezone: "UTC" }, null);

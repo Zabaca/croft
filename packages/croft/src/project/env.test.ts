@@ -1,6 +1,5 @@
 import { afterAll, describe, expect, test } from "bun:test";
 import { mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { formatWithOptions, inspect } from "node:util";
 import { TIMING_GAP } from "../../tests/timing-gap.ts";
@@ -8,8 +7,9 @@ import { CroftError } from "../core/errors.ts";
 import { CONFIRM_GRANT_ENV } from "../safety/confirm.ts";
 import { TOKEN_ENV } from "../serve/auth.ts";
 import { commandText, ProjectEnv, parseDotenv } from "./env.ts";
+import { testDir } from "../core/temp-testkit.ts";
 
-const base = mkdtempSync(join(tmpdir(), "croft-env-"));
+const base = testDir("env");
 afterAll(() => rmSync(base, { recursive: true, force: true }));
 
 function parse(text: string): Record<string, string> {

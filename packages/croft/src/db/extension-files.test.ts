@@ -1,13 +1,13 @@
 import { describe, expect, test } from "bun:test";
 import { version } from "@duckdb/node-api";
-import { mkdtempSync, rmSync, writeFileSync, mkdirSync } from "node:fs";
-import { tmpdir } from "node:os";
-import { dirname, join } from "node:path";
+import { rmSync, writeFileSync, mkdirSync } from "node:fs";
+import { dirname } from "node:path";
 import { CroftError } from "../core/errors.ts";
 import { extensionsReady } from "./extension-dir-testkit.ts";
 import { detectMusl, extensionPath, hostPlatform, type LibcProbe, readFooter, verifyExtension, verifyExtensions } from "./extension-files.ts";
 import { DUCKDB_VERSION, EXTENSIONS, type ExtensionName, PLATFORMS } from "./extension-names.ts";
 import { EXTENSION_PINS } from "./extension-pins.ts";
+import { testDir } from "../core/temp-testkit.ts";
 
 describe("the pins", () => {
   test("are for the DuckDB this croft runs on, so a DuckDB bump cannot ship with stale pins", () => {
@@ -80,7 +80,7 @@ describe("checking a file", () => {
   const t = platform ? test : test.skip;
 
   t("a missing file is EXTENSION_MISSING with the path, a hint and a fix", () => {
-    const dir = mkdtempSync(join(tmpdir(), "croft-ext-"));
+    const dir = testDir("ext");
     try {
       let caught: unknown;
       try {
@@ -101,7 +101,7 @@ describe("checking a file", () => {
   });
 
   t("several missing files are named in one fetch command, on the first one's error", () => {
-    const dir = mkdtempSync(join(tmpdir(), "croft-ext-"));
+    const dir = testDir("ext");
     try {
       let caught: unknown;
       try {
@@ -119,7 +119,7 @@ describe("checking a file", () => {
   });
 
   t("a file of the right name and the wrong content is EXTENSION_CHECKSUM_MISMATCH, and the fix fetches DuckDB's", () => {
-    const dir = mkdtempSync(join(tmpdir(), "croft-ext-"));
+    const dir = testDir("ext");
     try {
       const file = extensionPath(dir, "httpfs", platform!);
       mkdirSync(dirname(file), { recursive: true });

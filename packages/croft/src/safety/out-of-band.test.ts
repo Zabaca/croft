@@ -2,8 +2,7 @@
 // lease's check (the step warns once, and what reads the table rebuilds); and doctor's read-only scan, which also
 // surfaces TABLE_MODIFIED_OUTSIDE_CROFT.
 import { afterAll, afterEach, describe, expect, test } from "bun:test";
-import { mkdirSync, mkdtempSync, realpathSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { mkdirSync, realpathSync } from "node:fs";
 import { join } from "node:path";
 import { ensureState } from "../db/state.ts";
 import { closeAllWarehouses, type DuckWarehouse, openWarehouse } from "../db/warehouse.ts";
@@ -11,12 +10,13 @@ import { loadProject } from "../project/root.ts";
 import { cleanupProjects, makeProject, runIn } from "../run/testkit.ts";
 import { changeWords, checkOutOfBand, outOfBandProblem, scanTables } from "./out-of-band.ts";
 import { seedState } from "../db/bookkeeping-testkit.ts";
+import { testDir } from "../core/temp-testkit.ts";
 
 afterEach(() => closeAllWarehouses());
 afterAll(() => cleanupProjects());
 
 function warehouse(): DuckWarehouse {
-  const root = realpathSync(mkdtempSync(join(tmpdir(), "croft-oob-")));
+  const root = realpathSync(testDir("oob"));
   mkdirSync(join(root, ".croft"));
   return openWarehouse({ path: join(root, "warehouse.duckdb"), mode: "read_write", timezone: "UTC", root, stateDir: join(root, ".croft"), register: false, isTTY: false });
 }

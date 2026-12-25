@@ -2,8 +2,7 @@
 // project folder of its own (its own .croft) naming the same lake, and each command is a real croft process, against a
 // real Postgres and a test bucket. Times are shortened by CROFT_TEST_LEASE.
 import { afterAll, afterEach, beforeAll, describe, expect, test } from "bun:test";
-import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { cpSync, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { cleanupProjects, until } from "../run/testkit.ts";
 import { delayProxy } from "./delay-proxy-testkit.ts";
@@ -13,6 +12,7 @@ import { lakeRigReady, type LakeRig, READER_LOGIN, rigConnection, type RigLake, 
 import { LEASE_TIMES } from "./lake-lease.ts";
 import { forgetLostLeases } from "./lease-lost.ts";
 import { closeAllWarehouses, type DuckWarehouse, openWarehouse } from "./warehouse.ts";
+import { testDir } from "../core/temp-testkit.ts";
 
 const ready = lakeRigReady();
 if (!ready.ready) console.warn(`[lake-lease.test] SKIPPING the lease tests: ${ready.skipReason}`);
@@ -152,7 +152,7 @@ describe("two machines and one lake", () => {
   maybe("a machine whose clock is an hour out waits and takes over just the same", async () => {
     const lake = await rig.lake();
     api.feed("pings", { total: 4 });
-    const dir = mkdtempSync(join(tmpdir(), "croft-clock-"));
+    const dir = testDir("clock");
     made.push(dir);
     const shift = (ms: number) => {
       const file = join(dir, `shift${ms}.ts`);
@@ -212,7 +212,7 @@ globalThis.Date = class extends Real { constructor(...a: any[]) { if (a.length) 
 
   /** The lake as a 0.6 writer left it: no lease table, and no history. */
   async function asLeftBy06(lake: RigLake, id: string): Promise<void> {
-    const root = mkdtempSync(join(tmpdir(), "croft-06-"));
+    const root = testDir("06");
     made.push(root);
     const stateDir = join(root, ".croft");
     mkdirSync(stateDir, { recursive: true });
@@ -312,7 +312,7 @@ globalThis.Date = class extends Real { constructor(...a: any[]) { if (a.length) 
     const a = machine(lake, "a", ["orders"]);
     expect(codes(await run(a).done)).toEqual([]);
     // As a croft before the lease writes: another machine's record, and no turn taken.
-    const root = mkdtempSync(join(tmpdir(), "croft-old-"));
+    const root = testDir("old");
     made.push(root);
     const stateDir = join(root, ".croft");
     mkdirSync(stateDir, { recursive: true });
@@ -355,7 +355,7 @@ describe("the fence at the commit", () => {
 
   /** A writing warehouse on the lake whose lease renews only after `renewMs`: it does not notice by itself. */
   function writer(lake: RigLake, o: { beforeLakeCommit?: (a: { attempt: number; tag: string }) => void | Promise<void> } = {}): Writer {
-    const root = mkdtempSync(join(tmpdir(), "croft-fence-"));
+    const root = testDir("fence");
     made.push(root);
     const stateDir = join(root, ".croft");
     mkdirSync(stateDir, { recursive: true });

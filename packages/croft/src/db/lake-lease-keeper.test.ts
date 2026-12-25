@@ -1,10 +1,10 @@
 import { expect, test } from "bun:test";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { rmSync, writeFileSync } from "node:fs";
 import { createServer, type AddressInfo, type Socket } from "node:net";
 import { join } from "node:path";
 import type { CroftError } from "../core/errors.ts";
 import { holdLease, LEASE_TIMES } from "./lake-lease.ts";
+import { testDir } from "../core/temp-testkit.ts";
 
 const KEEPER = join(import.meta.dir, "lake-lease-keeper.ts");
 
@@ -20,7 +20,7 @@ setInterval(() => {}, 1000);
 `;
 
 test("presses of Ctrl-C close together never end the croft the keeper serves; one 2 s or more after the first does", async () => {
-  const dir = mkdtempSync(join(tmpdir(), "croft-keeper-"));
+  const dir = testDir("keeper");
   const script = join(dir, "parent.ts");
   writeFileSync(script, PARENT);
   const parent = Bun.spawn([process.execPath, script], { stdout: "pipe", stderr: "inherit", env: {} });
@@ -59,7 +59,7 @@ async function hangsUp(): Promise<{ port: number; stop(): void }> {
 
 for (const how of ["refuses the connection", "hangs up"]) {
   test(`a take from a catalog that ${how} says the catalog was not reached, and may be tried again`, async () => {
-    const dir = mkdtempSync(join(tmpdir(), "croft-lease-"));
+    const dir = testDir("lease");
     const server = how === "hangs up" ? await hangsUp() : null;
     try {
       const spec = {

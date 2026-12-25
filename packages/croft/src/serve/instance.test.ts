@@ -5,8 +5,7 @@
 // since a bound at the budget is a bound on the machine (DESIGN.md §10, the rules against flaking).
 import { afterAll, describe, expect, test } from "bun:test";
 import { type ChildProcess, spawn } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { existsSync, mkdirSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { CroftError } from "../core/errors.ts";
 import { bootId, currentIdentity, procStart } from "../core/proc.ts";
@@ -17,6 +16,7 @@ import { cleanup, makeProject, releaseHolder, spawnHolder, spawnIdle, type TempP
 import { openServeEngine, SERVE_DEFAULTS, type ServeEngineHooks, type ServeEngineInternals } from "./instance.ts";
 import { STUCK_MS, TIMING_GAP } from "../../tests/timing-gap.ts";
 import type { ServeEngine, ServeEngineOptions } from "./types.ts";
+import { testDir } from "../core/temp-testkit.ts";
 
 /** What an engine that did not step aside at once would take: the grace it is meant to skip. */
 const GRACE = SERVE_DEFAULTS.graceMs;
@@ -115,7 +115,7 @@ function track(proc: ChildProcess): Child {
 }
 
 function script(name: string, text: string): string {
-  const dir = realpathSync(mkdtempSync(join(tmpdir(), "croft-serve-child-")));
+  const dir = realpathSync(testDir("serve-child"));
   scratch.push(dir);
   const file = join(dir, name);
   writeFileSync(file, text);

@@ -1,11 +1,11 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
-import { existsSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { existsSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { CroftError } from "../core/errors.ts";
 import type { Impact } from "../core/types.ts";
 import { RunsDb } from "../history/runs-db.ts";
 import { CONFIRMATION_TTL_MS, Confirmations, grantDetached, impactHash, redeemGrant } from "./confirm.ts";
+import { testDir } from "../core/temp-testkit.ts";
 
 let dir: string;
 let clock: number;
@@ -19,7 +19,7 @@ const impact = (over: Partial<Impact> = {}): Impact => ({
 });
 
 beforeEach(() => {
-  dir = mkdtempSync(join(tmpdir(), "croft-confirm-"));
+  dir = testDir("confirm");
   clock = Date.parse("2026-09-22T18:40:00.000Z");
   db = RunsDb.open(dir, { now: () => new Date(clock) });
   confirms = new Confirmations(db);

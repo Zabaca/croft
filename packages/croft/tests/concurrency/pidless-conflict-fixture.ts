@@ -7,10 +7,10 @@
 // is no identified foreign program, so the writer's intent must stay announced (DESIGN §5 "Foreign holders":
 // withdrawn only after 2 s of a foreign holder). Here openInstance fails that way for a few attempts, then works.
 import { expect, mock, test } from "bun:test";
-import { mkdirSync, mkdtempSync, realpathSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { mkdirSync, realpathSync } from "node:fs";
 import { join } from "node:path";
 import * as connectModule from "../../src/db/connect.ts";
+import { testDir } from "../../src/core/temp-testkit.ts";
 
 const realOpen = connectModule.openInstance;
 /** Attempts still to fail with the PID-only lock error. */
@@ -30,7 +30,7 @@ const { openWarehouse } = await import("../../src/db/warehouse.ts");
 const { listIntents } = await import("../../src/db/intent.ts");
 
 test("a lock error naming only a PID (a holder being killed) keeps the write intent announced; the write goes ahead", async () => {
-  const root = realpathSync(mkdtempSync(join(tmpdir(), "croft-pidless-")));
+  const root = realpathSync(testDir("pidless"));
   const stateDir = join(root, ".croft");
   mkdirSync(join(root, "files"));
   mkdirSync(stateDir);

@@ -3,12 +3,12 @@
 // With server mode off the copy is written with the usual permissions. The readers' process itself is tested in
 // serve/readers*.test.ts; nothing here needs DuckDB's extension files.
 import { afterAll, afterEach, describe, expect, test } from "bun:test";
-import { chmodSync, existsSync, mkdtempSync, readdirSync, realpathSync, rmSync, statSync, truncateSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { chmodSync, existsSync, readdirSync, realpathSync, rmSync, statSync, truncateSync, writeFileSync } from "node:fs";
 import { basename, dirname, join } from "node:path";
 import { cleanup, makeProject, seed, type TempProject } from "../read/testkit.ts";
 import { readCopyStatus, refreshReadCopy } from "./readcopy.ts";
 import { closeAllWarehouses } from "./warehouse.ts";
+import { testDir } from "../core/temp-testkit.ts";
 
 const scratch: string[] = [];
 afterEach(async () => {
@@ -29,7 +29,7 @@ const refresh = (p: TempProject, o: Parameters<typeof refreshReadCopy>[1] = {}) 
 
 /** A `cp` that cannot clone, as on ext4: it refuses the clone flags and otherwise copies. */
 function cpWithoutClone(): string {
-  const dir = realpathSync(mkdtempSync(join(tmpdir(), "croft-cp-")));
+  const dir = realpathSync(testDir("cp"));
   scratch.push(dir);
   const f = join(dir, "cp");
   writeFileSync(f, '#!/bin/sh\nfor a in "$@"; do case "$a" in -c|--reflink=always) exit 1;; esac; done\nexec /bin/cp "$@"\n');

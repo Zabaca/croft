@@ -5,8 +5,7 @@
 import { afterAll, describe, expect, test } from "bun:test";
 import { createHash } from "node:crypto";
 import { spawnSync } from "node:child_process";
-import { chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, renameSync, rmSync, statSync, symlinkSync, truncateSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { chmodSync, copyFileSync, existsSync, mkdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, symlinkSync, truncateSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { logDdl } from "../db/bookkeeping.ts";
 import { extensionPath, hostPlatform } from "../db/extension-files.ts";
@@ -18,6 +17,7 @@ import { aside, ask, count, extensionFiles, openEngine, project, putCopy, reject
 import { openReadersEngine } from "./readers.ts";
 import { type RunningServer, startServer } from "./server.ts";
 import type { ServeEngine } from "./types.ts";
+import { testDir } from "../core/temp-testkit.ts";
 
 const { ext, withExt } = extensionFiles("readers.test");
 const engines: ServeEngine[] = [];
@@ -110,7 +110,7 @@ describe("starting", () => {
     const p = await project({ n: 10 });
     // The child inherits this environment: no $CROFT_EXTENSION_DIR, and a cache laid out as croft's with the real files linked in.
     const saved = { dir: process.env.CROFT_EXTENSION_DIR, cache: process.env.XDG_CACHE_HOME };
-    const cache = realpathSync(mkdtempSync(join(tmpdir(), "croft-cache-")));
+    const cache = realpathSync(testDir("cache"));
     scratchDirs.push(cache);
     const platform = hostPlatform()!;
     mkdirSync(join(cache, "croft", "extensions", `v${DUCKDB_VERSION}`), { recursive: true });
@@ -131,7 +131,7 @@ describe("starting", () => {
   test("with no files on the machine and fetching off, croft serve does not start, and the error is the fetch command (EXTENSION_MISSING)", async () => {
     const p = await project();
     const saved = { dir: process.env.CROFT_EXTENSION_DIR, cache: process.env.XDG_CACHE_HOME };
-    const emptyCache = realpathSync(mkdtempSync(join(tmpdir(), "croft-nocache-")));
+    const emptyCache = realpathSync(testDir("nocache"));
     scratchDirs.push(emptyCache);
     delete process.env.CROFT_EXTENSION_DIR;
     process.env.XDG_CACHE_HOME = emptyCache;
@@ -155,7 +155,7 @@ describe("starting", () => {
   });
 
   test("where the copy cannot be cloned and the warehouse is over 1 GB, croft serve does not start, unless the project accepts the cost", async () => {
-    const dir = realpathSync(mkdtempSync(join(tmpdir(), "croft-cp-")));
+    const dir = realpathSync(testDir("cp"));
     scratchDirs.push(dir);
     const cp = join(dir, "cp");
     writeFileSync(cp, '#!/bin/sh\nfor a in "$@"; do case "$a" in -c|--reflink=always) exit 1;; esac; done\nexec /bin/cp "$@"\n');

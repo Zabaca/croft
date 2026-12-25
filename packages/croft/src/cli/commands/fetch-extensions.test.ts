@@ -1,13 +1,13 @@
 // croft fetch-extensions (DESIGN.md D195): the command EXTENSION_MISSING names as its fix. Against a stand-in repository and small
 // files pinned in place of DuckDB's (extension-repo-testkit.ts); no test reaches DuckDB's servers.
 import { afterAll, afterEach, describe, expect, test } from "bun:test";
-import { existsSync, mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { existsSync, mkdirSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { extensionPath, hostPlatform } from "../../db/extension-files.ts";
 import { pinStandIn, repoPath, type StandInRepo, startStandInRepo } from "../../db/extension-repo-testkit.ts";
 import { loadProject } from "../../project/root.ts";
 import { cleanup, cli, makeProject, type TestProject } from "./inspect-testkit.ts";
+import { testDir } from "../../core/temp-testkit.ts";
 
 const platform = hostPlatform();
 const t = platform ? test : test.skip;
@@ -41,7 +41,7 @@ function envFor(r: StandInRepo, dir: string): Record<string, string> {
 }
 
 function folder(): string {
-  const d = realpathSync(mkdtempSync(join(tmpdir(), "croft-fetchcmd-")));
+  const d = realpathSync(testDir("fetchcmd"));
   made.push(d);
   return d;
 }

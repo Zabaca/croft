@@ -1,6 +1,5 @@
 import { afterAll, describe, expect, test } from "bun:test";
-import { mkdirSync, mkdtempSync, realpathSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { mkdirSync, realpathSync } from "node:fs";
 import { join } from "node:path";
 import { CroftError } from "../core/errors.ts";
 import type { Check, ColumnPlan, Sql, ValueKind } from "../core/types.ts";
@@ -10,6 +9,7 @@ import { quoteIdent, readTableSchema } from "../load/evolve.ts";
 import { type CheckContext, type WriteBatchInput, type WriteResult, writeBatch } from "../load/write.ts";
 import { parseChecks } from "./parse.ts";
 import { checksHook, renderRow, runWarnings, SAMPLE_ROWS, unfinishedChunk } from "./run.ts";
+import { testDir } from "../core/temp-testkit.ts";
 
 afterAll(() => closeAllWarehouses());
 
@@ -19,7 +19,7 @@ const T2 = "2026-09-22T12:00:00Z";
 const FILE = "assets/orders.sql";
 
 function warehouse(timezone = "UTC"): DuckWarehouse {
-  const root = realpathSync(mkdtempSync(join(tmpdir(), "croft-checks-")));
+  const root = realpathSync(testDir("checks"));
   mkdirSync(join(root, ".croft"));
   mkdirSync(join(root, "files"));
   return openWarehouse({ path: join(root, "warehouse.duckdb"), mode: "read_write", timezone, root, stateDir: join(root, ".croft"), register: false, isTTY: false });

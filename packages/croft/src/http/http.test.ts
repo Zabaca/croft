@@ -1,7 +1,5 @@
 import { afterAll, beforeEach, describe, expect, test } from "bun:test";
-import { mkdtempSync, rmSync } from "node:fs";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { rmSync } from "node:fs";
 import { CroftError } from "../core/errors.ts";
 import { RunsDb } from "../history/runs-db.ts";
 import { fail } from "../index.ts";
@@ -12,6 +10,7 @@ import {
   buildUrl, createHttp, displayUrl, encodeBody, excerpt, nextLink, parseJsonLossless, parseLinkHeader, parseRetryAfter,
   type HttpOptions,
 } from "./http.ts";
+import { testDir } from "../core/temp-testkit.ts";
 
 // ---------------------------------------------------------------------------------------------------
 // The mock API. Each route keeps its own hit counter so tests can script flaky behavior.
@@ -534,7 +533,7 @@ describe("okStatus, head() and conditional requests (D103)", () => {
 describe("request budgets (D104)", () => {
   /** A budget over a fresh runs.sqlite whose clock the test moves. */
   function budgeted(budgets: Record<string, HostBudget>) {
-    const dir = mkdtempSync(join(tmpdir(), "croft-budget-"));
+    const dir = testDir("budget");
     dirs.push(dir);
     let at = Date.parse("2026-10-18T10:00:00Z");
     const runs = RunsDb.open(dir, { now: () => new Date(at) });

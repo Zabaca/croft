@@ -1,12 +1,12 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
-import { existsSync, mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { existsSync, mkdirSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { RunsDb } from "../history/runs-db.ts";
 import { croftHome, type CroftHome } from "./home.ts";
 import {
   diagnose, HEARTBEAT_WAIT_MS, isStale, lastHeartbeat, STALE_AFTER_MS, tickLogTail, waitForHeartbeat,
 } from "./heartbeat.ts";
+import { testDir } from "../core/temp-testkit.ts";
 
 let tmp: string;
 let userHome: string;
@@ -14,7 +14,7 @@ let home: CroftHome;
 let root: string;
 
 beforeEach(() => {
-  tmp = realpathSync(mkdtempSync(join(tmpdir(), "croft-heartbeat-")));
+  tmp = realpathSync(testDir("heartbeat"));
   userHome = join(tmp, "Users", "ada");
   mkdirSync(userHome, { recursive: true });
   home = croftHome({ HOME: userHome, CROFT_HOME: join(userHome, ".croft"), CROFT_JOB_LABEL: `dev.croft.test-${process.pid}-${Date.now()}` });

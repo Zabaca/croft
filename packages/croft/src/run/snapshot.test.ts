@@ -1,8 +1,7 @@
 // Snapshots for ingests' ctx.query and TS transforms' inputs: the DuckDB behaviors they rely on, verified on this
 // DuckDB.
 import { afterAll, describe, expect, test } from "bun:test";
-import { existsSync, mkdirSync, mkdtempSync, realpathSync, rmSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { existsSync, mkdirSync, realpathSync, rmSync } from "node:fs";
 import { join } from "node:path";
 import type { CroftError } from "../core/errors.ts";
 import { openMemory } from "../db/connect.ts";
@@ -13,6 +12,7 @@ import {
   afterPosition, countAfter, INPUT_FILES, OwnTableQuery, readInputFacts, SNAPSHOT_FILE, snapshotColumnsSql, snapshotInput, snapshotTable,
 } from "./snapshot.ts";
 import { seedState } from "../db/bookkeeping-testkit.ts";
+import { testDir } from "../core/temp-testkit.ts";
 
 const dirs: string[] = [];
 afterAll(async () => {
@@ -21,7 +21,7 @@ afterAll(async () => {
 });
 
 function warehouse(): { w: DuckWarehouse; root: string; state: string } {
-  const root = realpathSync(mkdtempSync(join(tmpdir(), "croft-snap-")));
+  const root = realpathSync(testDir("snap"));
   dirs.push(root);
   const state = join(root, ".croft");
   mkdirSync(join(root, "files"), { recursive: true });

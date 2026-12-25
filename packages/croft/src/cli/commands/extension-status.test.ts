@@ -3,7 +3,7 @@
 // command as the fix. None of them fetches. The files are DuckDB's real ones where a test needs them (a folder named by
 // $CROFT_EXTENSION_DIR), and a stand-in file where it only needs a wrong one.
 import { afterAll, describe, expect, test } from "bun:test";
-import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { extensionsReady } from "../../db/extension-dir-testkit.ts";
@@ -18,6 +18,7 @@ import { SELF_ROOT } from "../launcher.ts";
 import { defaultDeps, type DoctorDeps, formatDoctor, runDoctor } from "./doctor.ts";
 import { cleanup, cli, makeProject, type TestProject } from "./inspect-testkit.ts";
 import { collectStatus, formatStatus } from "./status.ts";
+import { testDir } from "../../core/temp-testkit.ts";
 
 const scratch: string[] = [];
 afterAll(async () => {
@@ -33,7 +34,7 @@ const AT = "2026-09-24T17:05:00.000Z";
 
 /** An environment whose cache holds nothing and that names no extension folder, so no file is on the machine. */
 function emptyEnv(): Record<string, string> {
-  const cache = realpathSync(mkdtempSync(join(tmpdir(), "croft-nocache-")));
+  const cache = realpathSync(testDir("nocache"));
   scratch.push(cache);
   return { XDG_CACHE_HOME: cache, HOME: cache };
 }
@@ -55,7 +56,7 @@ function lakeProject(): TestProject {
 
 /** A folder with a stand-in (wrong) file for each extension named, in DuckDB's layout. */
 function standIns(names: readonly ("quack" | "httpfs" | "postgres" | "ducklake")[]): string {
-  const dir = realpathSync(mkdtempSync(join(tmpdir(), "croft-standins-")));
+  const dir = realpathSync(testDir("standins"));
   scratch.push(dir);
   for (const n of names) {
     const file = extensionPath(dir, n, hostPlatform()!);
@@ -200,7 +201,7 @@ describe("croft doctor and the scheduled job's extension settings (D200)", () =>
 
   /** A fake machine: a home folder, and a runner that holds a crontab and answers launchctl. */
   function machine() {
-    const userHome = realpathSync(mkdtempSync(join(tmpdir(), "croft-jobenv-")));
+    const userHome = realpathSync(testDir("jobenv"));
     scratch.push(userHome);
     const home = croftHome({ HOME: userHome, CROFT_HOME: join(userHome, ".croft"), CROFT_JOB_LABEL: `dev.croft.test-${process.pid}-${Math.random().toString(36).slice(2, 8)}` });
     let table = "";
