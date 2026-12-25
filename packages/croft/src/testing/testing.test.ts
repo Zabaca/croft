@@ -5,6 +5,7 @@ import { Agent, request } from "node:http";
 import { join } from "node:path";
 import { cleanupProjects, cli, makeProject, writeFiles } from "../run/testkit.ts";
 import { build, type TestRequest } from "./index.ts";
+import { maySetSecrets } from "./code.ts";
 import { newRequests, withRequests } from "./sandbox.ts";
 
 afterAll(cleanupProjects);
@@ -770,6 +771,153 @@ export default ingest({ secrets: [KEY], async *rows() { yield [{ id: 1 }]; } });
         expect([form, v, saw.includes("real")]).toEqual([form, "sk_test", false]);
       }
     });
+  });
+
+  // What the spec may take `secrets` from without the asset naming them: the top level of the asset's file has run
+  // by the time the list is known, so the word has to be seen wherever it is.
+  test("a module spread into the spec, or an object filled in: each way of naming secrets hides the real one", async () => {
+    await withReal("CROFT_KIT_FORMS", async () => {
+      const key = `const KEY = "CROFT_KIT_FORMS";`;
+      const spread = (from: string) => `import { ingest } from "@zabaca/croft";
+import * as common from "${from}";
+${key}
+((globalThis as any).kitSaw ??= []).push(process.env[KEY] ?? "none");
+export default ingest({ ...(common as any).default ?? common, async *rows() { yield [{ id: 1, v: process.env[KEY] ?? "none" }]; } });
+`;
+      const filled = (body: string) => `import { ingest } from "@zabaca/croft";
+${key}
+((globalThis as any).kitSaw ??= []).push(process.env[KEY] ?? "none");
+const spec: any = { async *rows() { yield [{ id: 1, v: process.env[KEY] ?? "none" }]; } };
+${body}
+export default ingest(spec);
+`;
+      const lib = (code: string) => ({ "assets/a.ts": spread("../lib/common.ts"), "lib/common.ts": `${key}\n${code}\n` });
+      // Those whose value is a list build; the rest do not, and must still have shown the file nothing real.
+      const builds: Record<string, Record<string, string>> = {
+        "export const": lib(`export const secrets = [KEY];`),
+        "export let": lib(`export let secrets = [KEY];`),
+        "export var, typed": lib(`export var secrets: string[] = [KEY];`),
+        "a second declarator": lib(`export const schedule = "every hour", secrets = [KEY];`),
+        "export { secrets }": lib(`const secrets = [KEY];\nexport { secrets };`),
+        "export { as }": lib(`const list = [KEY];\nexport { list as secrets };`),
+        "export { as a string }": lib(`const list = [KEY];\nexport { list as "secrets" };`),
+        "a destructured export": lib(`export const { secrets } = { secrets: [KEY] };`),
+        "a renamed destructured export": lib(`export const { list: secrets } = { list: [KEY] };`),
+        "an array destructured export": lib(`export const [secrets] = [[KEY]];`),
+        "??=": { "assets/a.ts": filled(`spec.secrets ??= [KEY];`) },
+        "||=": { "assets/a.ts": filled(`spec["secrets"] ||= [KEY];`) },
+        "defineProperty": { "assets/a.ts": filled(`Object.defineProperty(spec, "secrets", { value: [KEY], enumerable: true });`) },
+        "a plain list in a helper beside lib/": { "assets/a.ts": spread("../shared/common.ts"), "shared/common.ts": `export default { secrets: ["CROFT_KIT_FORMS"] };\n` },
+        "a list in a JSON file": { "assets/a.ts": spread("../lib/common.json"), "lib/common.json": `{ "secrets": ["CROFT_KIT_FORMS"] }` },
+        "pushed onto an empty list": { "assets/a.ts": filled(`Object.assign(spec, { secrets: [] });\nspec.secrets.push(KEY);`) },
+        "pushed, the name in brackets": { "assets/a.ts": filled(`Object.assign(spec, { secrets: ["CROFT_KIT_FIRST"] });\nspec["secrets"].push(KEY);`) },
+        "pushed only if there": { "assets/a.ts": filled(`Object.assign(spec, { secrets: [] });\nspec.secrets?.push(KEY);`) },
+        "handed to push": { "assets/a.ts": filled(`Object.assign(spec, { secrets: [] });\nArray.prototype.push.call(spec.secrets, KEY);`) },
+        "an element assigned": { "assets/a.ts": filled(`Object.assign(spec, { secrets: [] });\nspec.secrets[0] = KEY;`) },
+        "a loop's target": { "assets/a.ts": filled(`for (spec.secrets of [[KEY]]) {}`) },
+        "after a template in a template": { "assets/a.ts": filled("const sh = (a: string) => /^[\\w@%+=:,./-]+$/.test(a) ? a : `'${a.replace(/'/g, `'\\\\''`)}'`;\nspec.secrets = [KEY];\nconst later = `x ${1}`;") },
+        "after SQL built in a template": { "assets/a.ts": filled("const list = (a: string[]) => `(${a.map((x) => `'${x}`).join(\"', \")}')`;\nspec.secrets = [KEY];\nconst later = `x ${1}`;") },
+        "after a split on a backtick": { "assets/a.ts": filled("const parts = (s: string) => `${s.split(\"`\").length} parts`;\nspec.secrets = [KEY];\nconst later = `x ${1}`;") },
+        "after a quote inside a template in a template": { "assets/a.ts": filled("const td = (a: string) => `<td${a ? ` class=\"` : \"\"}${a}</td>`;\nspec.secrets = [KEY];\nconst later = `x ${1}`;") },
+        "destructured into a list": { "assets/a.ts": filled(`[spec.secrets] = [[KEY]];`) },
+        "destructured into an object": { "assets/a.ts": filled(`({ k: spec.secrets } = { k: [KEY] });`) },
+        "parsed from text": { "assets/a.ts": filled(`Object.assign(spec, JSON.parse('{"secrets":["' + KEY + '"]}'));`) },
+        "parsed from a template": { "assets/a.ts": filled("Object.assign(spec, JSON.parse(`{\"secrets\":[\"${KEY}\"]}`));") },
+        "parsed from text that begins at the key": { "assets/a.ts": filled(`const open = "{";\nObject.assign(spec, JSON.parse(open + '"secrets":["' + KEY + '"]}'));`) },
+        // With more of the other quotes in it than double ones, Bun prints the text with its escapes.
+        "parsed from escaped text": { "assets/a.ts": filled(`const o = JSON.parse("{\\"note\\":\\"${"'".repeat(12)}${"\\`".repeat(12)}\\",\\"secrets\\":[\\"" + KEY + "\\"]}");\ndelete o.note;\nObject.assign(spec, o);`) },
+        "added under another name": { "assets/a.ts": filled(`Object.assign(spec, { secrets: [] });\nconst list = spec.secrets;\nlist.push(KEY);`) },
+        "a list in a file beyond an import that does not resolve": { "assets/a.ts": spread("../../shared-more/common.ts"), "../shared-more/common.ts": `export const later = () => { try { return require("./gone.ts"); } catch { return null; } };\nimport list from "./list.ts";\nexport default list;\n`, "../shared-more/list.ts": `export default { secrets: ["CROFT_KIT_FORMS"] };\n` },
+        "after a regular expression with a quote": { "assets/a.ts": filled(`const bare = (s: string) => s.replace(/"/g, ""); spec.secrets = [KEY]; const q = "x y";`) },
+        "a list in a file outside the project": { "assets/a.ts": spread("../../shared-forms/common.ts"), "../shared-forms/common.ts": `export default { secrets: ["CROFT_KIT_FORMS"] };\n` },
+      };
+      for (const [form, files] of Object.entries(builds)) {
+        const { v, saw } = await run(files, { CROFT_KIT_FORMS: "test" }).catch((e) => ({ v: String(e.message).split("\n")[0]!, saw: (globalThis as { kitSaw?: string[] }).kitSaw! }));
+        expect([form, v, saw.length > 0 && !saw.includes("real")]).toEqual([form, "test", true]);
+      }
+      const others: Record<string, string> = {
+        "a function": `export function secrets() { return [KEY]; }`,
+        "an async function": `export async function secrets() { return [KEY]; }`,
+        "a generator": `export function* secrets() { yield KEY; }`,
+        "an async generator": `export async function* secrets() { yield KEY; }`,
+        "a class": `export class secrets {}`,
+        "export * as": `export * as secrets from "./keys.ts";`,
+        "a re-export": `export { list as secrets } from "./keys.ts";`,
+        "a method": `export default { async secrets() { return [KEY]; } };`,
+        "a generator method": `export default { *secrets() { yield KEY; } };`,
+        "an async generator method": `export default { async *secrets() { yield KEY; } };`,
+      };
+      for (const [form, code] of Object.entries(others)) {
+        const kit = globalThis as { kitSaw?: string[] };
+        kit.kitSaw = [];
+        await run({ ...lib(code), "lib/keys.ts": `export const list = ["CROFT_KIT_FORMS"];\n` }, { CROFT_KIT_FORMS: "test" }).catch(() => {});
+        expect([form, kit.kitSaw.length > 0 && !kit.kitSaw.includes("real")]).toEqual([form, true]);
+      }
+    });
+  });
+
+  test("a number named secrets is not a list; what only reads or says the word hides, and the failure says what", async () => {
+    await withReal("CROFT_KIT_REGION", async () => {
+      process.env.CROFT_KIT_REGION = "eu";
+      const project = (code: string) => makeProject({ "assets/a.ts": `import "../lib/common.ts";\n${REGION}`, "lib/common.ts": `${code}\n` });
+      expect(await value(project(`export const count = () => { const secrets = 3; return secrets; };`))).toBe("eu");
+      // Any of these can be one step of making a list, so each is taken for one.
+      for (const code of [`export const read = (r: any) => r.secrets;`, `export const c = 'stored as secrets, not files';`, `export const count = () => { let secrets = 0; return secrets; };`]) {
+        await expect(value(project(code))).rejects.toThrow(/CROFT_KIT_REGION \(lib\/common\.ts may set "secrets".*secrets: \{ CROFT_KIT_REGION/s);
+      }
+    });
+  });
+
+  // Against a blanking of strings and patterns that lost real lines after one odd quote: nothing of croft's own
+  // source, with a list added to its end, may hide that list from the kit.
+  test("a secrets list at the end of any of croft's own files is seen", async () => {
+    const src = join(import.meta.dir, "..");
+    const added = "\nconst sh = (a: string) => `'${a.replace(/'/g, `'\\\\''`)}'`;\nspec.secrets = [KEY];\nconst later = `x ${1}`;\n";
+    const missed: string[] = [];
+    let files = 0;
+    for await (const file of new Bun.Glob("**/*.ts").scan({ cwd: src })) {
+      files++;
+      if (!maySetSecrets(readFileSync(join(src, file), "utf8") + added, file)) missed.push(file);
+    }
+    expect(missed).toEqual([]);
+    expect(files).toBeGreaterThan(200);
+    expect(maySetSecrets("export const a = 1;\n", "a.ts")).toBe(false);
+  }, 120_000);
+
+  test("a build that fails for a variable the kit hid says which, why, and how to pass it", async () => {
+    await withReal("CROFT_KIT_REGION", async () => {
+      process.env.CROFT_KIT_REGION = "eu";
+      const failure = (files: Record<string, string>) => value(makeProject(files)).then(() => "built", (e: Error) => e.message);
+      const LIST = { "lib/common.json": `{ "secrets": ["CROFT_KIT_REGION"] }` };
+      // A list the asset only reads.
+      expect(await failure({ "assets/a.ts": `import "../lib/common.json";\n${REGION}`, ...LIST }))
+        .toContain(`The test kit hid CROFT_KIT_REGION (lib/common.json lists it under "secrets"), so it read as unset. If the code needs it, pass a test value: build(..., { secrets: { CROFT_KIT_REGION: "..." } })`);
+      // A list that is not of plain strings, so what the code spells is hidden.
+      expect(await failure({ "assets/a.ts": `import "../lib/common.ts";\n${REGION}`, "lib/common.ts": `const other = [1];\nexport const spec = { secrets: other };\n` }))
+        .toContain(`CROFT_KIT_REGION (lib/common.ts may set "secrets" from something other than plain strings`);
+      // Read as the asset runs, not as it loads.
+      expect(await failure({
+        "assets/a.ts": `import { ingest } from "@zabaca/croft";\nimport "../lib/common.json";\nexport default ingest({ async *rows() { const r = process.env["CROFT_KIT_REGION"]; if (!r) throw new Error("no region"); yield [{ id: 1, v: r }]; } });\n`,
+        ...LIST,
+      })).toContain("The test kit hid CROFT_KIT_REGION (lib/common.json lists it");
+      // A secret the asset lists itself is no surprise.
+      expect(await failure({ "assets/a.ts": `import { ingest } from "@zabaca/croft";\nexport default ingest({ secrets: ["CROFT_KIT_REGION"], async *rows() { throw new Error("CROFT_KIT_REGION is wrong"); } });\n` }))
+        .not.toContain("The test kit hid");
+    });
+  });
+
+  test("files that start with #! build, and one that does not parse holds only the assets that import it", async () => {
+    const root = makeProject({
+      "package.json": `{ "type": "module", "imports": { "#tag": "./lib/tag.ts" } }`,
+      "lib/tag.ts": `#!/usr/bin/env bun\nexport const tag = "one";\n`,
+      "assets/named.ts": `import { ingest } from "@zabaca/croft";\nimport { tag } from "#tag";\nexport default ingest({ async *rows() { yield [{ id: 1, v: tag }]; } });\n`,
+      "assets/a.ts": `#!/usr/bin/env bun\nimport { ingest } from "@zabaca/croft";\nimport { tag } from "../lib/tag.ts";\nexport default ingest({ async *rows() { yield [{ id: 1, v: tag }]; } });\n`,
+      "lib/bad.ts": `export const = ;\n`,
+      "assets/broken.ts": `import { ingest } from "@zabaca/croft";\nimport "../lib/bad.ts";\nexport default ingest({ async *rows() {} });\n`,
+    });
+    expect(await value(root)).toBe("one");
+    expect((await build("named", { root })).rows("named")[0]).toMatchObject({ v: "one" });
+    await expect(build("broken", { root })).rejects.toThrow(/ASSET_INVALID/);
   });
 
   test("a secret croft.json's own settings name is not read either", async () => {

@@ -9,7 +9,10 @@ import { join, relative } from "node:path";
 import { problem } from "../core/errors.ts";
 import { currentIdentity } from "../core/proc.ts";
 import { tryAcquire } from "../history/leases.ts";
+import { staleView } from "../cli/commands/status.ts";
+import type { CatalogAsset } from "../history/catalog.ts";
 import { resolveProject } from "../project/resolve.ts";
+import { editedProblem } from "../run/staleness.ts";
 import { tsFingerprint } from "../project/ts-asset.ts";
 import { writeChildRecord } from "../history/logs.ts";
 import { cleanupProjects } from "../run/testkit.ts";
@@ -537,6 +540,11 @@ export default ingest({ key: "id", schedule: "every hour", async *rows() { yield
     const resolved = (await resolveProject({ root: p.root, timezone: "UTC" })).assets;
     const [shown] = await scheduleView({ root: p.root, now: at("2026-09-22T11:00:30Z"), resolved });
     expect(shown!.held?.reason).toContain("croft now counts the files");
+    // And so does status's warning, where what built the table is 0.6.0's hash.
+    const asset = resolved.find((a) => a.name === "feed")!;
+    const warned = (built: string) => editedProblem(staleView({ name: "feed", file: asset.file, kind: "ingest", def: asset, entry: { codeHash: built, rows: 1 } as CatalogAsset, catalog: {} }))!.message;
+    expect(warned(uncounted!)).toBe(`feed edited since its last run (or nothing was: croft now counts the files it imports as "#…", by its package's name or by a tsconfig baseUrl path, since croft 0.7.0; croft docs EDITED_SINCE_LAST_RUN)`);
+    expect(warned("another")).toBe("feed edited since its last run");
   });
 
   test("an approval since the facts were read looks again, even if the key missed a change", async () => {
