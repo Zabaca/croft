@@ -245,7 +245,7 @@ export async function backupLake(project: Project, env: ProjectEnv, o: LakeBacku
       throw new CroftError("LAKE_BACKUP_FAILED", {
         message: `croft could not copy the lake's bucket: ${scrub(e.message, secrets)}`,
         hint: "check that the read-only bucket key can list and read the lake's folder and that the store is reachable, then run croft backup again; nothing was kept",
-        retryable: true, effect: "nothing was written: no partial backup is left",
+        retryable: e.code !== "UnexpectedRedirect", effect: "nothing was written: no partial backup is left",
       });
     }
     throw notWritten(parent, e);

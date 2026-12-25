@@ -162,8 +162,8 @@ export async function countWhere(sql: Sql, asset: string, where: string): Promis
     const [row] = await sql.all<{ n: number | bigint }>(`SELECT count(*) AS n FROM main.${quoteIdent(asset)} WHERE (\n${text}\n)`);
     return Number(row?.n ?? 0);
   } catch (e) {
-    // The lake lacks a file (D220): nothing the condition says.
-    if (e instanceof CroftError && e.code === "LAKE_FILE_MISSING") throw e;
+    // The lake would not give the rows (D220: a file of it, or the lake itself): nothing the condition says.
+    if (e instanceof CroftError && e.code.startsWith("LAKE_")) throw e;
     const msg = String((e as Error)?.message ?? e);
     const first = msg.split("\n")[0]!.replace(/^[A-Za-z ]+ Error: /, "");
     const column = /Referenced column "([^"]+)" not found/.exec(msg)?.[1] ?? /does not have a column named "([^"]+)"/.exec(msg)?.[1];

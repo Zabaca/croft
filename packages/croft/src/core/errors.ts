@@ -129,6 +129,7 @@ export const CODES = {
   LAKE_CATALOG_MISMATCH: { category: "environment", severity: "error", exit: 2 },
   LAKE_BACKUP_TOOL_MISSING: { category: "environment", severity: "error", exit: 2 },
   LAKE_STORE_TLS: { category: "environment", severity: "error", exit: 2 },
+  LAKE_STORE_REFUSED: { category: "environment", severity: "error", exit: 2 },
   SERVER_MODE_COPY_COSTLY: { category: "environment", severity: "error", exit: 2 },
   QUACK_LISTEN_FAILED: { category: "environment", severity: "error", exit: 2 },
   QUACK_PLAINTEXT_NOT_ACCEPTED: { category: "environment", severity: "error", exit: 2 },
