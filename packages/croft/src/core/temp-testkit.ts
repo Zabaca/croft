@@ -2,7 +2,7 @@
 // when a test failed (tests/file-guard.ts), and at exit where there is no such file (a fixture, a script). A run that
 // is killed removes nothing: a later run takes what it left (tests/preload.ts), by the rules of sweepLeftovers.
 import { spawnSync } from "node:child_process";
-import { chmodSync, existsSync, lstatSync, mkdtempSync, readdirSync, realpathSync, rmSync } from "node:fs";
+import { appendFileSync, chmodSync, existsSync, lstatSync, mkdtempSync, readdirSync, realpathSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, dirname, join } from "node:path";
 
@@ -11,7 +11,9 @@ const MADE = /^croft-t-(\d+)-/;
 const DAY_MS = 86_400_000;
 const made = new Set<string>();
 
-/** A new folder for a test, as mkdtempSync gives it (not resolved through links). Do not keep one past its test file. */
+/** A new folder for a test, as mkdtempSync gives it (not resolved through links). Do not keep one past its test file: a
+ *  helper module must not make a folder once as it loads, since the test files of a run share the module and the folder
+ *  goes with the first of them. */
 export function testDir(label: string): string {
   const dir = mkdtempSync(join(tmpdir(), `croft-t-${process.pid}-${label}-`));
   made.add(dir);
@@ -31,6 +33,18 @@ export function removeTestDirs(): void {
 }
 // Where this is not a test run (a script): `bun test` fires no exit, and tests/preload.ts has an afterAll instead.
 process.on("exit", removeTestDirs);
+
+let seen: Set<string> | undefined;
+/** In CI (RUNNER_TEMP): write down which croft-* entries of the temp folder appeared since the last call, as `file`'s, for
+ *  the step that finds one left to name who left it. The first call only looks. */
+export function noteLeft(file: string): void {
+  const log = process.env.RUNNER_TEMP;
+  if (!log) return;
+  const now = readdirSync(tmpdir()).filter((name) => name.startsWith("croft-"));
+  const fresh = seen ? now.filter((name) => !seen!.has(name)) : [];
+  seen = new Set(now);
+  if (fresh.length) appendFileSync(join(log, "croft-temp-left"), fresh.map((name) => `${name} ${file}\n`).join(""));
+}
 
 /** Give the owner the right to empty every folder below `path`. Links are not followed. */
 function writable(path: string): void {
@@ -63,13 +77,21 @@ function alive(pid: number): boolean {
   }
 }
 
-/** Every file and working directory some process has open, or null where that cannot be told. */
-function openPaths(): string[] | null {
-  const r = spawnSync("lsof", ["-Fn"], { encoding: "utf8", maxBuffer: 256 * 1024 * 1024 });
-  if (r.error || !r.stdout) return null;
+/** Every file and working directory some process has open, or null where that cannot be told: no lsof, or one that did
+ *  not finish, whose list is cut short. -nP: no host or port names, which are not asked for and can take long. */
+export function openPaths(command = "lsof", timeoutMs = 30_000): string[] | null {
+  const r = spawnSync(command, ["-nP", "-Fn"], { encoding: "utf8", maxBuffer: 256 * 1024 * 1024, timeout: timeoutMs, killSignal: "SIGKILL" });
+  if (r.error || r.signal || !r.stdout) return null;
   const paths = r.stdout.split("\n").filter((l) => l.startsWith("n/")).map((l) => l.slice(1));
   // A listing without this process's own working directory is not one to delete anything by.
   return paths.includes(realpathSync(process.cwd())) ? paths : null;
+}
+
+/** lsof writes what it cannot print as an escape (`\xc3\xa9`, `\n`, `^A`), and such a name matches no path as it is: it may
+ *  be inside `dir` when what comes before its first escape leads there. */
+function mayBe(listed: string, dir: string): boolean {
+  const at = listed.search(/[\\^]/);
+  return at >= 0 && `${dir}/`.startsWith(listed.slice(0, at));
 }
 
 /**
@@ -99,7 +121,7 @@ export function sweepLeftovers(o: { root?: string; now?: number; open?: () => st
       // A link goes by itself, whatever it leads to.
       if (!lstatSync(dir).isSymbolicLink()) {
         const real = realpathSync(dir);
-        if (open.some((p) => p === real || p.startsWith(`${real}/`))) continue;
+        if (open.some((p) => p === real || p.startsWith(`${real}/`) || mayBe(p, real))) continue;
       }
     } catch {
       continue;
