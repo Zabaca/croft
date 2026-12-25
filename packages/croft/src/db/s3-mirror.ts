@@ -111,7 +111,7 @@ async function get(a: S3Access, key: string, query: Record<string, string>, sign
       tls: { rejectUnauthorized: true, ...(a.caFile ? { ca: Bun.file(a.caFile) } : {}) } });
   } catch (e) {
     // The store's certificate not checking out is LAKE_STORE_TLS here as it is for DuckDB (D160), not a failure of the backup's folder.
-    throw storeTlsError(e, { ...(a.caFile ? { caFile: a.caFile } : {}) }) ?? e;
+    throw storeTlsError(e, { ...(a.caFile ? { caFile: a.caFile } : {}) }) ?? unanswered(e, key, signal);
   }
   if (!res.ok) {
     // The store's error code names what went wrong (AccessDenied, NoSuchKey); its body may echo the key id, so only the code is kept.
@@ -119,6 +119,27 @@ async function get(a: S3Access, key: string, query: Record<string, string>, sign
     throw new S3Failure(`the store answered HTTP ${res.status}${code ? ` (${code})` : ""} to a read of ${key || "the bucket"}`, res.status, code);
   }
   return res;
+}
+
+/** A request the store did not answer, or whose answer broke off: the store's failure, never one of the folder a copy goes
+ *  into. An abort is the caller's own and stays as it is. */
+function unanswered(e: unknown, key: string, signal?: AbortSignal): unknown {
+  if (signal?.aborted) return e;
+  const code = String((e as { code?: unknown } | null)?.code ?? "");
+  const what = key || "the bucket";
+  const message = code === "UnexpectedRedirect"
+    ? `the store answered a read of ${what} with a redirect, which croft does not follow (a signed request goes nowhere else): check lake.bucket.endpoint and lake.bucket.region`
+    : `the connection to the store failed during a read of ${what}: ${String((e as Error)?.message ?? e).split(". For more information")[0]!.slice(0, 200)}`;
+  return new S3Failure(message, 0, code);
+}
+
+/** An answer's bytes as they come. */
+async function* bodyOf(res: Response, key: string, signal?: AbortSignal): AsyncGenerator<Uint8Array> {
+  try {
+    if (res.body) for await (const chunk of res.body) yield chunk;
+  } catch (e) {
+    throw unanswered(e, key, signal);
+  }
 }
 
 export interface S3Object { key: string; size: number }
@@ -131,7 +152,7 @@ export async function* listObjects(a: S3Access, prefix: string, pageSize = 1000)
   let token: string | undefined;
   do {
     const res = await get(a, "", { "list-type": "2", prefix, "max-keys": String(pageSize), ...(token ? { "continuation-token": token } : {}) });
-    const xml = await res.text();
+    const xml = await res.text().catch((e: unknown) => { throw unanswered(e, ""); });
     const broken = () => new S3Failure("the store's answer to a listing of the bucket is not a whole listing", res.status);
     const more = /<IsTruncated>(true|false)<\/IsTruncated>/.exec(xml)?.[1];
     if (!/<ListBucketResult[\s>]/.test(xml) || !/<\/ListBucketResult>\s*$/.test(xml) || !more) throw broken();
@@ -158,7 +179,7 @@ export async function objectSize(a: S3Access, key: string): Promise<number | nul
   }
   // Counted rather than read off a header, which an answer need not carry.
   let bytes = 0;
-  if (res.body) for await (const chunk of res.body) bytes += chunk.byteLength;
+  for await (const chunk of bodyOf(res, key)) bytes += chunk.byteLength;
   return bytes;
 }
 
@@ -169,7 +190,7 @@ export async function downloadObject(a: S3Access, key: string, dest: string, exp
   const tmp = `${dest}.part-${process.pid}`;
   try {
     if (!res.body) throw new S3Failure(`the store sent no body for ${key}`, res.status);
-    await pipeline(Readable.fromWeb(res.body as never), createWriteStream(tmp));
+    await pipeline(Readable.from(bodyOf(res, key, signal)), createWriteStream(tmp));
     const got = Bun.file(tmp).size;
     if (got !== expectBytes) throw new S3Failure(`${key} came to ${got} bytes; the listing said ${expectBytes}`, res.status);
     renameSync(tmp, dest);

@@ -161,6 +161,20 @@ export function maintenanceView(state: MaintenanceState | null, cfg: LakeMainten
  *  (D164). A pass is due an hour after one that failed (RETRY_AFTER_FAILURE_MS). */
 export const MAINTENANCE_RETRY = "a pass is due again an hour after one that failed, and the next croft run (or the scheduler's next tick, when croft schedule is on) makes it; croft maintain now makes it at once";
 
+/** The causes a failed pass is reported as, in place of LAKE_MAINTENANCE_FAILED: waiting does not mend them, and of a file that is
+ *  gone it cannot be said that nothing was lost. */
+const CAUSES = {
+  LAKE_FILE_MISSING: "what the file held cannot be read without it, and waiting does not bring it back: croft backup names every file that is missing or cut short; put each back from the lake-data/ of an earlier backup or the bucket's versions (croft docs LAKE_FILE_MISSING)",
+  LAKE_STORE_REFUSED: "ask the user to check the writer's bucket key: a pass lists, reads, writes and deletes in the lake's folder, and fails until the store allows it (croft docs LAKE_STORE_REFUSED)",
+} as const;
+
+/** The warning for a pass that a known cause ended, or null for any other code. */
+export function passCauseProblem(code: string | undefined, message: string): Problem | null {
+  if (!code || !Object.hasOwn(CAUSES, code)) return null;
+  const known = code as keyof typeof CAUSES;
+  return { ...problem(known, { message, hint: CAUSES[known], retryable: false }), severity: "warning" };
+}
+
 /**
  * The problem for the last pass's failure, as `croft status` and `croft doctor` show it (a warning: the data is as the last run left it).
  * A pass that stopped because the store's certificate did not check out is LAKE_STORE_TLS, with its fix, like every other command that meets it.
@@ -170,10 +184,12 @@ export function failedPassProblem(e: NonNullable<MaintenanceState["lastError"]>,
   const where = parts ? ` ${parts}` : "";
   const tls = e.code === "LAKE_STORE_TLS" ? storeTlsProblem(new Error(e.message)) : null;
   if (tls) return { ...tls, message: `the last maintenance pass failed${where}: ${e.message}`, severity: "warning" };
+  const known = passCauseProblem(e.code, `the last maintenance pass failed${where}: ${e.message}`);
+  if (known) return known;
   return {
     ...problem("LAKE_MAINTENANCE_FAILED", {
       message: `the last maintenance pass failed${where}: ${e.message}`,
-      hint: `the lake is usable and nothing was lost; ${MAINTENANCE_RETRY} (croft docs LAKE_MAINTENANCE_FAILED)`, retryable: true,
+      hint: `the failed pass lost nothing and the lake is usable; ${MAINTENANCE_RETRY} (croft docs LAKE_MAINTENANCE_FAILED)`, retryable: true,
     }),
     severity: "warning",
   };

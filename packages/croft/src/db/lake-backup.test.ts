@@ -220,6 +220,66 @@ describe("croft backup of a lake", () => {
     }
   }, 240_000);
 
+  // A file that is there and not whole, and a store that says no, are not faults of the statement that met them either.
+  maybe("a command over a shared lake says when a file is cut short, and when the store refuses it", async () => {
+    const files = { "assets/big.sql": "-- description: b\nselect range as i from range(100000)\n", "assets/sum.sql": "-- description: s\nselect sum(i) as s from big\n" };
+    const l = await lakeProject("postgres", { rig, extensionDir: ready.dir, files, build: ["big", "sum"] });
+    const folder = join(rig.s3.root, l.shared!.bucket, l.shared!.folder);
+    const file = join(folder, readdirSync(folder, { recursive: true }).map(String).find((f) => f.includes("big") && f.endsWith(".parquet"))!);
+    const whole = readFileSync(file);
+    const commands = [["query", "select sum(i) from big"], ["run", "sum", "--rebuild", "--foreground"], ["preview", "sum"], ["describe", "big"], ["delete", "big", "--where", "i < 3"]];
+    const says = async (code: string, words: string) => {
+      for (const argv of commands) {
+        const r = await run(l, argv);
+        const p = r.json.problems.find((x: { severity: string }) => x.severity === "error");
+        expect([p?.code, p?.retryable ?? false], `${argv.join(" ")}: ${r.stdout.slice(0, 600)}`).toEqual([code, false]);
+        expect(p.message, argv.join(" ")).toContain(words);
+      }
+    };
+
+    // Cut in half, a range of its end starts past what is there; a few bytes short, the store sends less than asked.
+    writeFileSync(file, whole.subarray(0, whole.length >> 1));
+    await says("LAKE_FILE_MISSING", "cut short");
+    const doctor = await run(l, ["doctor"]);
+    expect(doctor.json.data.checks.find((c: { id: string }) => c.id === "lake.store")).toMatchObject({ status: "error", code: "LAKE_FILE_MISSING", text: expect.stringContaining(basename(file)) });
+    writeFileSync(file, whole.subarray(0, whole.length - 4));
+    await says("LAKE_FILE_MISSING", "cut short");
+    writeFileSync(file, whole);
+
+    const deny = (what: "denyReads" | "denyLists", on: 0 | 1) => fetch(`http://${rig.s3.endpoint}/__control?${what}=${on}`, { method: "POST" });
+    await deny("denyReads", 1);
+    try {
+      await says("LAKE_STORE_REFUSED", "(HTTP 403)");
+    } finally {
+      await deny("denyReads", 0);
+    }
+    await deny("denyLists", 1);
+    try {
+      const r = await run(l, ["maintain", "--orphans"]);
+      expect(r.json.problems[0], r.stdout).toMatchObject({ code: "LAKE_STORE_REFUSED" });
+    } finally {
+      await deny("denyLists", 0);
+    }
+  }, 240_000);
+
+  maybe("a maintenance pass that meets a file the lake has lost says so, and not that nothing was lost", async () => {
+    const l = await lakeProject("local", { extensionDir: ready.dir, files: { "assets/big.sql": "-- description: b\nselect range as i from range(100000)\n" }, build: ["big"] });
+    // So many rows deleted that the pass rewrites the file.
+    const asked = await run(l, ["delete", "big", "--where", "i < 99000"]);
+    expect((await run(l, ["confirm", asked.json.confirmation.token])).exit).toBe(0);
+    const data = join(l.p.root, "lake", "data");
+    const file = readdirSync(data, { recursive: true }).map(String).find((f) => f.startsWith("main/big/") && f.endsWith(".parquet") && !f.includes("delete"))!;
+    rmSync(join(data, file));
+    const later = { CROFT_NOW: new Date(Date.now() + 40 * 86_400_000).toISOString() };
+    const passed = await run(l, ["maintain"], later);
+    const said = [passed.json.problems[0], (await run(l, ["status"], later)).json.problems.find((x: { code: string }) => x.code.startsWith("LAKE_"))];
+    for (const p of said) {
+      expect(p, passed.stdout.slice(0, 900)).toMatchObject({ code: "LAKE_FILE_MISSING", severity: "warning", message: expect.stringContaining(basename(file)) });
+      expect(p.hint).toContain("croft backup names every file");
+      expect(p.hint).not.toContain("nothing was lost");
+    }
+  }, 240_000);
+
   maybe("files that an older croft's maintenance removes between the dump and the copy fail the backup", async () => {
     const l = await lakeProject("local", { extensionDir: ready.dir, files: { "assets/big.sql": "-- description: b\nselect range as i from range(100000)\n" }, build: ["big"] });
     const { backupLake } = await import("./lake-backup.ts");

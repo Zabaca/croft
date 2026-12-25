@@ -240,6 +240,8 @@ const server = Bun.serve({
       const range = /^bytes=(\d+)-(\d*)$/.exec(req.headers.get("range") ?? "");
       if (range) {
         const from = Number(range[1]);
+        // A range that starts past the end has nothing to send, and S3 says so.
+        if (from >= st.size) return err(416, "InvalidRange", "The requested range is not satisfiable");
         const to = range[2] ? Math.min(Number(range[2]), st.size - 1) : st.size - 1;
         return new Response(Bun.file(file).slice(from, to + 1), { status: 206, headers: { ...headers, "content-range": `bytes ${from}-${to}/${st.size}` } });
       }

@@ -5,6 +5,7 @@
 // locked instance (the same sandbox, the same CA file, the read-only key) with only the bucket's secret and no catalog, and it lists the lake's
 // folder and reads the footer of one data file when there is one. It writes nothing: the read-only key could not, and the folder must hold
 // nothing but the lake.
+import { lakeFileMissing } from "./lake-file-missing.ts";
 import { type LakeMode, localFolderUsed, modeSecrets, REFUSED, scrubThrown } from "./modes.ts";
 import { CroftError } from "../core/errors.ts";
 import type { ProjectEnv } from "../project/env.ts";
@@ -101,6 +102,9 @@ function probeFailure(e: unknown, secrets: readonly string[], folder: string, ca
   if (clean instanceof CroftError) return clean;
   const tls = storeTlsError(clean, { ...(caFile ? { caFile } : {}) });
   if (tls) return tls;
+  // The bucket answered and the file it sent is at fault: not a failure to read the bucket.
+  const file = lakeFileMissing(clean);
+  if (file?.code === "LAKE_FILE_MISSING") return file;
   const raw = clean.message.split("\n")[0]!.slice(0, 300);
   if (/interrupt/i.test(raw)) {
     return new CroftError("LAKE_ATTACH_FAILED", {

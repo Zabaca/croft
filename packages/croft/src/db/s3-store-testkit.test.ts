@@ -37,6 +37,7 @@ describe("the test store", () => {
     expect([whole.status, await whole.text(), whole.headers.get("etag")]).toEqual([200, "0123456789", tag]);
     const part = await call("o", { headers: { range: "bytes=2-5" } });
     expect([part.status, await part.text(), part.headers.get("content-range")]).toEqual([206, "2345", "bytes 2-5/10"]);
+    expect((await call("o", { headers: { range: "bytes=10-12" } })).status).toBe(416);
 
     await call("o", { method: "PUT", body: "9876543210" });
     expect(await tagOf("o")).not.toBe(tag);
