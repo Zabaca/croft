@@ -171,6 +171,8 @@ describe("a warehouse that is a lake", () => {
         }
       }, { runId: "r2", signal: stopIn(500) });
       await expect(write, name).rejects.toMatchObject({ code: "INTERRUPTED" });
+      // The step's own error, for whoever asks what the statement said.
+      if (!swallows) expect(await write.catch((e: CroftError) => (e.cause as Error | undefined)?.message), name).toMatch(/interrupt/i);
       expect(over, name).toBe(true);
       await a.w.write("after", (tx) => tx.exec("INSERT INTO t VALUES (2)"), { runId: "r3", waitMs: 0 });
     }
