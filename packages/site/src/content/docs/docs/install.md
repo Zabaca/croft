@@ -37,7 +37,7 @@ In a lake on Postgres:
 
 - Every machine runs one croft version: upgrade every machine that writes the lake at the same time. 0.6 takes no turns, so beside 0.7 both can write at once.
 - From 0.7 on, anyone with the lake's reader login can read what each machine's runs did: the command line, the errors (which can quote rows) and the last lines of a failed step's or `after` command's log. They stay at least 90 days, and each job's last 20 runs however old. `.env` values and what reads as a secret are taken out, by shape, which is not a promise (`croft docs lake`). Runs from before the upgrade stay on their machine.
-- The writer's login makes a table, `public.croft_lease`, at its first 0.7 run. A login that may not create in `public` is refused with `LAKE_ATTACH_FAILED`, and nothing runs. For such a login, the database's owner runs this once, with the lake's two logins in place of `<writer>` and `<reader>`. The error prints it without the last line, and without that line `croft backup` cannot dump the catalog.
+- The writer's login makes a table, `public.croft_lease`, at its first 0.7 run. A login that may not create in `public` is refused with `LAKE_ATTACH_FAILED`, and nothing runs. For such a login, the database's owner runs this once, with the lake's two logins in place of `<writer>` and `<reader>`. The error prints the same statements with the names filled in.
 
 ```sql
 CREATE TABLE IF NOT EXISTS public.croft_lease (name text PRIMARY KEY, holder text NOT NULL,

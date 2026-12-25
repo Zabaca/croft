@@ -220,7 +220,12 @@ class KeeperClient {
 function refused(spec: LeaseSpec, r: Extract<Reply, { why: "error" }>): CroftError {
   // A writer that may not create in `public` (Postgres 15 and later grant it to no one): someone who may, makes it once.
   const noCreate = /permission denied for schema/i.test(r.message);
-  const sql = `${LEASE_DDL.replace(/\s+/g, " ")}; GRANT SELECT, INSERT, UPDATE, DELETE ON ${LEASE_TABLE} TO "${spec.writer.replaceAll('"', '""')}";`;
+  // The readers' grants too: a table the owner makes is under none of the writer's default privileges, and pg_dump
+  // (croft backup) reads every table of the catalog.
+  const role = (user: string) => `"${user.replaceAll('"', '""')}"`;
+  const grants = [`GRANT SELECT, INSERT, UPDATE, DELETE ON ${LEASE_TABLE} TO ${role(spec.writer)};`,
+    ...spec.readers.map((reader) => `GRANT SELECT ON ${LEASE_TABLE} TO ${role(reader)};`)];
+  const sql = `${LEASE_DDL.replace(/\s+/g, " ")}; ${grants.join(" ")}`;
   // A table someone else owns, that lacks a column: only its owner may add it.
   const notOwner = /must be owner of table/i.test(r.message);
   const unreached = UNREACHED_CODES.has(r.code ?? "");

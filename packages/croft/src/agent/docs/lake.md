@@ -194,9 +194,11 @@ naming the holder; a writer that was killed is reclaimed by the next.
 Between machines, a lake with a Postgres catalog has a **lease**: a row of the table `public.croft_lease` in the
 catalog's database, which croft makes with the writer's login (and grants SELECT on to the lake block's reader login,
 so that `pg_dump` and `croft backup` keep working; grant any other login that dumps the catalog yourself). A writer
-that may not create in `public` (Postgres 15 and later) is refused once, with the statement the database's owner runs. A run takes it before it reads what is built and holds it to its end, so two machines
-never run the project's pipeline at once and never ask an API for the same page twice; `delete`, `restore`, `rename` and
-`maintain` hold it while they change the lake. The processes of one machine that share a state folder share one lease.
+that may not create in `public` (Postgres 15 and later) is refused once, with the statements the database's owner
+runs, which grant the reader login too. A run takes it before it reads what is built and holds it to its end, so two
+machines never run the project's pipeline at once and never ask an API for the same page twice; `delete`, `restore`,
+`rename` and `maintain` hold it while they change the lake. The processes of one machine that share a state folder
+share one lease.
 
 - **What you see.** A command that has to wait says who holds the lake, on which host and since when. A run by hand
   waits as long as it waits for the file (off a terminal 90 s, on one 10 minutes), a scheduled or unattended run 30
