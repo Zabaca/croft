@@ -35,6 +35,17 @@ what is past that for its table, and croft doctor for every table.
 - After deleting rows, what reads the table goes stale and rebuilds on the next croft run. An incremental TS
   transform keeps what it made from the deleted rows until croft run <transform> --rebuild (it asks first).
 
+## Deleting is not erasing
+
+croft delete always keeps a copy, and it has no command that erases data for good. Say so before anyone deletes rows
+that must be gone, such as a person's data. Where they still are:
+
+- In the trash of the machine that deleted: 30 days, and longer while the copy is among its table's 5 newest.
+- In a lake, also in its history, where anyone who reads the lake can read them (`AT (VERSION => n)`), until 30 days
+  have passed AND the table has had 5 newer versions. A table that is not changed again keeps them for good. The copy
+  in the trash holds them there too: while a machine that runs maintenance still has it, that history stays.
+- In backups made while they were there, and in tables built from them.
+
 ## Restoring
 
   croft restore <table>                   brings back its newest version
