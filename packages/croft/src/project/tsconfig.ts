@@ -51,10 +51,7 @@ export function settingsOf(dir: string, installed: (specifier: string, from: str
     seen.set(path, null);
     const text = readFileSync(path, "utf8");
     out.files.push([path, text]);
-    // JSON with a byte-order mark, comments and trailing commas, strings left as they are.
-    const json = text.replace(/^\uFEFF/, "").replace(/("(?:\\.|[^"\\])*")|\/\/[^\n]*|\/\*[\s\S]*?\*\//g, (_m, s: string | undefined) => s ?? "")
-      .replace(/("(?:\\.|[^"\\])*")|,(?=\s*[}\]])/g, (_m, s: string | undefined) => s ?? "");
-    const config = JSON.parse(json || "{}") as { extends?: unknown; compilerOptions?: { baseUrl?: unknown } };
+    const config = looseJson(text) as { extends?: unknown; compilerOptions?: { baseUrl?: unknown } };
     let inherited: string | null = null;
     for (const e of config.extends === undefined ? [] : Array.isArray(config.extends) ? config.extends : [config.extends]) {
       const next = extended(e, dirname(path));
@@ -74,4 +71,11 @@ export function settingsOf(dir: string, installed: (specifier: string, from: str
   } catch {
     return null;
   }
+}
+
+/** JSON as Bun reads a config file: a byte-order mark, comments and trailing commas, strings left as they are. */
+export function looseJson(text: string): unknown {
+  const json = text.replace(/^\uFEFF/, "").replace(/("(?:\\.|[^"\\])*")|\/\/[^\n]*|\/\*[\s\S]*?\*\//g, (_m, s: string | undefined) => s ?? "")
+    .replace(/("(?:\\.|[^"\\])*")|,(?=\s*[}\]])/g, (_m, s: string | undefined) => s ?? "");
+  return JSON.parse(json || "{}");
 }

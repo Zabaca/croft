@@ -5,6 +5,7 @@ import { Agent, request } from "node:http";
 import { join } from "node:path";
 import { cleanupProjects, cli, makeProject, writeFiles } from "../run/testkit.ts";
 import { build, type TestRequest } from "./index.ts";
+import { maySetSecrets } from "./code.ts";
 import { newRequests, withRequests } from "./sandbox.ts";
 
 afterAll(cleanupProjects);
@@ -814,6 +815,16 @@ export default ingest(spec);
         "handed to push": { "assets/a.ts": filled(`Object.assign(spec, { secrets: [] });\nArray.prototype.push.call(spec.secrets, KEY);`) },
         "an element assigned": { "assets/a.ts": filled(`Object.assign(spec, { secrets: [] });\nspec.secrets[0] = KEY;`) },
         "a loop's target": { "assets/a.ts": filled(`for (spec.secrets of [[KEY]]) {}`) },
+        "after a template in a template": { "assets/a.ts": filled("const sh = (a: string) => /^[\\w@%+=:,./-]+$/.test(a) ? a : `'${a.replace(/'/g, `'\\\\''`)}'`;\nspec.secrets = [KEY];\nconst later = `x ${1}`;") },
+        "after SQL built in a template": { "assets/a.ts": filled("const list = (a: string[]) => `(${a.map((x) => `'${x}`).join(\"', \")}')`;\nspec.secrets = [KEY];\nconst later = `x ${1}`;") },
+        "after a split on a backtick": { "assets/a.ts": filled("const parts = (s: string) => `${s.split(\"`\").length} parts`;\nspec.secrets = [KEY];\nconst later = `x ${1}`;") },
+        "after a quote inside a template in a template": { "assets/a.ts": filled("const td = (a: string) => `<td${a ? ` class=\"` : \"\"}${a}</td>`;\nspec.secrets = [KEY];\nconst later = `x ${1}`;") },
+        "destructured into a list": { "assets/a.ts": filled(`[spec.secrets] = [[KEY]];`) },
+        "destructured into an object": { "assets/a.ts": filled(`({ k: spec.secrets } = { k: [KEY] });`) },
+        "parsed from text": { "assets/a.ts": filled(`Object.assign(spec, JSON.parse('{"secrets":["' + KEY + '"]}'));`) },
+        "parsed from a template": { "assets/a.ts": filled("Object.assign(spec, JSON.parse(`{\"secrets\":[\"${KEY}\"]}`));") },
+        "added under another name": { "assets/a.ts": filled(`Object.assign(spec, { secrets: [] });\nconst list = spec.secrets;\nlist.push(KEY);`) },
+        "a list in a file beyond an import that does not resolve": { "assets/a.ts": spread("../../shared-more/common.ts"), "../shared-more/common.ts": `export const later = () => { try { return require("./gone.ts"); } catch { return null; } };\nimport list from "./list.ts";\nexport default list;\n`, "../shared-more/list.ts": `export default { secrets: ["CROFT_KIT_FORMS"] };\n` },
         "after a regular expression with a quote": { "assets/a.ts": filled(`const bare = (s: string) => s.replace(/"/g, ""); spec.secrets = [KEY]; const q = "x y";`) },
         "a list in a file outside the project": { "assets/a.ts": spread("../../shared-forms/common.ts"), "../shared-forms/common.ts": `export default { secrets: ["CROFT_KIT_FORMS"] };\n` },
       };
@@ -842,24 +853,33 @@ export default ingest(spec);
     });
   });
 
-  test("code that only reads or says the word is not a secrets list: an ordinary variable reads as it did", async () => {
+  test("a number named secrets is not a list; what only reads or says the word hides, and the failure says what", async () => {
     await withReal("CROFT_KIT_REGION", async () => {
       process.env.CROFT_KIT_REGION = "eu";
-      const ordinary = {
-        "a member read": `export const read = (r: any) => r.secrets;`,
-        "a local of the name": `export const count = () => { const secrets = 3; return secrets; };`,
-        "words between semicolons": `export const a = "keys; secrets; tokens";`,
-        "words after a colon": `export const b = "never log: secrets, keys";`,
-        "words after as": `export const c = 'stored as secrets, not files';`,
-        "a template": `export const d = (n: number) => \`never: secrets, ${"$"}{n}\`;`,
-        "compared, and an arrow": `export const e = (secrets: unknown, x: unknown) => [x === secrets, [1].map((secrets) => secrets)];`,
-      };
-      for (const [what, code] of Object.entries(ordinary)) {
-        const root = makeProject({ "assets/a.ts": `import "../lib/common.ts";\n${REGION}`, "lib/common.ts": `${code}\n` });
-        expect([what, await value(root).catch((e) => String(e.message).split("\n")[0])]).toEqual([what, "eu"]);
+      const project = (code: string) => makeProject({ "assets/a.ts": `import "../lib/common.ts";\n${REGION}`, "lib/common.ts": `${code}\n` });
+      expect(await value(project(`export const count = () => { const secrets = 3; return secrets; };`))).toBe("eu");
+      // Any of these can be one step of making a list, so each is taken for one.
+      for (const code of [`export const read = (r: any) => r.secrets;`, `export const c = 'stored as secrets, not files';`, `export const count = () => { let secrets = 0; return secrets; };`]) {
+        await expect(value(project(code))).rejects.toThrow(/CROFT_KIT_REGION \(lib\/common\.ts may set "secrets".*secrets: \{ CROFT_KIT_REGION/s);
       }
     });
   });
+
+  // Against a blanking of strings and patterns that lost real lines after one odd quote: nothing of croft's own
+  // source, with a list added to its end, may hide that list from the kit.
+  test("a secrets list at the end of any of croft's own files is seen", async () => {
+    const src = join(import.meta.dir, "..");
+    const added = "\nconst sh = (a: string) => `'${a.replace(/'/g, `'\\\\''`)}'`;\nspec.secrets = [KEY];\nconst later = `x ${1}`;\n";
+    const missed: string[] = [];
+    let files = 0;
+    for await (const file of new Bun.Glob("**/*.ts").scan({ cwd: src })) {
+      files++;
+      if (!maySetSecrets(readFileSync(join(src, file), "utf8") + added, file)) missed.push(file);
+    }
+    expect(missed).toEqual([]);
+    expect(files).toBeGreaterThan(200);
+    expect(maySetSecrets("export const a = 1;\n", "a.ts")).toBe(false);
+  }, 120_000);
 
   test("a build that fails for a variable the kit hid says which, why, and how to pass it", async () => {
     await withReal("CROFT_KIT_REGION", async () => {
@@ -885,12 +905,15 @@ export default ingest(spec);
 
   test("files that start with #! build, and one that does not parse holds only the assets that import it", async () => {
     const root = makeProject({
+      "package.json": `{ "type": "module", "imports": { "#tag": "./lib/tag.ts" } }`,
       "lib/tag.ts": `#!/usr/bin/env bun\nexport const tag = "one";\n`,
+      "assets/named.ts": `import { ingest } from "@zabaca/croft";\nimport { tag } from "#tag";\nexport default ingest({ async *rows() { yield [{ id: 1, v: tag }]; } });\n`,
       "assets/a.ts": `#!/usr/bin/env bun\nimport { ingest } from "@zabaca/croft";\nimport { tag } from "../lib/tag.ts";\nexport default ingest({ async *rows() { yield [{ id: 1, v: tag }]; } });\n`,
       "lib/bad.ts": `export const = ;\n`,
       "assets/broken.ts": `import { ingest } from "@zabaca/croft";\nimport "../lib/bad.ts";\nexport default ingest({ async *rows() {} });\n`,
     });
     expect(await value(root)).toBe("one");
+    expect((await build("named", { root })).rows("named")[0]).toMatchObject({ v: "one" });
     await expect(build("broken", { root })).rejects.toThrow(/ASSET_INVALID/);
   });
 

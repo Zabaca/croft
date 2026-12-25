@@ -307,6 +307,23 @@ await sourceHash(process.argv[1], project, Date.now());`;
     expect(readdirSync(cache).filter((n) => /^(is-|left-pad)/.test(n))).toEqual([]);
   }, 60_000);
 
+  // Bun loads each of these, so an edit behind one must show.
+  test("a folder under the baseUrl whose main is a .js for a .ts, or whose package.json has comments or a mark", async () => {
+    const shapes: Record<string, [string, string]> = {
+      "a .js main for a .ts file": [`{ "main": "./m.js" }`, "m.ts"],
+      "a .js main for a .tsx file": [`{ "main": "./m.js" }`, "m.tsx"],
+      "a byte-order mark": [`\uFEFF{ "main": "./m.ts" }`, "m.ts"],
+      "comments": [`{\n  // the entry\n  "main": "./m.ts", /* and no more */\n}`, "m.ts"],
+    };
+    for (const [what, [manifestText, file]] of Object.entries(shapes)) {
+      const root = folder();
+      write(root, { "tsconfig.json": `{ "compilerOptions": { "baseUrl": "./lib" } }`, "lib/pk/package.json": manifestText, [`lib/pk/${file}`]: x(1), "assets/a.ts": one("pk") });
+      const first = await hash(root);
+      write(root, { [`lib/pk/${file}`]: x(2) });
+      expect([what, await hash(root) === first]).toEqual([what, false]);
+    }
+  }, 60_000);
+
   test("two linked packages that import each other hash alike however their folders sort", async () => {
     const hashIn = async (one: string, two: string) => {
       const outer = folder();

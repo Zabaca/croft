@@ -32,7 +32,7 @@ import { safeType } from "../load/evolve.ts";
 import { NAME_PATTERN, type DiscoveredAsset } from "./discover.ts";
 import { ProjectEnv } from "./env.ts";
 import { didYouMean } from "./suggest.ts";
-import { nearest, settingsOf } from "./tsconfig.ts";
+import { looseJson, nearest, settingsOf } from "./tsconfig.ts";
 
 export interface TsProject {
   root: string;
@@ -525,11 +525,14 @@ function underBaseUrl(specifier: string, from: string): boolean {
   // A folder with a main of its own: only one that names a file, since Bun fetches a package of the folder's name
   // where it does not.
   try {
-    const { main, module } = JSON.parse(readFileSync(join(at, "package.json"), "utf8")) as { main?: unknown; module?: unknown };
+    const { main, module } = looseJson(readFileSync(join(at, "package.json"), "utf8")) as { main?: unknown; module?: unknown };
     for (const to of [module, main]) {
       if (typeof to !== "string") continue;
       const file = resolve(at, to);
       names.push(file, ...endings.map((e) => file + e), ...endings.map((e) => join(file, `index${e}`)));
+      // The .ts behind a .js main, only as Bun takes it (1.3.14 does not a .cts behind a .cjs, and would fetch).
+      if (/\.jsx?$/.test(file)) names.push(file.replace(/jsx?$/, "ts"), file.replace(/jsx?$/, "tsx"));
+      if (file.endsWith(".mjs")) names.push(file.replace(/mjs$/, "mts"));
     }
   } catch {
     // No package.json there.
@@ -703,8 +706,9 @@ async function countOwn(built: Built, done: Map<string, string>, parts: BuiltPar
             counted = `code:${sha(normalizeBundle(self.code, o.file) + JSON.stringify(Object.entries(bundleVersions(self, o.file)).sort()))}`;
           }
         } catch {
-          // Whatever goes wrong in counting a file is no reason to stop the project: its bytes say it changed.
-          parts.length = before;
+          // Whatever goes wrong in counting a file is no reason to stop the project: its bytes say it changed. What was
+          // counted below it stays counted, so its inputs stay listed.
+          parts.splice(before, 1);
         }
         done.set(o.file, counted ??= bytesOf(o.file));
       }

@@ -141,16 +141,23 @@ function outsideOf(files: readonly string[]): string[] {
   const seen = new Set(all);
   for (const file of all) {
     if (!/\.[mc]?[jt]sx?$/.test(file)) continue;
+    let imports: { path: string }[];
     try {
-      for (const { path } of importsIn(loaderOf(file), readFileSync(file, "utf8"))) {
-        if (!/^(\.\.?(\/|$)|\/)/.test(path)) continue;
-        const to = real(Bun.resolveSync(path, dirname(file)));
-        if (seen.has(to) || to.split(sep).includes("node_modules")) continue;
-        seen.add(to);
-        all.push(to);
-      }
+      imports = importsIn(loaderOf(file), readFileSync(file, "utf8"));
     } catch {
-      // Not to be read or followed: the import of it says so.
+      continue;                                        // the import of it says so
+    }
+    for (const { path } of imports) {
+      if (!/^(\.\.?(\/|$)|\/)/.test(path)) continue;
+      let to: string;
+      try {
+        to = real(Bun.resolveSync(path, dirname(file)));
+      } catch {
+        continue;
+      }
+      if (seen.has(to) || to.split(sep).includes("node_modules")) continue;
+      seen.add(to);
+      all.push(to);
     }
   }
   return all.slice(files.length);
@@ -162,8 +169,7 @@ export const spelledIn = (files: readonly string[]): string[] =>
   [...new Set(files.flatMap((f) => [...readFileSync(f, "utf8").matchAll(SPELLED)].map((m) => m[2]!)))];
 
 /** The code of a file without its comments and types; the file as it is where it does not parse. */
-function bare(file: string): string {
-  const source = readFileSync(file, "utf8");
+function bare(source: string, file: string): string {
   try {
     return new Bun.Transpiler({ loader: file.endsWith("x") ? "tsx" : "ts" }).transformSync(source);
   } catch {
@@ -173,28 +179,24 @@ function bare(file: string): string {
 
 /** A `secrets` list of plain strings, whose names are read off the text. */
 const PLAIN_SECRETS = /\bsecrets["']?\s*:\s*\[\s*(?:(["'`])[A-Za-z_][\w.-]*\1\s*,?\s*)*\](?=\s*[,}])/g;
-/** A string or a regular expression in what the transpiler prints (or in a JSON file). */
-const LITERALS = /"(?:\\.|[^"\\\n])*"|'(?:\\.|[^'\\\n])*'|`(?:\\[\s\S]|[^`\\])*`|(?<=(?:^|[(,=:[!&|?{};+\-*%<>~^]|\b(?:return|typeof|case|of|in|delete|void|throw|new|else|do|yield|await))[ \t]*)\/(?![/*])(?:\\.|\[(?:\\.|[^\]\\\n])*\]|[^/\\[\n])+\//gm;
-/** The code with what strings and regular expressions say taken out, but for a string that is only "secrets": a key. */
-const codeOnly = (code: string): string => code.replace(LITERALS, (s) => s.startsWith("/") ? "/./" : s.slice(1, -1) === "secrets" ? s : `""`);
-
-/** Any other place a spec's `secrets` could come from. Read in what the transpiler prints, without what its strings
- *  say (codeOnly):
- *  - a key or a name: `secrets: KEYS`, `[KEY]`, `{ secrets }`, `"secrets",`, `get secrets()`, `as secrets`;
- *  - a member assigned, added to or handed on with more: `.secrets =`, `??=`, `["secrets"].push(`,
- *    `for (spec.secrets of`, `push.call(spec.secrets, KEY)`. One only read cannot make a list;
- *  - anything a module exports under the name, since a spec may spread the module.
+/** Any other place a spec's `secrets` could come from: `secrets: KEYS`, `[KEY]`, `{ secrets }`, `.secrets =`,
+ *  `get secrets()`, `{ x as secrets }`, `export const secrets`. Read in what the transpiler prints, strings and all:
+ *  text is run too (JSON.parse, eval), and telling it from code is one more way to miss a list.
+ *
  *  Missing a form shows a test file's top level a real key; taking one too many only hides a variable while the files
- *  load. Not seen, so that the build is refused after the top level has read the key: a key computed from a variable
- *  or a sum (`spec[k]`), a list added to under another name (`const l = spec.secrets`), and names written in no quotes
- *  (Object.keys, an enum, a split string, a YAML list). */
-const OTHER_SECRETS = new RegExp([
-  /(?:^|[{,;[*:]|\((?=\s*["'`])|\b(?:get|set|static|accessor|async|as)\b)\s*["'`]?secrets\b["'`]?\]?\s*(?:[:,}(]|=(?![=>])|\?\?=|\|\|=|&&=|from\b)/,
-  /(?:\.\s*secrets\b|\[\s*["'`]secrets["'`]\s*\])\s*(?:\[[^\]\n]*\]\s*=(?!=)|=(?![=>])|\?\?=|\|\|=|&&=|\+=|\??\.\s*(?:push|unshift|splice)\b|of\b)/,
-  /\.\s*secrets\b\s*,/,
-  /\bexport\s+(?:(?:const|let|var)\b[^;=]*|(?:async\s+)?function\b\s*\*?\s*|class\s+)\bsecrets\b/,
-  /,\s*secrets\s*;/,
-].map((r) => r.source).join("|"), "m");
+ *  load, and the failure that follows names it (testing/index.ts saysHidden). So a narrowing needs showing that it
+ *  cannot miss what this takes. What neither pattern sees is listed in croft docs testing. */
+const OTHER_SECRETS = /(?:^|[{,;.[(*:]|\b(?:get|set|static|accessor|async|as|const|let|var|function|class|import)\b)\s*["'`]?secrets\b["'`]?\]?\s*(?:[:,;}=({]|\?\?=|\|\|=|&&=|from\b)/m;
+/** A list there already, added to: `.secrets.push(`, `["secrets"][0] =`, `for (spec.secrets of`. */
+const ADDED_TO = /(?:\.\s*secrets\b|\[\s*["'`]secrets["'`]\s*\])\s*(?:\[[^\]\n]*\]\s*=(?!=)|\+=|\??\.\s*(?:push|unshift|splice)\b|of\b)/;
+/** The one narrowing: a constant that is a number is no list and no name, and cannot be given another value. */
+const NUMBER_CONSTANT = /\bconst secrets = \d+(?=;)/g;
+
+/** Whether this file may give a spec a secret that is not one of the plain strings read off the text. */
+export function maySetSecrets(source: string, file: string): boolean {
+  const code = bare(source, file).replace(PLAIN_SECRETS, "");
+  return OTHER_SECRETS.test(code.replace(NUMBER_CONSTANT, "const n = 0")) || ADDED_TO.test(code);
+}
 
 /** Those of `names` that the environment has a value under. */
 export const inEnvironment = (names: readonly string[]): string[] => names.filter((name) => process.env[name] !== undefined);
@@ -236,7 +238,7 @@ async function load(project: Project): Promise<{ code: ProjectCode; beyond: stri
   const files = [...inProject, ...outsideOf(inProject)];
   // The plain lists of every one of them: a list can be in a helper beside assets/ and lib/, or in a JSON file.
   const named = files.flatMap((f) => staticSecrets(readFileSync(f, "utf8")));
-  const odd = files.find((f) => OTHER_SECRETS.test(codeOnly(bare(f).replace(PLAIN_SECRETS, ""))));
+  const odd = files.find((f) => maySetSecrets(readFileSync(f, "utf8"), f));
   const indirect = odd !== undefined;
   const settings = settingsSecrets(project.root);
   const early = [...dotenvNames(project), ...settings, ...named, ...(indirect ? inEnvironment(spelledIn(files)) : [])];
