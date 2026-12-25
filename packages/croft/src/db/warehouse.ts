@@ -562,7 +562,10 @@ export class DuckWarehouse implements Warehouse {
         // What an interrupted statement says (a step's QUERY_FAILED) is the stop's doing. What became of the lake or of
         // a commit is still said as it is.
         const code = e instanceof CroftError ? e.code : null;
-        reject(interrupted && code !== "LAKE_LEASE_LOST" && code !== "LAKE_COMMIT_UNCERTAIN" ? waitAborted(signal) : e);
+        if (!interrupted || code === "LAKE_LEASE_LOST" || code === "LAKE_COMMIT_UNCERTAIN") return reject(e);
+        const stop = waitAborted(signal);
+        if (e !== stop) stop.cause ??= e;
+        reject(stop);
       });
     });
   }

@@ -8,8 +8,9 @@
 //      access key id or the secret key, and duckdb_databases() cannot be queried (acceptance 6).
 //
 // The faults of a, b, e and f each have a project, a shop route and a lake (a database and a bucket folder in the rig) of their own, and kill only
-// their own croft processes, so the ones of a lake kind run side by side (test.concurrent, adjacent in their describe; D203). c restarts the rig's Postgres
-// and ends its connections, which every other test of that rig would feel, so it runs on its own, after them.
+// their own croft processes, so they run side by side (test.concurrent, D203), five at a time: more projects at once than that are more than a small
+// runner keeps up with. c restarts the rig's Postgres and ends its connections, which every other test of that rig would feel, so it runs on its own,
+// after them.
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { DuckDBInstance } from "@duckdb/node-api";
 import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
@@ -86,13 +87,18 @@ async function view(p: Project): Promise<{ rows: number; recorded: number; writt
   return { rows, recorded: a!.n, written: w!.n, cursor: a!.c };
 }
 
+/** Bun runs concurrent tests that follow each other together, across describe blocks too, up to one with a hook: each block of five has one. */
+const endsItsGroup = () => afterAll(() => {});
+
 for (const kind of ["local", "postgres"] as const) {
-  maybe(`journey 37 (${kind} lake): faults`, () => {
+  maybe(`journey 37 (${kind} lake): faults of a run, a delete and a rebuild`, () => {
+    endsItsGroup();
     for (const [fault, after] of [["after_stage", false], ["before_commit", false], ["after_commit_before_sqlite", true]] as const) {
       test.concurrent(`a. kill -9 at ${fault}: the lake is as it was before the step${after ? " ended" : ""} or as it is after it, and the next run converges`, async () => {
         const { p, state } = await shop(kind, [1, 2, 3].map(order));
         state.orders.push(order(4), order(5));
-        const killed = await run(p, ["run", "orders", "--follow", "30s"], { CROFT_FAULT: fault });
+        // Long enough that a slow runner does not hand back the run still going (exit 6) before it has been killed.
+        const killed = await run(p, ["run", "orders", "--follow", "240s"], { CROFT_FAULT: fault });
         expect(killed.code, show(killed)).toBe(1);
         expect(killed.json.data.status).toBe("crashed");
         // Whatever the lake holds is whole: the rows, what croft recorded of them and the sum of what it wrote agree.
@@ -148,7 +154,10 @@ for (const kind of ["local", "postgres"] as const) {
       expect(await view(p)).toMatchObject({ rows: 4, recorded: 4 }); // refetched whole
       expect(readdirSync(join(p.stateDir, "trash", "orders")).filter((f) => f.endsWith(".duckdb")).length).toBe(2);
     }, 300_000);
+  });
 
+  maybe(`journey 37 (${kind} lake): faults of a rename`, () => {
+    endsItsGroup();
     for (const point of ["rename_before_commit", "rename_after_commit", "rename_after_state", "rename_after_earlier", "rename_after_trash"]) {
       test.concurrent(`f. kill -9 at ${point} of a rename: nothing is lost, and the same rename finishes it`, async () => {
         const { p } = await shop(kind, [1, 2, 3].map(order));
@@ -166,7 +175,7 @@ for (const kind of ["local", "postgres"] as const) {
         expect(recorded).toContain("sales"); // (totals is still recorded: its file was removed, its table is not croft's to drop)
         expect(recorded).not.toContain("orders");
         expect(existsSync(join(p.stateDir, "lake-write.lock"))).toBe(false);
-      }, 180_000);
+      }, 300_000);
     }
   });
 }
