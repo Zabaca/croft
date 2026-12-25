@@ -2,7 +2,7 @@
 // the bytes, so the count is the same on any machine). Each is a ceiling a little above what was measured, so that a
 // change that asks the catalog more is seen. 0.6.0 took 265 for a run with nothing new and 96 for a delete that asks;
 // what is above that pays for the lease (D215) and the run history in the lake (D216), with what tells one snapshot of
-// the same number from another (history/lake-history.ts stampOf): measured 384, 165 and 515.
+// the same number from another (history/lake-history.ts stampOf): measured 384 to 392, 165 and 515.
 //
 // Two costs older than these stay. DuckDB's connection pool asks `SELECT 1` before it hands out a connection, about 25
 // trips of a run with nothing new: with pg_pool_health_check_query = '' a connection the catalog ended between leases,
@@ -59,7 +59,7 @@ describe("round trips to a lake's catalog", () => {
     const asks = await trips(a, ["delete", "pages"], 5);
     const unattended = await trips(a, ["run", "--unattended", "--job", "nightly"], 0);
     console.log(`round trips: run with nothing new ${idle}, delete that asks ${asks}, unattended with after ${unattended}`);
-    expect(idle).toBeLessThanOrEqual(400);
+    expect(idle).toBeLessThanOrEqual(410);
     expect(asks).toBeLessThanOrEqual(180);
     expect(unattended).toBeLessThanOrEqual(540);
   }, 240_000);

@@ -564,7 +564,7 @@ export class DuckWarehouse implements Warehouse {
         const code = e instanceof CroftError ? e.code : null;
         if (!interrupted || code === "LAKE_LEASE_LOST" || code === "LAKE_COMMIT_UNCERTAIN") return reject(e);
         const stop = waitAborted(signal);
-        stop.cause ??= e;
+        if (e !== stop) stop.cause ??= e;
         reject(stop);
       });
     });
