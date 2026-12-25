@@ -1,6 +1,6 @@
 # A lake is a warehouse with one writing machine
 
-Status: accepted. Decided 2026-11-02 (D138, D141, D143, D144; `21bf35b`, with review fixes in `c08b6b3` and `5dc0530`). Recorded after the fact, 2026-12-13.
+Status: accepted. Decided 2026-11-02 (D138, D141, D143, D144; `21bf35b`, with review fixes in `c08b6b3` and `5dc0530`). Recorded after the fact, 2026-12-13. From 0.7.0 several machines may write a Postgres lake, taking turns by a lease (0011).
 
 A `lake` block in `croft.json` makes the warehouse a DuckLake (a Postgres catalog and a bucket folder) instead of the file, and every command behaves the same on either: `main`, `_croft` and each asset's table resolve in it. A command opens one in-memory DuckDB instance, attaches the lake before the configuration lock (DuckDB cannot attach after it), and never re-attaches. Credentials are named secrets created before the lock, never in an `ATTACH` text, a log, `--json` or an error, with a separate read-only login and key for readers (D141). `croft serve` reads a lake with its own engine on the last committed snapshot: no lock, no stepping aside, never delayed by a run (D143).
 

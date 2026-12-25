@@ -6,6 +6,9 @@ with a pause. This is what is left when that did not help: the catalog or the st
 again at once. details.database names the lake; the message holds DuckDB's first line, with every password and key
 taken out.
 
+A store that answers with an error instead (503 in an outage, 301 or 400 for a wrong lake.bucket.region) is not told
+apart yet: the command ends with INTERNAL_ERROR or QUERY_FAILED, whose message holds the store's status.
+
 The lake is consistent. A write step either committed completely or not at all: if a commit may have landed when the
 connection dropped, croft checked for it by a tag the commit carries before it ran the step again, and it never runs a
 step again after its commit landed. If that check could not be made either, the code is LAKE_COMMIT_UNCERTAIN.

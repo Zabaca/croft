@@ -155,7 +155,9 @@ The lake keeps 90 days of history and always the last 20 runs of each job; the m
 A job may say how long it can go without a good run, with `"jobs": {"nightly": {"overdueAfterHours": 26}}` in
 croft.json (`croft docs JOB_OVERDUE`).
 
-What stays on its machine: the whole logs, the scheduler's approvals and state, and the trash. A run made before this
+What stays on its machine: the whole logs, the scheduler's approvals and state, and the trash. The trash holds croft's
+undo copies, and they stay on the machine that made them: `croft restore` is run there, and a machine that is lost or
+wiped takes its copies with it (the lake's snapshots are the second way back, croft docs trash). A run made before this
 croft stays on the machine that ran it, so `croft status` shows a write no history has as `2 h ago, elsewhere`, with no
 run id.
 
@@ -192,9 +194,12 @@ naming the holder; a writer that was killed is reclaimed by the next.
 Between machines, a lake with a Postgres catalog has a **lease**: a row of the table `public.croft_lease` in the
 catalog's database, which croft makes with the writer's login (and grants SELECT on to the lake block's reader login,
 so that `pg_dump` and `croft backup` keep working; grant any other login that dumps the catalog yourself). A writer
-that may not create in `public` (Postgres 15 and later) is refused once, with the statement the database's owner runs. A run takes it before it reads what is built and holds it to its end, so two machines
-never run the project's pipeline at once and never ask an API for the same page twice; `delete`, `restore`, `rename` and
-`maintain` hold it while they change the lake. The processes of one machine that share a state folder share one lease.
+that may not create in `public` (Postgres 15 and later) is refused, with the statements that whoever runs the Postgres
+runs once: `GRANT CREATE ON SCHEMA public`, which DuckLake's own tables there need too, and default privileges so that
+the reader reads what the writer makes. A run takes it before it reads what is built and holds it to its end, so two
+machines never run the project's pipeline at once and never ask an API for the same page twice; `delete`, `restore`,
+`rename` and `maintain` hold it while they change the lake. The processes of one machine that share a state folder
+share one lease.
 
 - **What you see.** A command that has to wait says who holds the lake, on which host and since when. A run by hand
   waits as long as it waits for the file (off a terminal 90 s, on one 10 minutes), a scheduled or unattended run 30
