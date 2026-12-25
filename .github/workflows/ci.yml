@@ -4,7 +4,9 @@ on:
     branches: [main]
     # Not the release tag (croft-v*): its commit was tested by the push to main, and publish-npm.yml refuses a release unless that run passed (D196).
     tags: ["phase-*"]
+  # ready_for_review: a draft runs the suite's shards alone, so marking it ready has to start the rest (D223).
   pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
   # The daily run is a push to main's run with the change detector always saying yes (DESIGN.md D191, D206). It is on main's ref, so the
   # concurrency group names the event as well: a push to main must not cancel it, nor it a push.
   schedule:
@@ -13,6 +15,14 @@ on:
 concurrency:
   group: ci-${{ github.event_name }}-${{ github.ref }}
   cancel-in-progress: true
+# At most 8 machines at a time for one run (DESIGN.md D223): GitHub gives the whole organization 20 at once, over all its repositories, and
+# everyone else's short jobs wait behind croft's. Every job still runs and every one still gates. `max-parallel` and `needs` make four lines:
+#   - the suite's shards, the typecheck in the first: 4 at a time (7 on a draft, which runs nothing else);
+#   - the bookkeeping as a log: 2;
+#   - the journeys on a local lake: 1 at a time;
+#   - one job at a time: the smokes, what Bun versions change, two machines, Alpine, Windows, the site.
+# The journeys on a Postgres lake (5) start when the first and the fourth line are done. A job that needs another one for its place in line
+# says `!cancelled()`, so that it runs when that one failed. tests/workflows.test.ts counts the machines.
 jobs:
   # Whether croft itself needs testing. A push or pull request that touches only the website, the infrastructure
   # (zbc), the repository README or docs/ skips the suite and the smokes: croft's tests read none of those, and the
@@ -60,6 +70,7 @@ jobs:
     timeout-minutes: 45
     strategy:
       fail-fast: false
+      max-parallel: ${{ github.event.pull_request.draft && 7 || 4 }}
       matrix:
         os: [ubuntu-24.04]
         bun: ["1.3.14"]
@@ -132,11 +143,12 @@ jobs:
   smoke:
     name: ${{ matrix.os }} · bun ${{ matrix.bun }} · smoke
     needs: changes
-    if: needs.changes.outputs.croft == 'true'
+    if: needs.changes.outputs.croft == 'true' && !github.event.pull_request.draft
     runs-on: ${{ matrix.os }}
     timeout-minutes: 15
     strategy:
       fail-fast: false
+      max-parallel: 1
       matrix:
         include:
           - os: ubuntu-24.04
@@ -173,8 +185,8 @@ jobs:
   # says an asset loads and how it resolves a name (the source hash, D218; D219). The smoke of `latest` runs none of them. A job of its own, so the suite takes no longer.
   test-bun:
     name: ubuntu-24.04 · bun 1.4.5 · what Bun versions change
-    needs: changes
-    if: needs.changes.outputs.croft == 'true'
+    needs: [changes, smoke]
+    if: ${{ !cancelled() && needs.changes.outputs.croft == 'true' && !github.event.pull_request.draft }}
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     steps:
@@ -223,7 +235,7 @@ jobs:
   test-log:
     name: ubuntu-24.04 · bun 1.3.14 · bookkeeping as a log · shard ${{ matrix.shard }}/2
     needs: changes
-    if: needs.changes.outputs.croft == 'true'
+    if: needs.changes.outputs.croft == 'true' && !github.event.pull_request.draft
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     strategy:
@@ -302,11 +314,12 @@ jobs:
   test-lake-local:
     name: ubuntu-24.04 · bun 1.3.14 · journeys on a local lake · shard ${{ matrix.shard }}/4
     needs: changes
-    if: needs.changes.outputs.croft == 'true'
+    if: needs.changes.outputs.croft == 'true' && !github.event.pull_request.draft
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     strategy:
       fail-fast: false
+      max-parallel: 1
       matrix:
         shard: [1, 2, 3, 4]
     steps:
@@ -365,8 +378,8 @@ jobs:
 
   test-lake-postgres:
     name: ubuntu-24.04 · bun 1.3.14 · journeys on a Postgres lake · shard ${{ matrix.shard }}/5
-    needs: changes
-    if: needs.changes.outputs.croft == 'true'
+    needs: [changes, test, site]
+    if: ${{ !cancelled() && needs.changes.outputs.croft == 'true' && !github.event.pull_request.draft }}
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     strategy:
@@ -453,8 +466,8 @@ jobs:
   # runner's Docker, beside one Postgres, one test bucket and a fake paid API that the test starts on the runner.
   test-two-machines:
     name: ubuntu-24.04 · bun 1.3.14 · two machines, one lake
-    needs: changes
-    if: needs.changes.outputs.croft == 'true'
+    needs: [changes, test-bun]
+    if: ${{ !cancelled() && needs.changes.outputs.croft == 'true' && !github.event.pull_request.draft }}
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     steps:
@@ -504,8 +517,8 @@ jobs:
 
   alpine:
     name: alpine smoke
-    needs: changes
-    if: needs.changes.outputs.croft == 'true'
+    needs: [changes, test-two-machines]
+    if: ${{ !cancelled() && needs.changes.outputs.croft == 'true' && !github.event.pull_request.draft }}
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     container: oven/bun:1.3.14-alpine
@@ -527,8 +540,8 @@ jobs:
   # Smoke: native Windows is unsupported in v1 (DESIGN.md §2); croft must say so clearly, not crash.
   windows:
     name: windows smoke
-    needs: changes
-    if: needs.changes.outputs.croft == 'true'
+    needs: [changes, alpine]
+    if: ${{ !cancelled() && needs.changes.outputs.croft == 'true' && !github.event.pull_request.draft }}
     runs-on: windows-2025
     timeout-minutes: 15
     steps:
@@ -548,6 +561,9 @@ jobs:
   # and the hand-written pages to the commands croft has. A failed build here is a docs page croft can no longer back.
   site:
     name: site
+    # The last of the one-at-a-time line; it runs when croft's jobs before it were skipped.
+    needs: windows
+    if: ${{ !cancelled() && !github.event.pull_request.draft }}
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     steps:

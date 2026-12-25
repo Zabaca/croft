@@ -179,11 +179,72 @@ describe("which workflows can publish", () => {
     expect(run).toMatch(/\n\s*bun test --timeout 60000 \$files\s*$/);
   });
 
+  // DESIGN.md D223. GitHub runs 20 jobs at once for the whole organization, so a run holds its share: two jobs can run at the same time unless
+  // one `needs` the other, and a matrix runs at most `max-parallel` of its jobs.
+  const draftOnly = /^\$\{\{ github\.event\.pull_request\.draft && (\d+) \|\| (\d+) \}\}$/;
+  const skippedOnDraft = (job: any) => String(job.if ?? "").includes("!github.event.pull_request.draft");
+  const needsOf = (job: any): string[] => [job.needs ?? []].flat();
+  const machines = (jobs: Record<string, any>, draft: boolean): number => {
+    const names = Object.keys(jobs).filter((n) => !draft || !skippedOnDraft(jobs[n]));
+    const before = (name: string): Set<string> => new Set(needsOf(jobs[name]).flatMap((n) => [n, ...before(n)]));
+    const width = (name: string): number => {
+      const { matrix, "max-parallel": max } = jobs[name].strategy ?? {};
+      const { include, ...dims } = matrix ?? {};
+      const size: number = include?.length ?? Object.values<unknown[]>(dims).reduce((n, values) => n * values.length, 1);
+      if (max === undefined) return size;
+      const byDraft = typeof max === "string" ? draftOnly.exec(max) : null;
+      if (typeof max === "string" && !byDraft) throw new Error(`cannot read max-parallel of ${name}: ${max}`);
+      return Math.min(size, byDraft ? Number(byDraft[draft ? 1 : 2]) : max);
+    };
+    // The widest set of jobs in which none waits for another.
+    let widest = 0;
+    const pick = (from: number, chosen: string[], sum: number) => {
+      widest = Math.max(widest, sum);
+      for (let i = from; i < names.length; i++) {
+        const name = names[i]!;
+        if (chosen.every((c) => !before(c).has(name) && !before(name).has(c))) pick(i + 1, [...chosen, name], sum + width(name));
+      }
+    };
+    pick(0, [], 0);
+    return widest;
+  };
+
+  test("a run takes at most 8 machines at a time, a draft's too (D223)", () => {
+    const { doc } = load("ci.yml");
+    expect(machines(doc.jobs, false)).toBe(8);
+    expect(machines(doc.jobs, true)).toBe(7);
+    // The shards, with the typecheck, wait for nothing but the change detector: they are the first to report.
+    expect(needsOf(doc.jobs.test)).toEqual(["changes"]);
+  });
+
+  test("every job still gates: one that waits its turn behind another runs when that one failed, and is skipped only as the rest are (D223)", () => {
+    const { doc } = load("ci.yml");
+    for (const [name, job] of Object.entries<any>(doc.jobs)) {
+      if (needsOf(job).every((n) => n === "changes")) continue;
+      expect(job.if, `${name} waits for ${needsOf(job)}`).toContain("!cancelled() && ");
+    }
+    for (const [name, job] of Object.entries<any>(doc.jobs)) {
+      if (name === "changes" || name === "site") continue;
+      expect(job.if, name).toContain("needs.changes.outputs.croft == 'true'");
+      expect(needsOf(job), name).toContain("changes");
+    }
+  });
+
+  test("a draft pull request runs the shards with the typecheck and no more; marking it ready starts a run of all of it (D223)", () => {
+    const { doc } = load("ci.yml");
+    expect(doc.on.pull_request.types).toEqual(["opened", "synchronize", "reopened", "ready_for_review"]);
+    for (const [name, job] of Object.entries<any>(doc.jobs)) {
+      if (name === "changes" || name === "test") expect(String(job.if ?? ""), name).not.toContain("draft");
+      // `!github.event.pull_request.draft` is true on a push, a manual run and the daily run, which have no pull request.
+      else expect(job.if, name).toMatch(/&& !github\.event\.pull_request\.draft( \}\})?$/);
+    }
+  });
+
   test("the journeys run on a lake of each kind in jobs of their own, beside the others, each with its own timeout (DESIGN.md D146)", () => {
     const { doc } = load("ci.yml");
     for (const [job, kind] of [["test-lake-local", "local"], ["test-lake-postgres", "postgres"]] as const) {
       const j = doc.jobs[job];
-      expect(j.needs, job).toBe("changes");
+      expect(needsOf(j), job).toContain("changes");
       expect(typeof j["timeout-minutes"], job).toBe("number");
       const text = JSON.stringify(j);
       expect(text, job).toContain(`"CROFT_E2E_LAKE":"${kind}"`);
@@ -333,7 +394,7 @@ describe("which workflows can publish", () => {
       }
     });
 
-    test("it waits long enough for main's push run, which takes about 25 minutes", () => {
+    test("it waits long enough for main's push run, which takes about 40 minutes", () => {
       expect(LIMIT_SECONDS).toBeGreaterThanOrEqual(40 * 60);
       expect(load("publish-npm.yml").doc.jobs.pack["timeout-minutes"], "the job outlasts the wait").toBeGreaterThan(LIMIT_SECONDS / 60 + 5);
     });
