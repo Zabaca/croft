@@ -113,7 +113,8 @@ function probeFailure(e: unknown, secrets: readonly string[], folder: string, ca
       retryable: true, details: { duckdb: raw, store: true },
     });
   }
-  const refused = REFUSED.test(raw);
+  // An expired session token is a 400, which only the lines under the first tell from a mistaken address.
+  const refused = REFUSED.test(raw) || file?.code === "LAKE_STORE_REFUSED";
   return new CroftError("LAKE_ATTACH_FAILED", {
     message: `croft could not read the lake's bucket (${folder}): ${raw}`,
     hint: refused

@@ -164,7 +164,7 @@ export const MAINTENANCE_RETRY = "a pass is due again an hour after one that fai
 /** The causes a failed pass is reported as, in place of LAKE_MAINTENANCE_FAILED: waiting does not mend them, and of a file that is
  *  gone it cannot be said that nothing was lost. */
 const CAUSES = {
-  LAKE_FILE_MISSING: "what the file held cannot be read without it, and waiting does not bring it back: croft backup names every file that is missing or cut short; put each back from the lake-data/ of an earlier backup or the bucket's versions (croft docs LAKE_FILE_MISSING)",
+  LAKE_FILE_MISSING: "check with croft doctor that the store answers as it should. If it does, what the file held cannot be read without it, and waiting does not bring it back: croft backup names every file that is missing or cut short; put each back from the lake-data/ of an earlier backup or the bucket's versions (croft docs LAKE_FILE_MISSING)",
   LAKE_STORE_REFUSED: "ask the user to check the writer's bucket key: a pass lists, reads, writes and deletes in the lake's folder, and fails until the store allows it (croft docs LAKE_STORE_REFUSED)",
 } as const;
 

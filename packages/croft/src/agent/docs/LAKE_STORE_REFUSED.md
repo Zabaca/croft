@@ -1,10 +1,10 @@
 # LAKE_STORE_REFUSED: the lake's store refused to let croft at a file
 
-The catalog answered and the store said no (HTTP 401 or 403) to reading, listing, writing or deleting in the lake's
-folder, or, for a local lake, the user croft runs as may not open a file of its data folder. details.path is what was
-asked for and details.status the store's answer. A command that writes uses the writer's bucket key, one that only
-reads uses the read-only key. croft changed nothing in the step that met it, and trying again will not change the
-answer.
+The catalog answered and the store said no to reading, listing, writing or deleting in the lake's folder (HTTP 401 or
+403, or 400 for a session token past its time), or, for a local lake, the user croft runs as may not open a file of its
+data folder. details.path is what was asked for and details.status the store's answer. A command that writes uses the
+writer's bucket key, one that only reads uses the read-only key. croft changed nothing in the step that met it, and
+trying again will not change the answer.
 
 The usual causes: a key that expired or was revoked or replaced (the secrets still hold the old one), a key or bucket
 policy that lost a right, and a machine whose clock is more than a few minutes off.

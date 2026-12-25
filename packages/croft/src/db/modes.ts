@@ -161,6 +161,13 @@ export function scrub(text: string, secrets: readonly string[]): string {
 /** `s3://<bucket>/` of a lake folder's `s3://<bucket>/<folder>/`. */
 const bucketRoot = (path: string): string => `${/^[a-z][a-z0-9+.-]*:\/\/[^/]+/i.exec(path)![0]}/`;
 
+/** Where the files of a mode's lake are, for a mode that has one. */
+export function lakeFolder(mode: ModeSpec | undefined): string | undefined {
+  if (mode?.kind === "lake" || mode?.kind === "lake-readers") return mode.lake.data.path;
+  if (mode?.kind === "lake-local" || mode?.kind === "lake-local-readers") return mode.lake.dataPath;
+  return undefined;
+}
+
 /** The remote (and, for the test lake, local) folder a lake's SQL may reach once locked. */
 export function modeDirectories(mode: ModeSpec | undefined): string[] {
   if (!mode) return [];

@@ -11,7 +11,7 @@
 // given is 404 NoSuchBucket. Objects are files under <root>/<bucket>/, and no object is held in memory: a GET is sent
 // from the file, an upload's parts wait in files under <root>/.uploads/. The store ends when the process that started
 // it is gone.
-import { closeSync, existsSync, mkdirSync, openSync, readdirSync, readSync, rmSync, statSync, writeSync } from "node:fs";
+import { closeSync, existsSync, mkdirSync, openSync, readSync, readdirSync, renameSync, rmSync, statSync, writeSync } from "node:fs";
 import { dirname, join, relative } from "node:path";
 import { createHash, randomUUID } from "node:crypto";
 
@@ -51,21 +51,31 @@ function remember(file: string, tag: string): Response {
   return new Response("", { status: 200, headers: { etag: tag } });
 }
 
-/** A request's body written to `file` as it arrives; its MD5. */
-async function receive(req: Request, file: string): Promise<Buffer> {
-  mkdirSync(dirname(file), { recursive: true });
+/** A request's body written beside as it arrives, and put at `file` only once it is all there: an upload cut off leaves
+ *  what was there, as on S3. Its MD5, or null for one cut off. */
+async function receive(req: Request, file: string): Promise<Buffer | null> {
+  const arriving = join(root, ".uploads", `arriving-${randomUUID()}`);
+  mkdirSync(dirname(arriving), { recursive: true });
   const hash = createHash("md5");
-  const fd = openSync(file, "w");
+  let received = 0;
+  const fd = openSync(arriving, "w");
   try {
     if (req.body) for await (const chunk of req.body) {
       hash.update(chunk);
+      received += chunk.byteLength;
       for (let at = 0; at < chunk.byteLength;) at += writeSync(fd, chunk, at);
     }
+    // A body that ends early ends like any other: its length tells.
+    if (received < Number(req.headers.get("content-length") ?? 0)) return null;
+    mkdirSync(dirname(file), { recursive: true });
+    renameSync(arriving, file);
+    return hash.digest();
   } finally {
     closeSync(fd);
+    rmSync(arriving, { force: true });
   }
-  return hash.digest();
 }
+const cutOff = () => err(400, "IncompleteBody", "The request body ended early.");
 
 /** One file of the parts, in their order. */
 function assemble(parts: readonly string[], file: string): void {
@@ -102,8 +112,9 @@ setInterval(() => {
 // store is on 127.0.0.1 and a child of the test): the next N requests that delete objects (a bulk delete or a single one) answer
 // `status` and delete nothing, as R2 answered HTTP 500 to bulk deletes on a real lake. Counts say how many deletes were asked for
 // and how many objects went. POST /__control?denyLists=1 makes every listing 403 AccessDenied, as to a key that may read and write but
-// not list, until denyLists=0; denyReads=1 does the same to every read of an object, as to a key whose right to read was taken away.
-const faults = { failDeletes: 0, status: 500, denyLists: 0, denyReads: 0 };
+// not list, until denyLists=0; denyReads=1 does the same to every read of an object, as to a key whose right to read was taken away,
+// and expired=1 answers every request as S3 answers a session token past its time, 400 ExpiredToken.
+const faults = { failDeletes: 0, status: 500, denyLists: 0, denyReads: 0, expired: 0 };
 const counts = { deleteRequests: 0, failedDeletes: 0, objectsDeleted: 0 };
 
 function listFiles(dir: string): string[] {
@@ -133,6 +144,7 @@ const server = Bun.serve({
         faults.status = Number(url.searchParams.get("status") ?? faults.status);
         faults.denyLists = Number(url.searchParams.get("denyLists") ?? faults.denyLists);
         faults.denyReads = Number(url.searchParams.get("denyReads") ?? faults.denyReads);
+        faults.expired = Number(url.searchParams.get("expired") ?? faults.expired);
       }
       return new Response(JSON.stringify({ ...faults, ...counts }), { headers: { "content-type": "application/json" } });
     }
@@ -149,6 +161,7 @@ const server = Bun.serve({
     if (!credential || !keys.has(credential)) {
       return err(403, "InvalidAccessKeyId", "The AWS Access Key Id you provided does not exist in our records.", `<AWSAccessKeyId>${esc(credential ?? "")}</AWSAccessKeyId>`);
     }
+    if (faults.expired) return m === "HEAD" ? new Response(null, { status: 400 }) : err(400, "ExpiredToken", "The provided token has expired.");
     const writes = m === "PUT" || m === "DELETE" || (m === "POST");
     if (writes && keys.get(credential) === "ro") {
       return err(403, "AccessDenied", "Access Denied", `<AWSAccessKeyId>${esc(credential)}</AWSAccessKeyId>`);
@@ -209,6 +222,7 @@ const server = Bun.serve({
       const n = Number(url.searchParams.get("partNumber"));
       const part = join(root, ".uploads", id, String(n));
       const md5 = await receive(req, part);
+      if (!md5) return cutOff();
       parts.set(n, { file: part, md5 });
       return new Response("", { status: 200, headers: { etag: `"${md5.toString("hex")}"` } });
     }
@@ -225,7 +239,10 @@ const server = Bun.serve({
       remember(file, tag);
       return xml(200, `<CompleteMultipartUploadResult><Bucket>${bucket}</Bucket><Key>${esc(key)}</Key><ETag>${tag}</ETag></CompleteMultipartUploadResult>`);
     }
-    if (m === "PUT") return remember(file, `"${(await receive(req, file)).toString("hex")}"`);
+    if (m === "PUT") {
+      const md5 = await receive(req, file);
+      return md5 ? remember(file, `"${md5.toString("hex")}"`) : cutOff();
+    }
     if (m === "DELETE") {
       counts.objectsDeleted++;
       rmSync(file, { force: true });
@@ -245,7 +262,8 @@ const server = Bun.serve({
         const to = range[2] ? Math.min(Number(range[2]), st.size - 1) : st.size - 1;
         return new Response(Bun.file(file).slice(from, to + 1), { status: 206, headers: { ...headers, "content-range": `bytes ${from}-${to}/${st.size}` } });
       }
-      return new Response(Bun.file(file), { status: 200, headers });
+      // Bun answers an empty file with 204, and S3 an empty object with 200.
+      return new Response(st.size ? Bun.file(file) : "", { status: 200, headers });
     }
     return err(405, "MethodNotAllowed", "method not allowed");
   },

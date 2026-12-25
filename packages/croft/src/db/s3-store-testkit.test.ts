@@ -1,7 +1,8 @@
 // The test store itself (s3-store-testkit.ts): what it sends is what it was given, its ETag follows the content, and it
 // does not outlive the process that started it.
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import { connect } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { until } from "../run/testkit.ts";
@@ -47,6 +48,24 @@ describe("the test store", () => {
     writeFileSync(join(s3.root, "b", "o"), "98");
     expect(await tagOf("o")).not.toBe(again);
     expect(await (await call("o")).text()).toBe("98");
+  });
+
+  test("an empty object is answered 200, and an upload cut off keeps the object that was there", async () => {
+    await call("empty", { method: "PUT", body: "" });
+    const got = await call("empty");
+    expect([got.status, await got.text()]).toEqual([200, ""]);
+
+    await call("kept", { method: "PUT", body: "x".repeat(100) });
+    const [host, port] = s3.endpoint.split(":");
+    await new Promise<void>((done, failed) => {
+      const socket = connect(Number(port), host!, () => {
+        socket.end(`PUT /b/kept HTTP/1.1\r\nHost: x\r\nAuthorization: AWS4-HMAC-SHA256 Credential=K/x\r\nContent-Length: 1000\r\n\r\n${"y".repeat(10)}`);
+      });
+      socket.on("error", failed).on("close", () => done()).resume();
+    });
+    // Nothing answers the one who left: wait for what the store received to be cleared away.
+    await until(() => !readdirSync(join(s3.root, ".uploads")).some((f) => f.startsWith("arriving-")));
+    expect(await (await call("kept")).text()).toBe("x".repeat(100));
   });
 
   test("a multipart upload is its parts in order", async () => {
