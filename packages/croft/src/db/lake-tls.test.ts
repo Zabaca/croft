@@ -4,8 +4,7 @@
 // a refusal is a stable error that names the setting and is never retried; that the CA file stays out of SQL's reach; and the project
 // path (croft.json, $SSL_CERT_FILE, croft doctor). Nothing here reaches a network.
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { lakeProject } from "../cli/commands/lake-project-testkit.ts";
 import { cleanup as cleanupProjects, cli } from "../cli/commands/inspect-testkit.ts";
@@ -18,6 +17,7 @@ import { lakeRigReady, type LakeRig, READER_LOGIN, rigConnection, startLakeRig }
 import { readListening, startPostgres, type TestPostgres } from "./mode-testkit.ts";
 import { certsReady, makeCerts, type TestCerts } from "./tls-testkit.ts";
 import { closeAllWarehouses, openWarehouse } from "./warehouse.ts";
+import { testDir } from "../core/temp-testkit.ts";
 
 const ready = lakeRigReady();
 const certs = ready.ready ? certsReady() : { ready: false, skipReason: ready.skipReason };
@@ -48,7 +48,7 @@ type Catalog = { host?: string; sslMode?: CatalogSslMode; sslRootCert?: string }
 /** A warehouse on a new lake of the TLS Postgres, attached with `catalog`'s TLS; `port` points it at the other Postgres instead. */
 async function attach(catalog: Catalog, o: { port?: number; access?: "write" | "read" } = {}) {
   const lake = await rig.lake();
-  const root = mkdtempSync(join(tmpdir(), "croft-laketls-"));
+  const root = testDir("laketls");
   made.push(root);
   const stateDir = join(root, ".croft");
   mkdirSync(stateDir, { recursive: true });
@@ -139,7 +139,7 @@ describe("the catalog connection's TLS, in the warehouse", () => {
   /** `attach`, in a child process that was started with `env`; the server's view of the writer's connection while the child holds it. */
   async function inChild(catalog: Catalog, env: Record<string, string>): Promise<string> {
     const lake = await rig.lake();
-    const root = mkdtempSync(join(tmpdir(), "croft-laketls-"));
+    const root = testDir("laketls");
     made.push(root);
     const args = { root, extensionDir: ready.dir, pg: { host: rig.pg.host, port: rig.pg.port }, s3Endpoint: rig.s3.endpoint, lake, catalog };
     const child = Bun.spawn([process.execPath, join(import.meta.dir, "tls-child-testkit.ts"), JSON.stringify(args)], {
@@ -181,7 +181,7 @@ describe("the catalog's TLS, in the backup's pg_dump", () => {
   /** pg_dump of a new lake's catalog as the read-only login, with `catalog`'s TLS and the user's `env`; resolves to the dump file or rejects with the error. */
   async function dump(catalog: Catalog, o: { port?: number; env?: Record<string, string> } = {}) {
     const lake = await rig.lake();
-    const dir = mkdtempSync(join(tmpdir(), "croft-dumptls-"));
+    const dir = testDir("dumptls");
     made.push(dir);
     const to = join(dir, "catalog.dump");
     const spec = { host: catalog.host ?? "127.0.0.1", port: o.port ?? rig.pg.port, database: lake.db, user: READER_LOGIN.user, password: READER_LOGIN.password,

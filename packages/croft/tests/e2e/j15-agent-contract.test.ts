@@ -60,7 +60,7 @@ describe("the agent contract", () => {
     expect(body).toContain("`croft schedule on|off|pause`");
     expect(body).toContain("- `croft serve` runs until stopped: ask the user to start it in their own terminal");
     expect(body).toContain('set "readCopy": true in croft.json and open warehouse.read.duckdb');
-    const home = tempDir("croft-home-");
+    const home = tempDir("home");
     const schedule = await p.json(["schedule", "status"], { env: { HOME: home, CROFT_HOME: join(home, ".croft") } });
     expect(schedule.code, show(schedule)).toBe(0);
     expect(schedule.json.data.scheduling).toMatchObject({ state: "off" });

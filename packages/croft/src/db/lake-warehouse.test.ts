@@ -4,8 +4,7 @@
 // commit whose outcome is not known, and credentials that never leave in an error.
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { DuckDBInstance } from "@duckdb/node-api";
-import { mkdirSync, mkdtempSync, rmSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { mkdirSync, rmSync } from "node:fs";
 import { join } from "node:path";
 import { CroftError } from "../core/errors.ts";
 import type { Sql } from "../core/types.ts";
@@ -19,6 +18,7 @@ import { bookkeepingOf } from "./bookkeeping.ts";
 import { columnNames } from "./bookkeeping-testkit.ts";
 import { ensureState, lakeStamp, LOG_FORMAT_VERSION } from "./state.ts";
 import { closeAllWarehouses, type DuckWarehouse, openWarehouse } from "./warehouse.ts";
+import { testDir } from "../core/temp-testkit.ts";
 
 const ready = lakeRigReady();
 if (!ready.ready) console.warn(`[lake-warehouse.test] SKIPPING the lake warehouse tests: ${ready.skipReason}`);
@@ -40,7 +40,7 @@ interface Rig { w: DuckWarehouse; r: DuckWarehouse; root: string; stateDir: stri
 /** A writing warehouse and a read-only one on a new lake, in a new project folder. */
 async function fresh(o: { afterLakeCommit?: () => void | Promise<void>; beforeLakeCommit?: (a: { attempt: number; tag: string }) => void | Promise<void>; waits?: Partial<{ offTtyMs: number }>; stateDir?: string; lake?: Awaited<ReturnType<LakeRig["lake"]>>; writerPassword?: string } = {}): Promise<Rig> {
   const lake = o.lake ?? await rig.lake();
-  const root = mkdtempSync(join(tmpdir(), "croft-lakewh-"));
+  const root = testDir("lakewh");
   made.push(root);
   const stateDir = o.stateDir ?? join(root, ".croft");
   mkdirSync(stateDir, { recursive: true });
@@ -96,7 +96,7 @@ describe("a warehouse that is a lake", () => {
   }, 60_000);
 
   maybe("writes on this machine take turns by croft's own lock; the one that waits is told who holds it", async () => {
-    const stateDir = join(mkdtempSync(join(tmpdir(), "croft-lakestate-")), ".croft");
+    const stateDir = join(testDir("lakestate"), ".croft");
     made.push(join(stateDir, ".."));
     const lake = await rig.lake();
     const a = await fresh({ stateDir, lake });
@@ -183,7 +183,7 @@ describe("a warehouse that is a lake", () => {
 
   // A lake with no secrets, whose errors are not copied on their way out: the stop's own error comes back as it was thrown.
   maybe("a body that throws the stop's own error: that error is not made its own cause, a chain with no end", async () => {
-    const root = mkdtempSync(join(tmpdir(), "croft-lakewh-"));
+    const root = testDir("lakewh");
     made.push(root);
     const stateDir = join(root, ".croft");
     mkdirSync(stateDir);
@@ -235,7 +235,7 @@ describe("a warehouse that is a lake", () => {
     const lake = await rig.lake();
     const proxy = delayProxy(rig.pg.port);
     try {
-      const root = mkdtempSync(join(tmpdir(), "croft-lakewh-"));
+      const root = testDir("lakewh");
       made.push(root);
       const stateDir = join(root, ".croft");
       mkdirSync(stateDir, { recursive: true });
@@ -268,7 +268,7 @@ describe("a warehouse that is a lake", () => {
     const lake = await rig.lake();
     const proxy = delayProxy(rig.pg.port);
     try {
-      const root = mkdtempSync(join(tmpdir(), "croft-lakewh-"));
+      const root = testDir("lakewh");
       made.push(root);
       const stateDir = join(root, ".croft");
       mkdirSync(stateDir, { recursive: true });
@@ -362,7 +362,7 @@ describe("a warehouse that is a lake", () => {
   maybe("the other refusals no waiting mends are not retried either: a wrong password and a database that does not exist say so, and neither is temporary", async () => {
     const wrongPassword = (await fresh({ writerPassword: "not-the-password-0001" })).w;
     const lake = await rig.lake();
-    const root = mkdtempSync(join(tmpdir(), "croft-lakewh-"));
+    const root = testDir("lakewh");
     made.push(root);
     const stateDir = join(root, ".croft");
     mkdirSync(stateDir, { recursive: true });
@@ -389,7 +389,7 @@ describe("a warehouse that is a lake", () => {
     try {
       for (const name of ["httpfs", "postgres", "ducklake"] as const) await fc.run(`LOAD '${extensionPath(ready.dir, name, platform)}'`);
       await fc.run(`CREATE SECRET pg (TYPE postgres, HOST '${rig.pg.host}', PORT ${rig.pg.port}, DATABASE '${lake.db}', USER '${WRITER_LOGIN.user}', PASSWORD '${WRITER_LOGIN.password}', SSLMODE 'disable')`);
-      await fc.run(`ATTACH 'ducklake:postgres:' AS other (META_SECRET pg, DATA_PATH '${join(tmpdir(), "croft-foreign-lake")}/', DUCKLAKE_VERSION '1.1')`);
+      await fc.run(`ATTACH 'ducklake:postgres:' AS other (META_SECRET pg, DATA_PATH '${testDir("foreign-lake")}/', DUCKLAKE_VERSION '1.1')`);
       await fc.run("CREATE TABLE other.t AS SELECT 1 AS a");
     } finally {
       fc.disconnectSync();
@@ -414,7 +414,7 @@ describe("a warehouse that is a lake", () => {
     const first = await fresh({ lake });
     await first.w.write("make t", (tx) => tx.exec("CREATE TABLE t (a INTEGER)"), { runId: "r1" });
     await closeAllWarehouses();
-    const root = mkdtempSync(join(tmpdir(), "croft-lakewh-"));
+    const root = testDir("lakewh");
     made.push(root);
     const stateDir = join(root, ".croft");
     mkdirSync(stateDir, { recursive: true });
@@ -497,7 +497,7 @@ describe("a warehouse that is a lake", () => {
   maybe("an error never carries the password or a key: a wrong password, a store that refuses the key, a host nobody listens on", async () => {
     const bad = async (over: Parameters<LakeRig["lake"]>[0] & { stateDir?: string }) => {
       const lake = await rig.lake();
-      const root = mkdtempSync(join(tmpdir(), "croft-lakewh-"));
+      const root = testDir("lakewh");
       made.push(root);
       const stateDir = join(root, ".croft");
       mkdirSync(stateDir, { recursive: true });
@@ -516,7 +516,7 @@ describe("a warehouse that is a lake", () => {
     // A writer key the store does not know: refused at the first write big enough to make a file (a few rows stay in the catalog), and the
     // store echoes the key id in its answer.
     const lake = await rig.lake({ writerKeyId: "UNKNOWNKEYID0123456" });
-    const root = mkdtempSync(join(tmpdir(), "croft-lakewh-"));
+    const root = testDir("lakewh");
     made.push(root);
     const conn = rigConnection(rig, lake, { stateDir: join(root, ".croft"), extensionDir: ready.dir });
     const base = conn.mode;

@@ -1,11 +1,11 @@
 import { afterAll, describe, expect, test } from "bun:test";
-import { mkdirSync, mkdtempSync, realpathSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { mkdirSync, realpathSync } from "node:fs";
 import { join } from "node:path";
 import { StatementType } from "@duckdb/node-api";
 import { CroftError } from "../core/errors.ts";
 import { statementTarget, TxGuard } from "./tx-guard.ts";
 import { closeAllWarehouses, openWarehouse } from "./warehouse.ts";
+import { testDir } from "../core/temp-testkit.ts";
 
 afterAll(() => closeAllWarehouses());
 
@@ -161,7 +161,7 @@ describe("TxGuard", () => {
 
 describe("TxGuard in a real write transaction", () => {
   async function seeded() {
-    const root = realpathSync(mkdtempSync(join(tmpdir(), "croft-guard-")));
+    const root = realpathSync(testDir("guard"));
     mkdirSync(join(root, ".croft"));
     const w = openWarehouse({ path: join(root, "warehouse.duckdb"), mode: "read_write", timezone: "UTC", root, stateDir: join(root, ".croft"), register: false, isTTY: false });
     await w.write("seed", async (tx) => {

@@ -4,9 +4,8 @@
 import { Database } from "bun:sqlite";
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import {
-  chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync,
+  chmodSync, existsSync, mkdirSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync,
 } from "node:fs";
-import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { RunsDb } from "../history/runs-db.ts";
 import { croftHome, type CroftHome } from "./home.ts";
@@ -15,6 +14,7 @@ import {
   addProject, listProjects, LOCK_DB_SUFFIX, MISSING_PRUNE_DAYS, MISSING_PRUNE_MS, registryLockDbPath, registryLockPath,
 } from "./registry.ts";
 import { EXTENSION_ENV, MAX_TICK_LOG_BYTES, TICK_TEMPLATE_VERSION, tickScriptSource, writeTickScript } from "./user-tick.ts";
+import { testDir } from "../core/temp-testkit.ts";
 
 let tmp: string;
 let userHome: string;
@@ -22,7 +22,7 @@ let home: CroftHome;
 let record: string;
 
 beforeEach(() => {
-  tmp = realpathSync(mkdtempSync(join(tmpdir(), "croft-user-tick-")));
+  tmp = realpathSync(testDir("user-tick"));
   userHome = join(tmp, "user");
   mkdirSync(userHome);
   home = croftHome({ HOME: userHome, CROFT_HOME: join(tmp, "croft-home"), CROFT_JOB_LABEL: `dev.croft.test-${process.pid}-${Date.now()}` });

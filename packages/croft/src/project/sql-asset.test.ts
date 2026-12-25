@@ -1,15 +1,15 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import type { DuckDBConnection } from "@duckdb/node-api";
-import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { mkdirSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import type { Problem } from "../core/types.ts";
 import { openMemory } from "../db/connect.ts";
 import { assertOneSelect } from "../sql/gate.ts";
 import { lexSql } from "../sql/lex.ts";
 import { type LoadedSqlAsset, loadSqlAsset, parseSqlHeader, sqlFingerprint, type SqlHeader } from "./sql-asset.ts";
+import { testDir } from "../core/temp-testkit.ts";
 
-const base = realpathSync(mkdtempSync(join(tmpdir(), "croft-sql-asset-")));
+const base = realpathSync(testDir("sql-asset"));
 let db: Awaited<ReturnType<typeof openMemory>>;
 let conn: DuckDBConnection;
 beforeAll(async () => {

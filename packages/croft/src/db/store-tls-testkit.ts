@@ -1,12 +1,12 @@
 // Certificates for the tests of a store served over HTTPS (DESIGN.md D160): made with the openssl program, in a temporary folder, for the
 // S3-compatible test store (mode-testkit.ts startS3 with `tls`), which a real store's certificate stands in for. Test support, left out of the
 // published package (package.json "files"). The openssl helper is the catalog's (tls-testkit.ts), which makes the same kind of certificate.
-import { mkdtempSync, rmSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { rmSync } from "node:fs";
 import { join } from "node:path";
 import { type LakeRig, READER_KEY, startLakeRig, WRITER_KEY } from "./lake-testkit.ts";
 import { startS3, type TestS3 } from "./mode-testkit.ts";
 import { certsReady, req } from "./tls-testkit.ts";
+import { testDir } from "../core/temp-testkit.ts";
 
 export interface StoreCerts {
   /** The store's certificate, self-signed, so it is also the CA file a client trusts it by. Issued for localhost and 127.0.0.1. */
@@ -51,7 +51,7 @@ export async function startTlsLakeRig(tls: { cert: string; key: string }): Promi
 export const storeCertsReady = certsReady;
 
 export function makeStoreCerts(): StoreCerts {
-  const dir = mkdtempSync(join(tmpdir(), "croft-store-tls-"));
+  const dir = testDir("store-tls");
   const store = req(dir, "store", "localhost", "DNS:localhost,IP:127.0.0.1");
   const other = req(dir, "other", "some other authority", null);
   const wrongName = req(dir, "wrong", "not-the-store.example", "DNS:not-the-store.example");

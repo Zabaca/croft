@@ -4,16 +4,16 @@
 // from here. Each hash is made in a process of its own, as each croft command is: Bun keeps what it has read of a
 // project's settings for as long as its process lives.
 import { afterAll, describe, expect, test } from "bun:test";
-import { mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { mkdirSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import type { Sql } from "../core/types.ts";
 import { type CatalogAsset, putCatalog } from "../history/catalog.ts";
 import { RunsDb } from "../history/runs-db.ts";
 import { adoptLakeSources, bunEngine, factsOf, SOURCE_KEY, sourceHash } from "./source-hash.ts";
+import { testDir } from "../core/temp-testkit.ts";
 
 const PKG = resolve(import.meta.dir, "../..");
-const base = realpathSync(mkdtempSync(join(tmpdir(), "croft-source-hash-")));
+const base = realpathSync(testDir("source-hash"));
 afterAll(() => rmSync(base, { recursive: true, force: true }));
 
 const TZ = "UTC";

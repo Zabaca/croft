@@ -1,15 +1,15 @@
 import { afterAll, describe, expect, test } from "bun:test";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { CODES, type Code } from "../../core/errors.ts";
 import { main } from "../main.ts";
 import { CATEGORIES, docsCommand, EXIT_MEANINGS, generatedCodePage } from "./docs.ts";
 import { help } from "./help.ts";
 import { version } from "./version.ts";
+import { testDir } from "../../core/temp-testkit.ts";
 
-const pages = mkdtempSync(join(tmpdir(), "croft-docs-"));
-const cwd = mkdtempSync(join(tmpdir(), "croft-docs-cwd-"));
+const pages = testDir("docs");
+const cwd = testDir("docs-cwd");
 afterAll(() => {
   rmSync(pages, { recursive: true, force: true });
   rmSync(cwd, { recursive: true, force: true });

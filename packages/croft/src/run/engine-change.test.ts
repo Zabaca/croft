@@ -1,17 +1,17 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
-import { mkdirSync, mkdtempSync, rmSync, utimesSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { mkdirSync, rmSync, utimesSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { ENGINE_SETTING } from "../db/backup.ts";
 import type { CatalogAsset } from "../history/catalog.ts";
 import { RunsDb } from "../history/runs-db.ts";
 import { engineChange, engineWords, sourceHashOf } from "./engine-change.ts";
+import { testDir } from "../core/temp-testkit.ts";
 
 let dir: string;
 let db: RunsDb;
 let path: string;
 beforeEach(() => {
-  dir = mkdtempSync(join(tmpdir(), "croft-engine-"));
+  dir = testDir("engine");
   db = RunsDb.open(dir);
   path = join(dir, "orders.sql");
   writeFileSync(path, "-- key: id\nSELECT id FROM raw\n");

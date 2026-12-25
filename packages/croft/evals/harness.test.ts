@@ -2,21 +2,21 @@
 // by a fake `claude` (a shell script that records what it was given, runs croft through PATH as the agent's shell
 // would, edits a file, and prints a canned stream-json transcript).
 import { afterAll, describe, expect, test } from "bun:test";
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { chmodSync, existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import {
   AGENT_TIMEOUT_MS, agentEnv, AWAY_NOTE, claudeArgs, croftEnv, type EvalTask, findClaude, Fixture, FIXTURE_SETTINGS, FIXTURE_TZ, fixtureSettings, MAX_TURNS, mockApi, runAgent, runTask, taskPrompt, writeShims,
 } from "./harness.ts";
 import { parseOptions, resultLine, resultsBase, summarize } from "./run.ts";
 import { TASKS } from "./tasks/index.ts";
+import { testDir } from "../src/core/temp-testkit.ts";
 
 const temps: string[] = [];
 afterAll(() => {
   for (const d of temps) rmSync(d, { recursive: true, force: true });
 });
 function tempDir(): string {
-  const d = realpathSync(mkdtempSync(join(tmpdir(), "croft-evals-test-")));
+  const d = realpathSync(testDir("evals-test"));
   temps.push(d);
   return d;
 }
@@ -262,7 +262,7 @@ describe("evals/run.ts options and results", () => {
 
 describe("findClaude", () => {
   test("skips a shell-script shim named claude for the real executable after it on PATH", () => {
-    const dir = mkdtempSync(join(tmpdir(), "croft-findclaude-"));
+    const dir = testDir("findclaude");
     try {
       const shim = join(dir, "shim"), real = join(dir, "real");
       mkdirSync(shim); mkdirSync(real);
@@ -301,7 +301,7 @@ describe("agentEnv with CROFT_EVAL_INHERIT_ENV=1", () => {
 
 describe("user-settings mode", () => {
   test("the fixture turns off every plugin the user enabled", () => {
-    const home = mkdtempSync(join(tmpdir(), "croft-usersettings-"));
+    const home = testDir("usersettings");
     try {
       mkdirSync(join(home, ".claude"));
       writeFileSync(join(home, ".claude", "settings.json"), JSON.stringify({ enabledPlugins: { "a@m": true, "b@m": true } }));

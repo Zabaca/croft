@@ -2,11 +2,11 @@
 // leaves every import named like a package to the run, so a "#subpath", a package's import of itself and a tsconfig
 // baseUrl path once changed nothing when what they load was edited, and the scheduler ran the edit.
 import { afterAll, beforeAll, describe, expect, spyOn, test } from "bun:test";
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { existsSync, mkdirSync, readdirSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { cleanupProjects, cli, makeProject } from "../run/testkit.ts";
 import { loadTsAssets } from "./ts-asset.ts";
+import { testDir } from "../core/temp-testkit.ts";
 
 const around: string[] = [];
 let HASH = "";
@@ -30,7 +30,7 @@ afterAll(() => {
 });
 
 function folder(): string {
-  const dir = realpathSync(mkdtempSync(join(tmpdir(), "croft-own-")));
+  const dir = realpathSync(testDir("own"));
   around.push(dir);
   return dir;
 }

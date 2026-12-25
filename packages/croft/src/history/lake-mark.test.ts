@@ -1,14 +1,14 @@
 // The probe's process (history/lake-mark.ts askLake): what it says when that process is of no use. No Postgres: port 1
 // refuses.
 import { afterAll, describe, expect, test } from "bun:test";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import type { ProjectEnv } from "../project/env.ts";
 import type { Project } from "../project/root.ts";
 import { askLake, probeLake } from "./lake-mark.ts";
+import { testDir } from "../core/temp-testkit.ts";
 
-const dir = mkdtempSync(join(tmpdir(), "croft-lake-ask-"));
+const dir = testDir("lake-ask");
 afterAll(() => rmSync(dir, { recursive: true, force: true }));
 const noise = join(dir, "noise.ts");
 writeFileSync(noise, 'console.log("noise");\n');

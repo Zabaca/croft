@@ -15,12 +15,15 @@ import { localDay, type SelfTest } from "../verify.ts";
 import { selfTest as apiTypeChange } from "./api-type-change.ts";
 import { selfTest as backfill90d } from "./backfill-90d.ts";
 import { selfTest as failedLastNight, lastNight, shiftDay } from "./failed-last-night.ts";
+import { testDir } from "../../src/core/temp-testkit.ts";
 import { TASKS } from "./index.ts";
 import { selfTest as renameColumn } from "./rename-column.ts";
 import { selfTest as stripeHourly } from "./stripe-hourly.ts";
 import { selfTest as wrongNumber } from "./wrong-number.ts";
 
 const TASK_MS = 600_000;
+/** The fixtures' folders: in one of this file's, so that a killed run's are swept with it (src/core/temp-testkit.ts). */
+const tmpRoot = testDir("eval-tasks");
 
 const SELF_TESTS: Record<string, SelfTest> = {
   "rename-column": renameColumn,
@@ -73,7 +76,7 @@ const PINNED_NOW = Date.parse("2026-06-15T12:00:00-07:00");
 const PINNED_TASKS = new Set(["failed-last-night", "api-type-change"]);
 
 async function selfTest(task: EvalTask, spec: SelfTest, now: number | undefined = PINNED_TASKS.has(task.name) ? PINNED_NOW : undefined): Promise<void> {
-  const f = await setupFixture(task, { now });
+  const f = await setupFixture(task, { now, tmpRoot });
   try {
     await fixtureIsReady(f, spec);
 
@@ -86,7 +89,7 @@ async function selfTest(task: EvalTask, spec: SelfTest, now: number | undefined 
     // Each plausible wrong solution fails exactly the checks it gets wrong.
     expect(spec.wrong.length).toBeGreaterThan(0);
     for (const w of spec.wrong) {
-      const g = w.fresh ? await setupFixture(task, { now }) : f;
+      const g = w.fresh ? await setupFixture(task, { now, tmpRoot }) : f;
       try {
         await w.apply(g);
         v = await task.verify(g, w.session ?? spec.session);

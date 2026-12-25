@@ -3,10 +3,11 @@
 // file that leaves a child (or a detached grandchild running this checkout's code) fails by name and the child is killed; a file that
 // stops what it started, or kills it without waiting for the exit, passes.
 import { afterAll, describe, expect, test } from "bun:test";
-import { mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { anotherRunHere, describeProc, descendantsOf, findLeaks, PACKAGE_ROOT, parseProcessTable, processTable, type Proc } from "./leak-guard.ts";
+import { testDir } from "../src/core/temp-testkit.ts";
 
 const p = (pid: number, ppid: number, command: string, stat = "S"): Proc => ({ pid, ppid, stat, command });
 const SELF = 100;
@@ -66,7 +67,7 @@ afterAll(() => {
 });
 
 async function runFiles(files: Record<string, string>): Promise<{ code: number | null; out: string }> {
-  const dir = realpathSync(mkdtempSync(join(tmpdir(), "croft-leak-guard-")));
+  const dir = realpathSync(testDir("leak-guard"));
   dirs.push(dir);
   writeFileSync(join(dir, "bunfig.toml"), `[test]\npreload = [${JSON.stringify(join(PACKAGE_ROOT, "tests", "preload.ts"))}]\n`);
   for (const [name, text] of Object.entries(files)) writeFileSync(join(dir, name), text);

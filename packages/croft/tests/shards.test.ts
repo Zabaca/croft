@@ -5,13 +5,13 @@
 // throwaway files, nested the way ours are, and checks that the shards partition them: none twice, none missing, none empty, and the
 // split the same on a second ask. It guards the Bun that runs it (CI runs the floor and the latest), not croft.
 import { afterAll, expect, test } from "bun:test";
-import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { mkdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { dealByTime, readTimes, testFiles } from "../scripts/shard-files.ts";
 import { fileSeconds } from "../scripts/shard-timings.ts";
+import { testDir } from "../src/core/temp-testkit.ts";
 
-const dir = realpathSync(mkdtempSync(join(tmpdir(), "croft-shards-")));
+const dir = realpathSync(testDir("shards"));
 afterAll(() => rmSync(dir, { recursive: true, force: true }));
 
 const FILES = ["a.test.ts", "b.test.ts", "src/c.test.ts", "src/d.test.ts", "src/deep/e.test.ts", "tests/f.test.ts", "tests/e2e/g.test.ts", "tests/e2e/h.test.ts", "tests/e2e/i.test.ts", "tests/j.test.ts", "k.test.ts"];
@@ -51,7 +51,7 @@ test("the shards of a run given a list of files split that list, as the pull req
 // D196: the pull request's seven shards are dealt by scripts/shard-files.ts. It finds the files itself, so it must find the ones Bun would, and
 // it must be a partition whatever its table of times says.
 test("the files the shard script finds are the files Bun runs, by name, in a tree with look-alikes Bun leaves out", async () => {
-  const tree = realpathSync(mkdtempSync(join(tmpdir(), "croft-shard-files-")));
+  const tree = realpathSync(testDir("shard-files"));
   try {
     const run = ["a.test.ts", "b_test.ts", "c.spec.ts", "d_spec.js", "e.test.tsx", "f.test.js", "g.test.mjs", "h.test.cjs", "j.test.mts", "sub/deep/k.test.ts"];
     const left = ["node_modules/x/z.test.ts", ".hid/h.test.ts", "sub/.dot/q.test.ts", "i.test.d.ts", "notes.ts", "test.json", "latest.ts"];

@@ -1,7 +1,6 @@
 import { afterAll, afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { spawn, spawnSync } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { existsSync, mkdirSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { createInterface } from "node:readline";
 import { CroftError } from "../core/errors.ts";
@@ -16,6 +15,7 @@ import { acquire, holderOf, listLeases } from "./leases.ts";
 import { reconcile } from "./reconcile.ts";
 import { RunsDb } from "./runs-db.ts";
 import { seedState } from "../db/bookkeeping-testkit.ts";
+import { testDir } from "../core/temp-testkit.ts";
 
 afterAll(() => closeAllWarehouses());
 
@@ -74,7 +74,7 @@ const me = () => currentIdentity();
 const deadIdentity = (): ProcessIdentity => ({ ...me(), procStart: "Mon Jan  1 00:00:00 2001" });
 
 beforeEach(() => {
-  dir = mkdtempSync(join(tmpdir(), "croft-reconcile-"));
+  dir = testDir("reconcile");
   db = RunsDb.open(dir);
 });
 afterEach(() => {
@@ -468,7 +468,7 @@ export default ingest({
 
 describe("reconcile against a real warehouse", () => {
   function warehouse() {
-    const root = realpathSync(mkdtempSync(join(tmpdir(), "croft-reconcile-wh-")));
+    const root = realpathSync(testDir("reconcile-wh"));
     mkdirSync(join(root, ".croft"));
     return openWarehouse({ path: join(root, "warehouse.duckdb"), mode: "read_write", timezone: "UTC", root, stateDir: join(root, ".croft"), register: false, isTTY: false });
   }

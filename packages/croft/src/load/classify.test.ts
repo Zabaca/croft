@@ -1,6 +1,5 @@
 import { afterAll, describe, expect, test } from "bun:test";
-import { mkdtempSync, realpathSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { realpathSync } from "node:fs";
 import { join } from "node:path";
 import { CroftError } from "../core/errors.ts";
 import { openMemory } from "../db/connect.ts";
@@ -9,12 +8,13 @@ import { LeaseSql } from "../db/warehouse.ts";
 import { classify, classifyCsv, csvKindExpr, ident, stageRaw, valueKindExpr } from "./classify.ts";
 import { type StageOptions, writeStage } from "./stage.ts";
 import { csvKind, csvStats } from "./types.ts";
+import { testDir } from "../core/temp-testkit.ts";
 
 const dbs: { close(): void }[] = [];
 afterAll(() => dbs.forEach((d) => d.close()));
 
 async function testDb(timezone = "UTC") {
-  const dir = realpathSync(mkdtempSync(join(tmpdir(), "croft-classify-")));
+  const dir = realpathSync(testDir("classify"));
   const db = await openMemory({ timezone, stateDir: dir });
   dbs.push(db);
   const conn = await db.connect();

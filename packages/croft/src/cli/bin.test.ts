@@ -2,18 +2,18 @@
 // NEEDS_BUN (§2 "Install-time failures") instead of failing on TypeScript syntax deep in src/.
 import { afterAll, describe, expect, test } from "bun:test";
 import { realNode } from "../node-testkit.ts";
-import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { mkdirSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync } from "node:fs";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { planLaunch, SELF_ROOT } from "./launcher.ts";
 import { formatProblem } from "./render.ts";
 import { CROFT_VERSION } from "./version.ts";
+import { testDir } from "../core/temp-testkit.ts";
 
 const BIN = fileURLToPath(new URL("../../bin/croft.mjs", import.meta.url));
 const PKG = JSON.parse(readFileSync(fileURLToPath(new URL("../../package.json", import.meta.url)), "utf8"));
 const NODE = realNode();
-const base = realpathSync(mkdtempSync(join(tmpdir(), "croft-bin-")));
+const base = realpathSync(testDir("bin"));
 afterAll(() => rmSync(base, { recursive: true, force: true }));
 
 function cleanEnv(extra: Record<string, string> = {}): Record<string, string> {

@@ -1,12 +1,12 @@
 // The test store itself (s3-store-testkit.ts): what it sends is what it was given, its ETag follows the content, and it
 // does not outlive the process that started it.
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
-import { mkdtempSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import { readdirSync, rmSync, writeFileSync } from "node:fs";
 import { connect } from "node:net";
-import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { until } from "../run/testkit.ts";
 import { startS3, type TestS3 } from "./mode-testkit.ts";
+import { testDir } from "../core/temp-testkit.ts";
 
 let s3: TestS3;
 beforeAll(async () => {
@@ -79,7 +79,7 @@ describe("the test store", () => {
   });
 
   test("it ends when the process that started it is gone", async () => {
-    const root = mkdtempSync(join(tmpdir(), "croft-s3-orphan-"));
+    const root = testDir("s3-orphan");
     const script = `const c = Bun.spawn([process.execPath, ${JSON.stringify(join(import.meta.dir, "s3-store-testkit.ts"))}, "--root", ${JSON.stringify(root)}], { stdout: "pipe" });
       await c.stdout.getReader().read(); console.log(c.pid); await c.exited;`;
     const starter = Bun.spawn([process.execPath, "-e", script], { stdout: "pipe", stderr: "inherit" });

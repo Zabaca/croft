@@ -3,9 +3,9 @@
 // service, and nothing here uses launchctl (tests/preload.ts keeps refusing it). A test that needs one skips with
 // a clear reason when the program is not installed, and fails in CI (CROFT_CI=1).
 import { type Subprocess } from "bun";
-import { chmodSync, copyFileSync, existsSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { chmodSync, copyFileSync, existsSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
+import { testDir } from "../core/temp-testkit.ts";
 
 const children = new Set<Subprocess>();
 process.on("exit", () => { for (const c of children) { try { c.kill("SIGKILL"); } catch { /* gone */ } } });
@@ -66,7 +66,7 @@ export interface TestPostgres {
 export async function startPostgres(o: { tls?: { cert: string; key: string } } = {}): Promise<TestPostgres> {
   const bin = postgresBin();
   if (!bin) throw new Error("postgres is not installed");
-  const dir = mkdtempSync(join(tmpdir(), "croft-pg-"));
+  const dir = testDir("pg");
   const data = join(dir, "data");
   const password = "pg-admin-pw-for-tests";
   writeFileSync(join(dir, "pw"), password);
@@ -88,6 +88,10 @@ export async function startPostgres(o: { tls?: { cert: string; key: string } } =
   const launch = () => {
     const c = Bun.spawn([join(bin, "postgres"), "-D", data, "-p", String(port), "-k", dir, "-c", "listen_addresses=127.0.0.1", "-c", "fsync=off", "-c", "max_connections=60", ...tlsArgs], { stdout: "ignore", stderr: "ignore" });
     children.add(c);
+    // A test process that is killed runs no teardown, and its server would run for ever: this ends it then.
+    const watch = Bun.spawn(["/bin/sh", "-c", 'while kill -0 "$1" 2>/dev/null; do kill -0 "$2" 2>/dev/null || exit 0; sleep 1; done; kill -INT "$2" 2>/dev/null', "sh", String(process.pid), String(c.pid)], { stdout: "ignore", stderr: "ignore" });
+    children.add(watch);
+    void c.exited.then(() => stop(watch));
     return c;
   };
   let child = launch();
@@ -160,7 +164,7 @@ export interface TestS3 {
 /** Start the S3-compatible store (s3-store-testkit.ts) with a temporary folder. `keys`: id -> "rw" | "ro". With `tls` (PEM files; see
  *  store-tls-testkit.ts) it serves HTTPS, as a real store does, and a client must use `useSsl: true`. */
 export async function startS3(o: { buckets: string[]; keys: Record<string, "rw" | "ro">; tls?: { cert: string; key: string } }): Promise<TestS3> {
-  const root = mkdtempSync(join(tmpdir(), "croft-s3-"));
+  const root = testDir("s3");
   const args = [process.execPath, join(import.meta.dir, "s3-store-testkit.ts"), "--root", root];
   if (o.tls) args.push("--tls-cert", o.tls.cert, "--tls-key", o.tls.key);
   for (const b of o.buckets) args.push("--bucket", b);

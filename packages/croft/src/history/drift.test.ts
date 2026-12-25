@@ -2,12 +2,11 @@
 // COLUMN_STOPPED_ARRIVING, JSON_KIND_CHANGED and TYPE_WIDENED warnings runs recorded in their summaries, read back for
 // status, context and doctor without opening the warehouse.
 import { afterAll, describe, expect, test } from "bun:test";
-import { mkdtempSync, realpathSync, rmSync } from "node:fs";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { realpathSync, rmSync } from "node:fs";
 import type { Problem } from "../core/types.ts";
 import { DRIFT_CODES, driftChange, driftNote, driftText, recentDrift } from "./drift.ts";
 import { RunsDb } from "./runs-db.ts";
+import { testDir } from "../core/temp-testkit.ts";
 
 const dirs: string[] = [];
 afterAll(() => {
@@ -15,7 +14,7 @@ afterAll(() => {
 });
 
 function db(): { runs: RunsDb; at: (iso: string) => void } {
-  const dir = realpathSync(mkdtempSync(join(tmpdir(), "croft-drift-")));
+  const dir = realpathSync(testDir("drift"));
   dirs.push(dir);
   let clock = new Date("2026-09-20T00:00:00Z");
   const runs = RunsDb.open(dir, { now: () => clock });

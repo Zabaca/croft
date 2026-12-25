@@ -1,14 +1,14 @@
 // End-to-end: spawn the real CLI the way the launcher does (`bun --no-env-file src/cli/main.ts`).
 import { afterAll, describe, expect, test } from "bun:test";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { CODES } from "../core/errors.ts";
 import { CROFT_VERSION } from "./version.ts";
+import { testDir } from "../core/temp-testkit.ts";
 
 const MAIN = fileURLToPath(new URL("./main.ts", import.meta.url));
-const outside = mkdtempSync(join(tmpdir(), "croft-cli-"));
+const outside = testDir("cli");
 afterAll(() => rmSync(outside, { recursive: true, force: true }));
 
 function croft(args: string[], cwd = outside) {

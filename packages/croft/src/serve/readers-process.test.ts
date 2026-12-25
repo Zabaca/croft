@@ -2,8 +2,7 @@
 // process that cannot start its mode ends itself and is replaced after a backoff (its instance is part set up and is never
 // reused), a copy a newer croft wrote is refused like the live file is, and the right engine opens for the project.
 import { afterAll, describe, expect, test } from "bun:test";
-import { mkdirSync, mkdtempSync, realpathSync, renameSync, rmSync, symlinkSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { mkdirSync, realpathSync, renameSync, rmSync, symlinkSync } from "node:fs";
 import { join } from "node:path";
 import { CroftError } from "../core/errors.ts";
 import { extensionPath, hostPlatform } from "../db/extension-files.ts";
@@ -14,6 +13,7 @@ import { openEngine as openFor } from "./open.ts";
 import { QueryWorker } from "./query-worker.ts";
 import { restartDelayMs } from "./readers.ts";
 import type { ServeEngine } from "./types.ts";
+import { testDir } from "../core/temp-testkit.ts";
 
 const { ext, withExt } = extensionFiles("readers-process.test");
 const engines: ServeEngine[] = [];
@@ -28,7 +28,7 @@ const engine = (p: TempProject, o: Parameters<typeof openEngine>[3] = {}, dir = 
 
 /** An extension folder of symlinks to the real files, so a test can take a file away and put it back. */
 function linkedExtensions(): { dir: string; hide(): void; restore(): void } {
-  const dir = realpathSync(mkdtempSync(join(tmpdir(), "croft-ext-")));
+  const dir = realpathSync(testDir("ext"));
   scratch.push(dir);
   const platform = hostPlatform()!;
   const files = (["quack", "httpfs"] as const).map((n) => ({ from: extensionPath(ext.dir, n, platform), to: extensionPath(dir, n, platform) }));

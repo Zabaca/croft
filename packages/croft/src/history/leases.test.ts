@@ -1,21 +1,20 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { spawn, type ChildProcess } from "node:child_process";
-import { mkdtempSync, rmSync } from "node:fs";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { rmSync } from "node:fs";
 import { CroftError } from "../core/errors.ts";
 import { bootId, currentIdentity, procStart, type ProcessIdentity } from "../core/proc.ts";
 import {
   acquire, busyError, holderOf, leaseAlive, listLeases, reclaimDead, release, tryAcquire, waitFor, type Lease,
 } from "./leases.ts";
 import { RunsDb } from "./runs-db.ts";
+import { testDir } from "../core/temp-testkit.ts";
 
 let dir: string;
 let db: RunsDb;
 let children: ChildProcess[] = [];
 
 beforeEach(() => {
-  dir = mkdtempSync(join(tmpdir(), "croft-leases-"));
+  dir = testDir("leases");
   db = RunsDb.open(dir);
 });
 afterEach(() => {

@@ -1,19 +1,19 @@
 import { afterAll, describe, expect, test } from "bun:test";
 import type { DuckDBConnection, DuckDBInstance } from "@duckdb/node-api";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { existsSync, mkdirSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { CroftError } from "../core/errors.ts";
 import {
   allowedDirectories, canonicalPath, connect, instanceConfig, isSandboxDenial, lockConflict, mapSandboxError,
   newerStorage, openInstance, openMemory, type SandboxSpec, serveResources,
 } from "./connect.ts";
+import { testDir } from "../core/temp-testkit.ts";
 
 const cleanup: (() => void)[] = [];
 afterAll(() => cleanup.reverse().forEach((f) => f()));
 
 function project() {
-  const root = realpathSync(mkdtempSync(join(tmpdir(), "croft-connect-")));
+  const root = realpathSync(testDir("connect"));
   const state = join(root, ".croft");
   mkdirSync(join(root, "files"));
   mkdirSync(state);
@@ -313,7 +313,7 @@ describe("newerStorage: a file a newer DuckDB made", () => {
     + "The database file was created with an newer version of DuckDB.\n\nNewer DuckDB version might introduce backward incompatible changes";
 
   test("DB_NEWER_FORMAT, kind storage, naming the newest pre-upgrade backup", () => {
-    const state = mkdtempSync(join(tmpdir(), "croft-newer-"));
+    const state = testDir("newer");
     try {
       expect(newerStorage(new Error("IO Error: Could not set lock on file"), { database: "w.duckdb" })).toBeNull();
       const bare = newerStorage(new Error(S1), { database: "/p/warehouse.duckdb", stateDir: state })!;

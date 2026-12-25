@@ -5,8 +5,7 @@
 // a tick with nothing changed importing no asset code, a tick never importing code nobody has run, and a real tick
 // starting a real `croft run --due` against a mock API.
 import { afterAll, describe, expect, test } from "bun:test";
-import { mkdtempSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { currentIdentity, type ProcessIdentity } from "../core/proc.ts";
 import { closeAllWarehouses } from "../db/warehouse.ts";
@@ -20,6 +19,7 @@ import {
 } from "./scheduler-testkit.ts";
 import { projectTick, type SpawnRequest, type TickInput } from "./tick.ts";
 import { formatTick } from "../cli/commands/tick.ts";
+import { testDir } from "../core/temp-testkit.ts";
 
 const api = mockApi();
 afterAll(async () => {
@@ -302,13 +302,13 @@ describe("a tick records a heartbeat, reconciles, and starts one run per group",
 
 describe("croft tick in real processes", () => {
   /** A fresh home for anything per-user (the tick itself touches none). */
-  const home = mkdtempSync(join(tmpdir(), "croft-tick-home-"));
+  const home = testDir("tick-home");
   const env = (now: string, extra: Record<string, string> = {}) => cliEnv({
     CROFT_NOW: now, CROFT_HOME: home, CROFT_JOB_LABEL: `dev.croft.test-tick-${process.pid}`, CROFT_FORBID_OS_JOBS: "1", CROFT_NOTIFY_DRY: "1", ...extra,
   });
 
   test("a tick with nothing changed imports no asset code; a tick never imports code nobody has run", async () => {
-    const marker = join(mkdtempSync(join(tmpdir(), "croft-marker-")), "imported.log");
+    const marker = join(testDir("marker"), "imported.log");
     const p = schedProject({ "assets/issues.ts": scheduledIngest({ marker }), "assets/open_issues.sql": "select id from issues\n" });
     scheduling(p, "on");
     // New, never run by hand: the SQL is parsed; the ingest is bundled, not imported (its top-level code never runs

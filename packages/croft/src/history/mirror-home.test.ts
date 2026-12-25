@@ -1,17 +1,17 @@
 // Which warehouse the catalog mirror describes (history/mirror-home.ts; DESIGN.md D170; option 07, slice 4): runs.sqlite only, no warehouse.
 import { afterEach, describe, expect, test } from "bun:test";
-import { mkdtempSync, rmSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { rmSync } from "node:fs";
 import { join } from "node:path";
 import { RunsDb } from "./runs-db.ts";
 import { readMoveRecord, settleMirror, settleMirrorFor, stashMirror } from "./mirror-home.ts";
+import { testDir } from "../core/temp-testkit.ts";
 
 const dirs: string[] = [];
 afterEach(() => {
   for (const d of dirs.splice(0)) rmSync(d, { recursive: true, force: true });
 });
 const state = (): { dir: string; db: RunsDb } => {
-  const dir = mkdtempSync(join(tmpdir(), "croft-mirror-"));
+  const dir = testDir("mirror");
   dirs.push(dir);
   return { dir, db: RunsDb.open(dir) };
 };
@@ -72,7 +72,7 @@ describe("the catalog mirror and the warehouse it describes", () => {
     // With a lake block (on or off) it is recorded.
     expect(settleMirrorFor(dir, FILE, true)).toBe("recorded");
     // No runs.sqlite, nothing to settle, and none is made.
-    const none = mkdtempSync(join(tmpdir(), "croft-mirror-"));
+    const none = testDir("mirror");
     dirs.push(none);
     expect(settleMirrorFor(join(none, ".croft"), FILE, true)).toBeNull();
   });

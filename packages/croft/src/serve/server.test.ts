@@ -3,10 +3,9 @@
 // the envelopes, and serve.json.
 import { afterAll, describe, expect, test } from "bun:test";
 import { spawn } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { createServer, type IncomingMessage, type Server } from "node:http";
 import { connect } from "node:net";
-import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { TIMING_GAP } from "../../tests/timing-gap.ts";
@@ -22,6 +21,7 @@ import {
   httpStatus, listenUrl, removeServeJson, type RunningServer, SERVE_FILE, type ServerOptions, startServer, writeServeJson,
 } from "./server.ts";
 import type { ServeEngine, ServeEngineStatus, ServeJson, ServeQuery, ServeQueryData } from "./types.ts";
+import { testDir } from "../core/temp-testkit.ts";
 
 const servers: RunningServer[] = [];
 const dirs: string[] = [];
@@ -61,7 +61,7 @@ function fakeEngine(answer: (q: ServeQuery, n: number) => Promise<ServeQueryData
 }
 
 function tempRoot(): string {
-  const d = realpathSync(mkdtempSync(join(tmpdir(), "croft-serve-")));
+  const d = realpathSync(testDir("serve"));
   dirs.push(d);
   return d;
 }

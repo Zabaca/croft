@@ -2,13 +2,14 @@
 // next[], the input an sql or transform template reads, and every refusal (NAME_CONFLICT, NAME_INVALID, NAME_RESERVED,
 // USAGE_ERROR with a did-you-mean, INPUT_NEEDS_KEY). The templates themselves are tested in agent/new.test.ts.
 import { afterAll, describe, expect, test } from "bun:test";
-import { existsSync, mkdtempSync, readFileSync, realpathSync, rmSync, utimesSync, writeFileSync } from "node:fs";
+import { existsSync, readFileSync, realpathSync, rmSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { templateFor } from "../../agent/new.ts";
 import { putCatalog } from "../../history/catalog.ts";
 import { cleanup, cli, ISSUES_CATALOG, makeProject, runsDb, SRC, type TestProject } from "./inspect-testkit.ts";
 import { formatList, type NewAssetData, type NewListData } from "./new.ts";
+import { testDir } from "../../core/temp-testkit.ts";
 
 afterAll(async () => {
   await cleanup();
@@ -210,7 +211,7 @@ describe("croft new <kind> <name>", () => {
   });
 
   test("makes assets/ when the project has none", async () => {
-    const root = realpathSync(mkdtempSync(join(tmpdir(), "croft-new-")));
+    const root = realpathSync(testDir("new"));
     try {
       writeFileSync(join(root, "croft.json"), JSON.stringify({ database: "warehouse.duckdb", timezone: "UTC" }));
       const r = await cli(["new", "api", "orders", "--json"], { cwd: root });
@@ -329,7 +330,7 @@ describe("refusals: nothing is written", () => {
   });
 
   test("outside a project: PROJECT_NOT_FOUND", async () => {
-    const dir = realpathSync(mkdtempSync(join(tmpdir(), "croft-new-none-")));
+    const dir = realpathSync(testDir("new-none"));
     try {
       const r = await cli(["new", "api", "orders", "--json"], { cwd: dir });
       expect(r.exit).toBe(2);
@@ -342,7 +343,7 @@ describe("refusals: nothing is written", () => {
 
 describe("croft new --list", () => {
   test("--json: every kind and style with its command and when it applies; works outside a project", async () => {
-    const dir = realpathSync(mkdtempSync(join(tmpdir(), "croft-new-list-")));
+    const dir = realpathSync(testDir("new-list"));
     try {
       const r = await cli(["new", "--list", "--json"], { cwd: dir });
       expect(r.exit).toBe(0);

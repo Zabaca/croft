@@ -1,11 +1,11 @@
 import { afterAll, describe, expect, test } from "bun:test";
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, realpathSync, renameSync, rmSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { existsSync, mkdirSync, readdirSync, realpathSync, renameSync, rmSync } from "node:fs";
 import { join } from "node:path";
 import { cleanup as cleanupChildren, releaseHolder, spawnHolder } from "../../read/testkit.ts";
 import { putCatalog } from "../../history/catalog.ts";
 import { CHARGES_TS, cleanup, cli, DEAD, ISSUES_CATALOG, ISSUES_SEED, ISSUES_TS, makeProject, runsDb, seed, shape } from "./inspect-testkit.ts";
 import { inDirectory, parseLimit } from "./query.ts";
+import { testDir } from "../../core/temp-testkit.ts";
 
 afterAll(async () => {
   cleanupChildren();
@@ -517,8 +517,8 @@ describe("croft query: a table the warehouse does not have", () => {
 
 describe("inDirectory", () => {
   test("projects asked at once take turns: each runs in its own folder and the process ends where it began", async () => {
-    const a = realpathSync(mkdtempSync(join(tmpdir(), "croft-cwd-a-")));
-    const b = realpathSync(mkdtempSync(join(tmpdir(), "croft-cwd-b-")));
+    const a = realpathSync(testDir("cwd-a"));
+    const b = realpathSync(testDir("cwd-b"));
     const began = process.cwd();
     try {
       const seen: string[] = [];

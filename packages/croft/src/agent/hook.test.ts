@@ -1,6 +1,5 @@
 import { afterAll, describe, expect, test } from "bun:test";
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { chmodSync, existsSync, mkdirSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { CroftError } from "../core/errors.ts";
 import type { Problem } from "../core/types.ts";
@@ -10,8 +9,9 @@ import {
   HOOK_CONTEXT_MAX, HOOK_IO, HOOK_MATCHER, hookCommand, hookContext, hookOutput, hookPlaces, hookProblems, hookReport, hookSelection,
   hookPaths, hookSettings, hookTarget, installHook, mergeHookSettings, parseHookInput, readAll, SETTINGS_FILE, showPaths,
 } from "./hook.ts";
+import { testDir } from "../core/temp-testkit.ts";
 
-const base = realpathSync(mkdtempSync(join(tmpdir(), "croft-hook-")));
+const base = realpathSync(testDir("hook"));
 afterAll(() => rmSync(base, { recursive: true, force: true }));
 let n = 0;
 const fresh = () => {

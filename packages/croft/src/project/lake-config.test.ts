@@ -2,11 +2,11 @@
 // expected and what was found, and a lake that is whole comes out as the config the rest of croft reads. The schema file's agreement with this
 // validator is project/config-schema.test.ts; this file is the messages and the rules a schema cannot say.
 import { afterAll, describe, expect, test } from "bun:test";
-import { mkdirSync, mkdtempSync, realpathSync, rmSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { mkdirSync, realpathSync, rmSync } from "node:fs";
 import { join } from "node:path";
 import { bucketPath, lakeLabel, lakeSecretNames, localLakePaths } from "./lake-config.ts";
 import { parseConfig, validateConfig, type ConfigIssue } from "./root.ts";
+import { testDir } from "../core/temp-testkit.ts";
 
 const tz = { timezone: "UTC" };
 const shared = (over: { catalog?: Record<string, unknown>; bucket?: Record<string, unknown> } = {}) => ({
@@ -28,7 +28,7 @@ afterAll(() => {
   for (const d of made) rmSync(d, { recursive: true, force: true });
 });
 const folder = (): string => {
-  const d = realpathSync(mkdtempSync(join(tmpdir(), "croft-lakecfg-")));
+  const d = realpathSync(testDir("lakecfg"));
   made.push(d);
   mkdirSync(join(d, "files"), { recursive: true });
   return d;

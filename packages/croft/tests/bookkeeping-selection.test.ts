@@ -2,12 +2,12 @@
 // scripts/bookkeeping-tests.ts from what the files say (.github/workflows/ci.yml, DESIGN.md D191). The rule has to stay true as files come and go,
 // so this checks it on a throwaway package, and on this one: every test file that names the bookkeeping is chosen, whatever its folder.
 import { afterAll, expect, test } from "bun:test";
-import { mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { mkdirSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { basename, join, relative, resolve } from "node:path";
 import { bookkeepingTests, NAMES_BOOKKEEPING } from "../scripts/bookkeeping-tests.ts";
+import { testDir } from "../src/core/temp-testkit.ts";
 
-const dir = realpathSync(mkdtempSync(join(tmpdir(), "croft-bk-select-")));
+const dir = realpathSync(testDir("bk-select"));
 afterAll(() => rmSync(dir, { recursive: true, force: true }));
 const put = (file: string, text: string) => {
   mkdirSync(join(dir, file, ".."), { recursive: true });

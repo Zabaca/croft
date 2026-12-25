@@ -5,7 +5,7 @@
 // starts (Postgres, the S3-compatible store, the Quack listener) is a child process of the test, killed in teardown.
 import { afterAll, describe, expect, test } from "bun:test";
 import { DuckDBInstance, type DuckDBConnection } from "@duckdb/node-api";
-import { chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, copyFileSync, existsSync, mkdirSync, readFileSync, readdirSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { CroftError } from "../core/errors.ts";
@@ -19,6 +19,7 @@ import { DUCKDB_VERSION, type ExtensionName } from "./extension-names.ts";
 import { MODE_FILES } from "./extension-status.ts";
 import { attachLake, LAKE_ALIAS, type LakeSpec, lakeReadersMode, libpqLimits, MODE_EXTENSIONS, modeCredentialDigest, modeIdentity, type ModeSpec, READ_COPY_ALIAS, scrub, scrubError, scrubThrown, startQuackListener } from "./modes.ts";
 import { freePort, postgresBin, readListening, startPostgres, startS3, track, type TestPostgres, type TestS3 } from "./mode-testkit.ts";
+import { testDir } from "../core/temp-testkit.ts";
 
 const ALL: ExtensionName[] = ["quack", "httpfs", "ducklake", "postgres", "sqlite"];
 const ext = extensionsReady(ALL);
@@ -103,7 +104,7 @@ interface Project { root: string; state: string; secrets: string; live: string; 
 
 /** A project folder with a live warehouse, its read copy, files/, a .env and a state folder holding a secret-looking file. */
 async function project(): Promise<Project> {
-  const root = realpathSync(mkdtempSync(join(tmpdir(), "croft-modes-")));
+  const root = realpathSync(testDir("modes"));
   cleanup.push(() => rmSync(root, { recursive: true, force: true }));
   const state = join(root, ".croft");
   mkdirSync(join(root, "files"));
@@ -207,7 +208,7 @@ describe("a file that is not the pinned file loads nothing (acceptance 3)", () =
   /** An extension folder of links to the real files, with `name` replaced by `make`'s file. */
   function folderWith(name: ExtensionName, make: (real: string, to: string) => void): string {
     const platform = hostPlatform()!;
-    const dir = mkdtempSync(join(tmpdir(), "croft-extdir-"));
+    const dir = testDir("extdir");
     cleanup.push(() => rmSync(dir, { recursive: true, force: true }));
     for (const n of ALL) {
       const to = extensionPath(dir, n, platform);
@@ -251,7 +252,7 @@ describe("a file that is not the pinned file loads nothing (acceptance 3)", () =
   const loadedNames = async (c: DuckDBConnection) => (await loaded(c)).sort();
 
   test("a missing folder or file: EXTENSION_MISSING, with a hint and a fix, and nothing loaded", async () => {
-    const dir = mkdtempSync(join(tmpdir(), "croft-extdir-empty-"));
+    const dir = testDir("extdir-empty");
     cleanup.push(() => rmSync(dir, { recursive: true, force: true }));
     const { error: e, conn } = await failure(dir, "readers");
     expect(e).toBeInstanceOf(CroftError);
@@ -367,7 +368,7 @@ describe("readers profile (server mode)", () => {
   });
 
   withExt("nothing is read from the user's home secret folder (acceptance 4)", async () => {
-    const home = mkdtempSync(join(tmpdir(), "croft-home-"));
+    const home = testDir("home");
     cleanup.push(() => rmSync(home, { recursive: true, force: true }));
     const stored = join(home, ".duckdb", "stored_secrets");
     mkdirSync(stored, { recursive: true });
@@ -564,7 +565,7 @@ describe("a mode that does not fit its profile, differs from the instance, or fa
     const instance = await DuckDBInstance.create(":memory:", instanceConfig("read_write"));
     cleanup.push(() => instance.closeSync());
     const key = `:memory:clean${++seq}`;
-    const empty = mkdtempSync(join(tmpdir(), "croft-extdir-empty-"));
+    const empty = testDir("extdir-empty");
     cleanup.push(() => rmSync(empty, { recursive: true, force: true }));
     const spec = lakeTestSpec(p);
     await expect(connect(instance, { ...spec, mode: { ...spec.mode!, extensionDir: empty } }, key)).rejects.toMatchObject({ problem: { code: "EXTENSION_MISSING" } });
@@ -1009,7 +1010,7 @@ describe("a mode fetches what the folder lacks from DuckDB, before it locks (D19
   withExt("opening a readers' mode on an empty folder fetches its files, loads them with DuckDB's signature check on, and works", async () => {
     const { repo, restore } = await realRepo();
     try {
-      const empty = mkdtempSync(join(tmpdir(), "croft-extdir-fetch-"));
+      const empty = testDir("extdir-fetch");
       cleanup.push(() => rmSync(empty, { recursive: true, force: true }));
       const p = await project();
       const c = await open(readers(p, { extensionDir: empty }));
@@ -1024,7 +1025,7 @@ describe("a mode fetches what the folder lacks from DuckDB, before it locks (D19
   withExt("after croft's fetch, a fresh instance works with fetching off and the repository unreachable", async () => {
     const { repo, restore } = await realRepo();
     try {
-      const dir = mkdtempSync(join(tmpdir(), "croft-extdir-fetch-"));
+      const dir = testDir("extdir-fetch");
       cleanup.push(() => rmSync(dir, { recursive: true, force: true }));
       const fetched = await fetchExtensions(["httpfs", "quack"], { dir, log: () => {} });
       expect(fetched.map((f) => f.downloaded)).toEqual([true, true]);
@@ -1046,7 +1047,7 @@ describe("a mode fetches what the folder lacks from DuckDB, before it locks (D19
   withExt("a locked instance never fetches: reopening it asks the repository for nothing, even with its files gone", async () => {
     const { repo, restore } = await realRepo();
     try {
-      const dir = mkdtempSync(join(tmpdir(), "croft-extdir-fetch-"));
+      const dir = testDir("extdir-fetch");
       cleanup.push(() => rmSync(dir, { recursive: true, force: true }));
       const p = await project();
       const instance = await DuckDBInstance.create(":memory:", instanceConfig("read_write"));
@@ -1069,7 +1070,7 @@ describe("a mode fetches what the folder lacks from DuckDB, before it locks (D19
   withExt("a mode that does not fit its profile is refused before anything is downloaded", async () => {
     const { repo, restore } = await realRepo();
     try {
-      const dir = mkdtempSync(join(tmpdir(), "croft-extdir-fetch-"));
+      const dir = testDir("extdir-fetch");
       cleanup.push(() => rmSync(dir, { recursive: true, force: true }));
       const p = await project();
       const instance = await DuckDBInstance.create(":memory:", instanceConfig("read_write"));
@@ -1085,7 +1086,7 @@ describe("a mode fetches what the folder lacks from DuckDB, before it locks (D19
   withExt("a file that is there but wrong is refused, not replaced behind the user's back", async () => {
     const { repo, restore } = await realRepo();
     try {
-      const dir = mkdtempSync(join(tmpdir(), "croft-extdir-fetch-"));
+      const dir = testDir("extdir-fetch");
       cleanup.push(() => rmSync(dir, { recursive: true, force: true }));
       const bad = extensionPath(dir, "httpfs", hostPlatform()!);
       mkdirSync(dirname(bad), { recursive: true });

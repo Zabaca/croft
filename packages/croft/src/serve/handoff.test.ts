@@ -1,7 +1,6 @@
 import { afterAll, describe, expect, test } from "bun:test";
 import { spawn } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, realpathSync, rmSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { existsSync, mkdirSync, readdirSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { CroftError } from "../core/errors.ts";
 import { bootId, currentIdentity, procStart } from "../core/proc.ts";
@@ -9,6 +8,7 @@ import { intentDir, intentFileName } from "../db/intent.ts";
 import { cleanup, spawnIdle, writeIntent } from "../read/testkit.ts";
 import { drain, IntentWatch } from "./handoff.ts";
 import { Admission } from "./queue.ts";
+import { testDir } from "../core/temp-testkit.ts";
 
 afterAll(cleanup);
 
@@ -17,7 +17,7 @@ const dirs: string[] = [];
 afterAll(() => dirs.forEach((d) => rmSync(d, { recursive: true, force: true })));
 
 function stateDir(): string {
-  const d = realpathSync(mkdtempSync(join(tmpdir(), "croft-handoff-")));
+  const d = realpathSync(testDir("handoff"));
   dirs.push(d);
   return d;
 }

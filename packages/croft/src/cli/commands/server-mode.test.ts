@@ -3,7 +3,7 @@
 // where the filesystem cannot clone; the serve banner says what it answers from. The filesystem is simulated by the `cp`
 // the policy tries (a script), and the warehouse's size by a sparse file, because the policy reads only its size.
 import { afterAll, describe, expect, test } from "bun:test";
-import { chmodSync, mkdtempSync, realpathSync, rmSync, truncateSync, utimesSync, writeFileSync } from "node:fs";
+import { chmodSync, realpathSync, rmSync, truncateSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { SELF_ROOT } from "../launcher.ts";
@@ -14,6 +14,7 @@ import { defaultDeps, type DoctorDeps, formatDoctor, runDoctor } from "./doctor.
 import { cleanup, cli, makeProject, seed, type TestProject } from "./inspect-testkit.ts";
 import { formatBanner, quackLogLine, type ServeData } from "./serve.ts";
 import { collectStatus, formatStatus } from "./status.ts";
+import { testDir } from "../../core/temp-testkit.ts";
 
 const scratch: string[] = [];
 afterAll(async () => {
@@ -27,7 +28,7 @@ const AT = "2026-09-24T17:05:00.000Z"; // 10:05 in Los Angeles
 
 /** A `cp` that cannot clone, as on ext4: it refuses the clone flags and otherwise copies. */
 function cpWithoutClone(): string {
-  const dir = realpathSync(mkdtempSync(join(tmpdir(), "croft-cp-")));
+  const dir = realpathSync(testDir("cp"));
   scratch.push(dir);
   const f = join(dir, "cp");
   writeFileSync(f, '#!/bin/sh\nfor a in "$@"; do case "$a" in -c|--reflink=always) echo "clone not supported" >&2; exit 1;; esac; done\nexec /bin/cp "$@"\n');
@@ -120,7 +121,7 @@ describe("croft doctor", () => {
 
   test("where the copy clones, nothing is said about cost", async () => {
     const p = serverProject({ bytes: 5 * GB, copyAt: "2026-09-24T17:00:00.000Z" });
-    const cp = join(realpathSync(mkdtempSync(join(tmpdir(), "croft-cp-"))), "cp");
+    const cp = join(realpathSync(testDir("cp")), "cp");
     scratch.push(join(cp, ".."));
     writeFileSync(cp, '#!/bin/sh\nfor a in "$@"; do src="$dst"; dst="$a"; done\nexec /bin/cp "$src" "$dst"\n');
     chmodSync(cp, 0o755);

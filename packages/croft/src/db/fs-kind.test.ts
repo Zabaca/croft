@@ -1,11 +1,11 @@
 import { describe, expect, test } from "bun:test";
-import { mkdtempSync, realpathSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { realpathSync } from "node:fs";
 import { join } from "node:path";
 import { CroftError } from "../core/errors.ts";
 import {
   assertSafeFilesystem, filesystemKind, folderKind, type FsProbe, parseMacMounts, parseProcMounts, realProbe, unsafeLabel,
 } from "./fs-kind.ts";
+import { testDir } from "../core/temp-testkit.ts";
 
 const PROC_MOUNTS = `overlay / overlay rw,relatime,lowerdir=/x,upperdir=/y,workdir=/z 0 0
 proc /proc proc rw,nosuid,nodev,noexec,relatime 0 0
@@ -219,7 +219,7 @@ describe("assertSafeFilesystem", () => {
   });
 
   test("the real probe on this machine's temp folder: a known, safe file system", () => {
-    const dir = realpathSync(mkdtempSync(join(tmpdir(), "croft-fskind-")));
+    const dir = realpathSync(testDir("fskind"));
     const k = filesystemKind(join(dir, "warehouse.duckdb"), realProbe);
     expect(k.unsafe).toBeNull();
     if (process.platform === "darwin" || process.platform === "linux") expect(k.type).toBeString();
