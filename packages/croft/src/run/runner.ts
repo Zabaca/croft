@@ -615,15 +615,17 @@ async function afterRun(o: RunnerOptions, out: RunOutcome): Promise<void> {
   // A lake keeps itself short (D150): a pass runs here when the last one is old enough. It never fails the run; a pass that fails is kept
   // for croft status and croft doctor. It comes last, so the run's own result and its notification never wait for it.
   const maintain = async () => {
-    // A lake the run could not read is not attached again for its maintenance.
-    if (!o.project.config.lake || out.problems.some((p) => p.code === "LAKE_UNREAD")) return;
+    // A lake the run could not read is not attached again for its maintenance, and a stopped run starts nothing more.
+    if (!o.project.config.lake || o.signal?.aborted || leftBehind.lake || out.problems.some((p) => p.code === "LAKE_UNREAD")) return;
     const now = (o.now ?? clockNow)();
-    await quietly(async () => {
+    // A stop during a pass does not wait for one that a silent lake leaves hanging: the alert comes after this.
+    const ending = stoppedEnding(o.signal, { onLeft: () => { leftBehind.lake = true; } });
+    await ending(() => quietly(async () => {
       if (o.hooks?.maintainLake) return o.hooks.maintainLake(o.project, o.env, now);
       const { maintainIfDue, retryKnob } = await import("../db/lake-pass.ts");
       // A lake another machine holds by now is left to a later pass: a run does not wait for it here.
       return maintainIfDue(o.project, o.env, { now, isTTY: false, waitMs: 0, ...retryKnob(process.env) });
-    });
+    }));
   };
   const scheduled = o.trigger === "schedule";
   const told = failuresOf(out);
@@ -815,7 +817,7 @@ async function runSteps(o: RunnerOptions): Promise<RunOutcome> {
       }));
       checkRunFlags(plan, o);
       plan = await withProjectChecks(plan, project, env);
-      rec = await reconcile({ db: runs, warehouse });
+      rec = await reconcile({ db: runs, warehouse, ...(o.signal ? { signal: o.signal } : {}) });
       for (const dir of rec.stagingDirs) rmSync(dir, { recursive: true, force: true });
       pruneStaging(paths.stateDir, runs);
       fromSkips = await checkFrom(plan, o, warehouse);
@@ -843,7 +845,10 @@ async function runSteps(o: RunnerOptions): Promise<RunOutcome> {
     const onLeaseLost = () => runAc.abort(lease!.signal.reason);
     if (lease?.signal.aborted) onLeaseLost();
     else lease?.signal.addEventListener("abort", onLeaseLost, { once: true });
-    await lease?.tag(runId);
+    if (lease) {
+      const held = lease;
+      await ending(() => held.tag(runId));
+    }
 
     const reserved = stateDirProblem(project);
     const problems: Problem[] = [...(reserved ? [reserved] : []), ...rec.problems, ...plan.problems, ...overdue];

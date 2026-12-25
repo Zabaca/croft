@@ -37,8 +37,9 @@ const SLEEPS: Record<string, number> = {
   "src/db/lake-lease-keeper.test.ts": 3,
   // A store that answers some downloads late while one fails, and time for one left running to write: the delays under test (D220).
   "src/db/lake-backup.test.ts": 2,
-  // One of the two is in an asset it writes, which polls for the file that lets it go on: a wait for a state.
-  "src/db/lake-lease-steps.test.ts": 2,
+  // One is in an asset it writes, which polls for the file that lets it go on: a wait for a state. One is how far into a
+  // long statement a run is stopped: nothing says that a statement has begun.
+  "src/db/lake-lease-steps.test.ts": 3,
   "src/db/lake-steps.test.ts": 1,
   "src/db/lake.test.ts": 2,
   "src/db/mode-testkit.ts": 4,

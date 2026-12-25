@@ -52,9 +52,17 @@ On Ctrl-C, SIGTERM or SIGHUP the run is stopped, recorded and alerted, and exits
 whole process group is fine: repeats are ignored, and only a second Ctrl-C two seconds or more after the first signal
 ends croft at once, with no alert. A post sent after the stop gets one try of 5 s; one already on its way keeps its
 10 s, since it may arrive. So croft is done well within a 30 s stop grace (a secretsFrom command that must run for the
-address adds its own time). After SIGKILL nothing is sent, and a running after command is left running. A lake whose
-catalog does not answer is not waited for: what waits 5 s after the stop is given up, and the run's record stays on this
-machine, with LAKE_HISTORY_UNSENT, until a later command sends it.
+address adds its own time). After SIGKILL nothing is sent, and a running after command is left running.
+
+On a lake, the statement under way is interrupted, so the run still records how it ended and gives the lake up. What
+has not answered 5 s after the stop (a catalog that has gone silent, or a statement that takes long to interrupt) is
+left behind: the run's record stays on this machine, with LAKE_HISTORY_UNSENT, until a later command sends it, and the
+lake stays held until its lease runs out, about 2 minutes. A stopped run starts no maintenance.
+
+One stop outlasts the 30 s: one that arrives while a commit is on its way to a catalog that does not answer. croft waits
+for that answer, since whether the commit landed is not to be guessed, and ends after about 3 minutes (161 s measured)
+with exit 4 and LAKE_LEASE_LOST. Under a 30 s grace it is killed first, and no alert is sent. The rows are right either
+way: the next run reads what landed.
 
 A run killed while its after command runs (SIGKILL, that second Ctrl-C, the machine going down) stays "succeeded": only
 the missing ping tells at once. croft status and croft logs <runId> then say that the command never finished, once

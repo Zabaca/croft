@@ -280,6 +280,8 @@ export async function giveUpLease(lease: { release(): Promise<void> }): Promise<
 
 /** How long a lake's statement may take to answer a stop before croft goes on without it. */
 const STOP_ANSWER_MS = 5_000;
+/** How often a statement is told to stop until its work is over. */
+const INTERRUPT_EVERY_MS = 200;
 
 /** `p`, or a rejection as soon as `signal` aborts (p keeps running; its outcome is then ignored). */
 function untilAborted<T>(p: Promise<T>, signal: AbortSignal): Promise<T> {
@@ -501,23 +503,31 @@ export class DuckWarehouse implements Warehouse {
       }
       if (--this.leases === 0) this.scheduleClose();
     });
-    return this.lake && signal ? await this.unlessUnanswered(work, signal) : await work;
+    return this.lake && signal ? await this.unlessUnanswered(work, signal, () => conn) : await work;
   }
 
   /** Stops that a lease was not waited for after: nothing of it may commit any more. */
   private readonly gaveUp = new WeakSet<AbortSignal>();
   /** Commits sent and not yet answered. */
   private committing = 0;
+  /** Connections a stop must not interrupt: a write rolling back, and a body with transactions of its own. */
+  private readonly uninterruptible = new WeakSet<DuckDBConnection>();
 
   /**
-   * `work` on a lake; or the stop's error, once a stop has waited STOP_ANSWER_MS for it: a statement the catalog never
-   * answers hears no abort, and the run has a service manager's 30 s to end in. The work is left running, holding what
-   * it holds, and commits nothing from then on. A commit already sent is waited for, since whether it landed is not to
-   * be guessed.
+   * `work` on a lake, told to stop by a stop. Its statement is interrupted, so that the lease is let go of as after any
+   * error and the run can still tell the lake how it ended. Never while a COMMIT is out (DuckLake's is several messages,
+   * and whether it landed is not to be guessed). Asked again until the work is over, since an interrupt that falls
+   * between two statements is lost.
+   *
+   * A statement the catalog never answers hears no interrupt, and the run has a service manager's 30 s to end in: once a
+   * stop has waited STOP_ANSWER_MS the work is left running, holding what it holds, this fails with the stop's error, and
+   * the work commits nothing from then on.
    */
-  private unlessUnanswered<T>(work: Promise<T>, signal: AbortSignal): Promise<T> {
+  private unlessUnanswered<T>(work: Promise<T>, signal: AbortSignal, conn: () => DuckDBConnection | undefined): Promise<T> {
     return new Promise<T>((resolve, reject) => {
       let timer: ReturnType<typeof setTimeout> | undefined;
+      let again: ReturnType<typeof setInterval> | undefined;
+      let interrupted = false;
       const giveUp = () => {
         if (this.committing > 0) {
           timer = setTimeout(giveUp, 500);
@@ -527,16 +537,33 @@ export class DuckWarehouse implements Warehouse {
         leftBehind.lake = true;
         reject(waitAborted(signal));
       };
-      // Only for a stop: a step's timeout or a lost lake has its own way out.
-      const stopped = () => {
-        if ((signal.reason as { code?: unknown } | undefined)?.code === "INTERRUPTED") timer = setTimeout(giveUp, STOP_ANSWER_MS);
+      const interrupt = () => {
+        const c = conn();
+        if (!c || this.committing > 0 || this.uninterruptible.has(c)) return;
+        interrupted = true;
+        c.interrupt();
       };
-      if (signal.aborted) stopped();
-      else signal.addEventListener("abort", stopped, { once: true });
+      // Only for a stop: a step's timeout or a lost lake has its own way out.
+      const isStop = () => (signal.reason as { code?: unknown } | undefined)?.code === "INTERRUPTED";
+      const stopped = () => {
+        if (!isStop()) return;
+        timer = setTimeout(giveUp, STOP_ANSWER_MS);
+        interrupt();
+        again = setInterval(interrupt, INTERRUPT_EVERY_MS);
+      };
+      // Work begun after the stop is what ends the run, and is not interrupted.
+      if (!signal.aborted) signal.addEventListener("abort", stopped, { once: true });
+      else if (isStop()) timer = setTimeout(giveUp, STOP_ANSWER_MS);
       work.finally(() => {
         clearTimeout(timer);
+        clearInterval(again);
         signal.removeEventListener("abort", stopped);
-      }).then(resolve, reject);
+      }).then(resolve, (e: unknown) => {
+        // What an interrupted statement says (a step's QUERY_FAILED) is the stop's doing. What became of the lake or of
+        // a commit is still said as it is.
+        const code = e instanceof CroftError ? e.code : null;
+        reject(interrupted && code !== "LAKE_LEASE_LOST" && code !== "LAKE_COMMIT_UNCERTAIN" ? waitAborted(signal) : e);
+      });
     });
   }
 
@@ -730,6 +757,8 @@ export class DuckWarehouse implements Warehouse {
         busy: (h, waited) => this.busyError(h ?? { pid: null, program: "croft" }, true, waited, "write"),
         aborted: () => waitAborted(o!.signal!),
       });
+      // Each statement of such a body may be a commit of its own.
+      if (own) this.uninterruptible.add(conn);
       if (own && o?.touchesLake === false) return await fn(this.sqlOver(conn, null));
       const tagged = (tag: string) => `CALL ${LAKE_ALIAS}.set_commit_message('croft', '${tag}')`;
       const reset = async (tag: string) => {
@@ -745,6 +774,7 @@ export class DuckWarehouse implements Warehouse {
         details: { database: this.lake!.label, step: label, ...extra },
       });
       for (let attempt = 0; ; attempt++) {
+        if (!own) this.uninterruptible.delete(conn);
         const tag = o?.commitTag ?? newCommitTag();
         const tx = this.sqlOver(conn, own ? null : new TxGuard({ database: LAKE_ALIAS }));
         let result: T | undefined;
@@ -786,6 +816,7 @@ export class DuckWarehouse implements Warehouse {
           await this.o.afterLakeCommit?.();
           return result as T;
         } catch (e) {
+          this.uninterruptible.add(conn);
           try {
             await conn.run("ROLLBACK");
           } catch {} // already rolled back by a failed COMMIT, or by the body
