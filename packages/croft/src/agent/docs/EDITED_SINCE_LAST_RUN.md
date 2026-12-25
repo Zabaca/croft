@@ -13,9 +13,11 @@ reads as edited, and the next run rebuilds it all the same.
 
 A new Bun alone is not an edit either. croft records what each TypeScript code hash was made from, and when the
 files and what each import loads are the same and only Bun prints them otherwise, it keeps the old hash. It can
-only tell with a record made before the Bun upgrade: upgrade croft first, run croft run once on each machine, then
-upgrade Bun. Moving both at once, or Bun first, leaves nothing to compare with: every asset the two Buns print
-differently reads as edited once, though nothing was edited, and croft run <asset> clears it.
+only tell with a record made before the Bun upgrade: upgrade croft first, then on each machine croft status and
+croft run once, then upgrade Bun. Read the status before that run: an asset it shows as edited runs with the code
+as it now is, and a full-refresh transform rebuilds, paid calls included. Moving both at once, or Bun first, leaves
+nothing to compare with: every asset the two Buns print differently reads as edited once, though nothing was
+edited, and croft run <asset> clears it.
 
 In a lake shared by two Buns, a comment edit may make the machine on the other Bun than the one that built the table
 rebuild it once; then both agree. Keep the machines' files the same: two Buns whose files differ, in comments only too,

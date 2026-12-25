@@ -23,14 +23,22 @@ back. Ask the user first. In the project folder, in this order:
 
 1. Stop what runs croft there: croft schedule pause (if scheduling is on), stop croft serve, and let a run that is
    going end (croft status).
-2. Copy the history first, its -wal and -shm files with it:
+2. Remove overdueAfterHours from croft.json and croft.server.json, if a job sets it: 0.6 answers every command with
+   CONFIG_INVALID while it is there.
+3. Copy the history first, its -wal and -shm files with it:
      mkdir .croft/before-0.6 && cp .croft/runs.sqlite* .croft/before-0.6/
-3. Pin the old version: bun add @zabaca/croft@0.6.0
-4. Set the schema number back:
+4. Pin the old version: bun add @zabaca/croft@0.6.0
+5. Set the schema number back:
      bun -e 'try { new (require("bun:sqlite").Database)(".croft/runs.sqlite",
        {readwrite: true}).run("PRAGMA user_version = 4") }
        catch (e) { console.error(e.message); process.exit(1) }'
-5. Start again what was stopped (croft schedule on).
+6. Start again what was stopped (croft schedule on).
 
 If croft.json sets stateDir, or croft init moved the state folder out of a synced folder, use that folder in place of
-.croft in steps 2 and 4.
+.croft in steps 3 and 5.
+
+No data is lost, but some assets read as edited after a move: the scheduler skips each until croft run <asset> by
+hand, and a full-refresh transform rebuilds in that run, paid calls included. These are an asset that imports the
+project's own code by a "#subpath", the project's package name or a tsconfig baseUrl path, after going back and again
+after upgrading again; and, where Bun moved since the upgrade, a TypeScript asset the two Buns print differently,
+after going back. Say so before going back.

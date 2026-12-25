@@ -29,12 +29,44 @@ The global `croft` is only a launcher. Every project pins its own croft version 
 
 Read this before you change the version a project pins.
 
-The first 0.7 command in a project upgrades its state folder, and croft 0.6 then refuses the folder with `DB_NEWER_FORMAT`. To go back to 0.6, do this in the project folder, in this order:
+### Before you upgrade
+
+Stop `croft serve`, and start it again after. A 0.6 server left running stays up while its scheduled runs stop, and only its own log says why.
+
+In a lake on Postgres:
+
+- Every machine runs one croft version: upgrade every machine that writes the lake at the same time. 0.6 takes no turns, so beside 0.7 both can write at once.
+- From 0.7 on, anyone with the lake's reader login can read what each machine's runs did: the command line, the errors (which can quote rows) and the last lines of a failed step's or `after` command's log. They stay at least 90 days, and each job's last 20 runs however old. `.env` values and what reads as a secret are taken out, by shape, which is not a promise (`croft docs lake`). Runs from before the upgrade stay on their machine.
+- The writer's login makes a table, `public.croft_lease`, at its first 0.7 run. A login that may not create in `public` is refused with `LAKE_ATTACH_FAILED`, and nothing runs. For such a login, the database's owner runs this once, with the lake's two logins in place of `<writer>` and `<reader>`. The error prints it without the last line, and without that line `croft backup` cannot dump the catalog.
+
+```sql
+CREATE TABLE IF NOT EXISTS public.croft_lease (name text PRIMARY KEY, holder text NOT NULL,
+  fence bigint NOT NULL, run_id text, what text NOT NULL, host text NOT NULL,
+  taken_at timestamptz NOT NULL, expires_at timestamptz NOT NULL,
+  clean boolean NOT NULL DEFAULT false, dead text);
+GRANT SELECT, INSERT, UPDATE, DELETE ON public.croft_lease TO <writer>;
+GRANT SELECT ON public.croft_lease TO <reader>;
+```
+
+### The order
+
+croft first, then on each machine `croft status` and after it `croft run` once, then Bun.
+
+Read `croft status` before that run. An asset it shows as edited runs with the code as it now is, and a full-refresh transform rebuilds its whole table, paid calls included. So look at its files first.
+
+croft 0.7 records what each TypeScript asset's code hash was made from, so that a later move of Bun is not taken for an edit; a Bun moved together with croft, or before it, leaves nothing to compare with.
+
+Two things can read differently after the upgrade. An asset that imports the project's own code by a `"#subpath"`, by the package's name or by a tsconfig `baseUrl` path reads as edited once (`croft docs EDITED_SINCE_LAST_RUN`), and a test with `@zabaca/croft/test` that sent through `node:http`, or read a secret it should not have, now fails (`croft docs testing`).
+
+### Going back to 0.6
+
+The first 0.7 command in a project upgrades its state folder, and croft 0.6 then refuses the folder with `DB_NEWER_FORMAT`. To go back, do this in the project folder, in this order, on every machine of a lake:
 
 1. Stop what runs croft there: `croft schedule pause` if scheduling is on, stop `croft serve`, and let a run that is going end (`croft status`).
-2. Copy the history first, with its `-wal` and `-shm` files.
-3. Pin the old version and set the schema number back.
-4. Start again what you stopped (`croft schedule on`).
+2. Remove `overdueAfterHours` from `croft.json` and `croft.server.json`, if a job sets it. 0.6 answers every command with `CONFIG_INVALID` while it is there.
+3. Copy the history first, with its `-wal` and `-shm` files.
+4. Pin the old version and set the schema number back.
+5. Start again what you stopped (`croft schedule on`).
 
 ```sh
 mkdir .croft/before-0.6 && cp .croft/runs.sqlite* .croft/before-0.6/
@@ -44,13 +76,12 @@ bun -e 'try { new (require("bun:sqlite").Database)(".croft/runs.sqlite",
   catch (e) { console.error(e.message); process.exit(1) }'
 ```
 
-If `croft.json` sets `stateDir`, or `croft init` moved the state folder out of a synced folder, use that folder in place of `.croft` in both commands. 0.7 added columns that 0.6 does not read, so nothing is lost, and upgrading again needs nothing.
+If `croft.json` sets `stateDir`, or `croft init` moved the state folder out of a synced folder, use that folder in place of `.croft` in both commands. 0.7 added columns that 0.6 does not read, so no data is lost.
 
-Upgrade in this order: croft first, then `croft run` once on each machine, then Bun. croft 0.7 records what each TypeScript asset's code hash was made from, so that a later move of Bun is not taken for an edit; a Bun moved together with croft, or before it, leaves nothing to compare with.
+Some assets read as edited after a move, though. The scheduler skips each until you run it by hand, and that run is a run of edited code: a full-refresh transform rebuilds, and pays again.
 
-In a lake on Postgres, every machine runs one croft version: upgrade every machine that writes it at the same time, and go back on all of them together. 0.6 takes no turns, so beside 0.7 both can write at once.
-
-Two things can read differently after the upgrade. An asset that imports the project's own code by a `"#subpath"`, by the package's name or by a tsconfig `baseUrl` path reads as edited once (`croft docs EDITED_SINCE_LAST_RUN`), and a test with `@zabaca/croft/test` that sent through `node:http`, or read a secret it should not have, now fails (`croft docs testing`).
+- An asset that imports the project's own code in one of the three ways above: after going back, and again after upgrading again.
+- After a move of Bun since the upgrade, a TypeScript asset that the two Bun versions print differently: after going back.
 
 ## What it installs
 
