@@ -231,8 +231,10 @@ const restore = lazyCommand({
 const backup = lazyCommand({
   name: "backup",
   summary: "copy the warehouse, run history and trash, as one consistent moment, to a new folder (works while croft serve runs)",
-  usage: "croft backup [<dir>]",
-  options: {},
+  usage: "croft backup [<dir>] [--allow-missing]",
+  options: {
+    "allow-missing": { type: "boolean", description: "a lake project: keep the backup although the lake has lost files its catalog names, marked incomplete (ask the user first)" },
+  },
   maxPositionals: 1,
 }, async () => (await import("./backup.ts")).backup);
 

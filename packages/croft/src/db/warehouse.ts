@@ -41,6 +41,7 @@ import { testPause } from "./test-pause.ts";
 import {
   isCommitFailure, isConflict, isConnectionError, LAKE_RETRY, type LakeConnection, lakeBackoffMs, landedTag, LakeWriteLock, newCommitTag, TX_VARIABLE, WRITER_PREFIX, writerKey, writerRecord, type Crossing,
 } from "./lake.ts";
+import { lakeFileMissing } from "./lake-file-missing.ts";
 import { LAKE_ALIAS, modeSecrets, scrub, scrubThrown } from "./modes.ts";
 import { storeTlsError } from "./store-tls.ts";
 import { now as clockNow } from "../core/time.ts";
@@ -220,7 +221,7 @@ export class LeaseSql implements Sql {
       if (/Cannot prepare multiple statements/.test((e as Error).message)) {
         throw new CroftError("SQL_NOT_ONE_STATEMENT", { message: "croft runs one SQL statement per call", hint: "report this croft bug", details: { sql: sql.slice(0, 200) } });
       }
-      throw e;
+      throw (this.lake && lakeFileMissing(e)) || e;
     }
     try {
       const type = stmt.statementType;
@@ -239,7 +240,7 @@ export class LeaseSql implements Sql {
       } catch (e) {
         if (this.guard) this.failed ??= e as Error;
         await this.mended(e);
-        throw e;
+        throw (this.lake && lakeFileMissing(e)) || e;
       }
       this.guard?.record(type, sql);
       return out;

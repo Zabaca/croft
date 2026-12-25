@@ -351,6 +351,8 @@ export function deletedByCroft(runs: Pick<RunsDb, "sqlite" | "catalogGet">, asse
 
 /** INTERNAL_ERROR when the trash could not be written: the destructive change must not go ahead. */
 export function trashFailed(asset: string, e: unknown): CroftError {
+  // The rows could not be read for want of a file of the lake (D220): that is what to say, not that the trash failed.
+  if (e instanceof CroftError && e.code === "LAKE_FILE_MISSING") return e;
   return new CroftError("INTERNAL_ERROR", {
     asset,
     message: `could not move ${asset} to the trash: ${(e as Error)?.message ?? String(e)}`,

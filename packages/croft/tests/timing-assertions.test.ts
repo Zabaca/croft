@@ -35,6 +35,8 @@ const SLEEPS: Record<string, number> = {
   "src/db/backup.test.ts": 2,
   // The keeper's presses of Ctrl-C are that far apart and then nothing may happen; a backup's mark stays lost past its keeper's time.
   "src/db/lake-lease-keeper.test.ts": 3,
+  // A store that answers some downloads late while one fails, and time for one left running to write: the delays under test (D220).
+  "src/db/lake-backup.test.ts": 2,
   "src/db/lake-lease-steps.test.ts": 1,
   "src/db/lake-steps.test.ts": 1,
   "src/db/lake.test.ts": 2,
