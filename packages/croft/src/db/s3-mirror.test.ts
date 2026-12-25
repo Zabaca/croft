@@ -106,7 +106,7 @@ describe("a store that does not answer", () => {
   /** What downloadObject, a listing and a size make of a server that says `answer` to whatever is asked, and hangs up. */
   async function against(answer: string): Promise<unknown[]> {
     const { createServer } = await import("node:net");
-    const server = createServer((c) => { c.once("data", () => { c.write(answer); setTimeout(() => c.destroy(), 20); }); });
+    const server = createServer((c) => { c.once("data", () => c.end(answer)); });
     await new Promise<void>((done) => server.listen(0, "127.0.0.1", done));
     const a = access({ endpoint: `127.0.0.1:${(server.address() as { port: number }).port}` });
     const failure = (p: Promise<unknown>) => p.then(() => "it was taken for an answer", (e: unknown) => e);

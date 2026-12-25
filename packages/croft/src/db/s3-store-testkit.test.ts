@@ -4,6 +4,7 @@ import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { until } from "../run/testkit.ts";
 import { startS3, type TestS3 } from "./mode-testkit.ts";
 
 let s3: TestS3;
@@ -61,15 +62,14 @@ describe("the test store", () => {
   test("it ends when the process that started it is gone", async () => {
     const root = mkdtempSync(join(tmpdir(), "croft-s3-orphan-"));
     const script = `const c = Bun.spawn([process.execPath, ${JSON.stringify(join(import.meta.dir, "s3-store-testkit.ts"))}, "--root", ${JSON.stringify(root)}], { stdout: "pipe" });
-      await c.stdout.getReader().read(); console.log(c.pid); await Bun.sleep(60_000);`;
+      await c.stdout.getReader().read(); console.log(c.pid); await c.exited;`;
     const starter = Bun.spawn([process.execPath, "-e", script], { stdout: "pipe", stderr: "inherit" });
     const pid = Number(new TextDecoder().decode((await starter.stdout.getReader().read()).value));
     try {
       expect(alive(pid)).toBe(true);
       starter.kill("SIGKILL");
       await starter.exited;
-      for (let i = 0; i < 100 && alive(pid); i++) await Bun.sleep(100);
-      expect(alive(pid)).toBe(false);
+      await until(() => !alive(pid));
     } finally {
       if (alive(pid)) process.kill(pid, "SIGKILL");
       rmSync(root, { recursive: true, force: true });
