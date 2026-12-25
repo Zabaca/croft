@@ -23,7 +23,7 @@ import type { Project } from "../project/root.ts";
 import { setTimeout as sleep } from "node:timers/promises";
 import { catalogTls } from "./catalog-tls.ts";
 import { type LeaseSpec, leaseSpec } from "./lake-lease.ts";
-import { LAKE_ALIAS, type ModeSpec, REFUSED, TLS_REFUSED } from "./modes.ts";
+import { DENIED, LAKE_ALIAS, type ModeSpec, REFUSED, TLS_REFUSED } from "./modes.ts";
 import { CROFT_VERSION } from "./state.ts";
 import { storeCaFile } from "./store-tls.ts";
 
@@ -114,7 +114,7 @@ const CONNECTION = /server closed the connection|no connection to the server|con
 export function isConnectionError(e: unknown): boolean {
   const text = messageOf(e);
   // A server that answered and refused the login or the key is not a connection that dropped: waiting does not change its answer.
-  return CONNECTION.test(text) && !REFUSED.test(text) && !TLS_REFUSED.test(text);
+  return CONNECTION.test(text) && !REFUSED.test(text) && !TLS_REFUSED.test(text) && !DENIED.test(text);
 }
 
 /** A commit DuckLake could not finish. Its cause may be a dropped connection or a conflict, and whether it landed is not known. */

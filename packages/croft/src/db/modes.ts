@@ -344,7 +344,7 @@ export function libpqLimits(env: Record<string, string | undefined> = process.en
 /** Create the lake's two named secrets and attach it; the password and keys are in the statements below and nowhere else. */
 export async function attachLake(conn: DuckDBConnection, lake: LakeSpec, secrets: string[]): Promise<void> {
   const { catalog, data, access } = lake;
-  const fail = (e: unknown) => lakeFailure(e, secrets, access, catalog.sslMode, { host: catalog.host, port: catalog.port, database: catalog.database });
+  const fail = (e: unknown) => lakeFailure(e, secrets, access, catalog.sslMode, { host: catalog.host, port: catalog.port, database: catalog.database, user: catalog.user });
   // sslmode and sslrootcert are libpq connection parameters, which the postgres extension reads from the secret [V: 2.0.0, a Postgres with
   // TLS]. libpq reads the CA file itself, outside DuckDB's file system, so the lock's allowed_directories neither needs nor gets it.
   const tls = [...(catalog.sslMode ? [`SSLMODE ${q(catalog.sslMode)}`] : []), ...(catalog.sslRootCert ? [`SSLROOTCERT ${q(catalog.sslRootCert)}`] : [])];
@@ -430,6 +430,33 @@ const NOT_CREATED = /Existing DuckLake .* does not exist|creating a new DuckLake
  *  is down or unreachable is not one of these: that is mended by waiting. */
 export const REFUSED = /password authentication failed|authentication failed|no pg_hba|role "[^"]*" does not exist|database "[^"]*" does not exist|InvalidAccessKeyId|SignatureDoesNotMatch|AccessDenied|HTTP 40[13]/i;
 
+/** Postgres's refusal of something in the catalog to a login that lacks the right. DuckDB says it in the words of a failed connection ("Failed to
+ *  prepare COPY", "Failed to read inlined data"), and it is none: the same statement is refused again. */
+export const DENIED = /permission denied for (table|relation|schema|sequence|database) "?([\w$.]+)"?/i;
+
+/** That refusal as croft says it, or null for any other error. `catalog.user` is the login that asked, `access` which of the lake block's two. */
+export function catalogDenied(e: unknown, catalog: { host: string; port: number; database: string; user: string }, access: "write" | "read", secrets: readonly string[] = []): CroftError | null {
+  const text = e instanceof Error ? e.message : String(e);
+  const m = DENIED.exec(text);
+  if (!m) return null;
+  const [, kind, name] = m as unknown as [string, string, string];
+  const login = catalog.user;
+  const role = `"${login.replaceAll('"', '""')}"`;
+  const what = `${kind.toLowerCase()} ${name}`;
+  const fix = kind.toLowerCase() === "schema" ? `GRANT ${access === "write" ? "CREATE" : "USAGE"} ON SCHEMA ${name} TO ${role};`
+    : access === "read" ? `GRANT SELECT ON ALL TABLES IN SCHEMA public TO ${role};` : null;
+  const hint = fix === null ? `the lake's writer login must own the catalog's tables: ask whoever runs the Postgres to see who owns ${name} (croft docs lake)`
+    : access === "write" ? `ask whoever runs the Postgres to run, once: ${fix} (croft docs lake)`
+    : `the machine that writes the lake gives the reader login what it lacks when it next writes (croft run there, on a croft newer than 0.7.0). If it is still refused, ask whoever runs the Postgres to run, once: ${fix} (croft docs lake)`;
+  return new CroftError("LAKE_ATTACH_FAILED", {
+    message: scrub(`the catalog ${catalog.host}:${catalog.port}/${catalog.database} refused the login ${login} the ${what}: permission denied`, secrets),
+    hint,
+    retryable: false,
+    fix: { kind: "manual", description: fix ? `whoever runs the Postgres runs: ${fix}` : `give ${name} to the writer's login`, requiresHuman: true },
+    details: { refused: true, login, denied: what },
+  });
+}
+
 /** libpq's and OpenSSL's words for a TLS check that failed (an unverifiable certificate, a name it was not issued for, a server with no
  *  TLS when TLS is required) [V: 2.0.0, a Postgres with TLS and one without]. Waiting does not change the answer, so it is not a
  *  connection that dropped (isConnectionError) and is not retried. */
@@ -481,11 +508,13 @@ export function catalogMismatch(raw: string, secrets: readonly string[], catalog
 
 /** DuckDB's refusal to attach a lake, with every credential taken out of the text. `sslMode` is the catalog's, for the hint of a TLS refusal;
  *  `catalog` names the database, for the mismatch of a lake that is not this one's. */
-function lakeFailure(e: unknown, secrets: readonly string[], access?: "write" | "read", sslMode?: string, catalog?: { host: string; port: number; database: string }): CroftError {
+function lakeFailure(e: unknown, secrets: readonly string[], access?: "write" | "read", sslMode?: string, catalog?: { host: string; port: number; database: string; user: string }): CroftError {
   // The limits croft adds to the conninfo are quoted back in DuckDB's message, ahead of the reason it is read for.
   const raw = (e instanceof Error ? e.message : String(e)).replaceAll(libpqLimits(), "");
   const mismatch = catalogMismatch(raw, secrets, catalog);
   if (mismatch) return mismatch;
+  const denied = catalog && access ? catalogDenied(raw, catalog, access, secrets) : null;
+  if (denied) return denied;
   const tls = TLS_REFUSED.test(raw);
   // With several addresses for one host name (localhost: ::1 and 127.0.0.1) libpq lists each failure on a line of its own, and DuckDB's
   // first line can be the one about an address nobody listens on; the line about the TLS check is the one that says what to fix.

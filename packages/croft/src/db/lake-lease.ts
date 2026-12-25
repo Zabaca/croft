@@ -220,11 +220,9 @@ class KeeperClient {
 function refused(spec: LeaseSpec, r: Extract<Reply, { why: "error" }>): CroftError {
   // A writer that may not create in `public` (Postgres 15 and later grant it to no one). croft makes its lease there
   // and DuckLake tables of its own, so the grant is what it needs: the table alone would let a run through without them.
-  // The default privileges are for a reader that has none: what the writer makes from now on, pg_dump and queries read.
+  // What the reader needs, the next command grants as it takes the lease (the keeper, D221).
   const noCreate = /permission denied for schema/i.test(r.message);
-  const role = (user: string) => `"${user.replaceAll('"', '""')}"`;
-  const grants = [`GRANT CREATE ON SCHEMA public TO ${role(spec.writer)};`,
-    ...spec.readers.map((reader) => `ALTER DEFAULT PRIVILEGES FOR ROLE ${role(spec.writer)} IN SCHEMA public GRANT SELECT ON TABLES TO ${role(reader)};`)].join(" ");
+  const writer = `"${spec.writer.replaceAll('"', '""')}"`;
   // A table someone else owns, that lacks a column: only its owner may add it.
   const notOwner = /must be owner of table/i.test(r.message);
   const unreached = UNREACHED_CODES.has(r.code ?? "");
@@ -232,7 +230,7 @@ function refused(spec: LeaseSpec, r: Extract<Reply, { why: "error" }>): CroftErr
     message: unreached ? `croft could not reach the catalog of ${spec.label} to take its hold on the lake`
       : `croft could not take its hold on ${spec.label}: ${r.message}`,
     hint: unreached ? "check that this machine can reach the lake's Postgres (network, VPN, firewall), then run the command again"
-      : noCreate ? `the lake's writer login may not create tables in public, where croft and DuckLake make theirs: ask whoever runs the Postgres to run, once: ${grants} (croft docs lake)`
+      : noCreate ? `the lake's writer login may not create tables in public, where croft and DuckLake make theirs: ask whoever runs the Postgres to run, once: GRANT CREATE ON SCHEMA public TO ${writer}; (croft docs lake)`
       : notOwner ? `the table ${LEASE_TABLE} was made by an older croft and lacks a column: ask its owner to run, once: ${LEASE_UPGRADE}; (croft docs lake)`
       : "the lake's writer login must be able to create, read and update the table public.croft_lease (croft docs lake)",
     retryable: unreached,

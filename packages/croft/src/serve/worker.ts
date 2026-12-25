@@ -62,7 +62,7 @@ import { CroftError } from "../core/errors.ts";
 import type { Problem, Sql } from "../core/types.ts";
 import { connect, lockConflict, newerStorage, openInstance, openMemoryInstance, type SandboxSpec } from "../db/connect.ts";
 import { isConnectionError } from "../db/lake.ts";
-import { LAKE_ALIAS, type LakeLocalMode, type LakeMode, lakeReadersMode, modeSecrets, READ_COPY_ALIAS, READERS_VIEWS_DB, scrubThrown } from "../db/modes.ts";
+import { LAKE_ALIAS, type LakeLocalMode, type LakeMode, catalogDenied, lakeReadersMode, modeSecrets, READ_COPY_ALIAS, READERS_VIEWS_DB, scrubThrown } from "../db/modes.ts";
 import { checkFormat } from "../db/state.ts";
 import { type ColumnInfo, renderRows, renderValueRows, resultShape, typeName } from "../db/values.ts";
 import { mapQueryError, toDuck, wireSafe } from "../read/select.ts";
@@ -557,7 +557,11 @@ class Host {
 
   /** An error with the lake's credentials taken out (a lake worker holds the read-only login and key; the rest of the error is kept). */
   private clean(e: unknown): unknown {
-    return this.lake && this.spec?.mode ? scrubThrown(e, modeSecrets(this.spec.mode)) : e;
+    const m = this.spec?.mode;
+    if (!this.lake || !m) return e;
+    // A table of the catalog the read-only login may not read is said as that (db/modes.ts catalogDenied).
+    const denied = m.kind === "lake" || m.kind === "lake-readers" ? catalogDenied(e, m.lake.catalog, "read") : null;
+    return scrubThrown(denied ?? e, modeSecrets(m));
   }
 
   /** A connection, working in `db` when this is the readers' process (the copy for the app token, the views for a key), or in the lake. */

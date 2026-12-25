@@ -17,4 +17,5 @@ What to do:
 - Check that the Postgres and the bucket are up and reachable from this machine (a restart, a network change or a
   firewall are the usual causes), then run the command again. `croft status` shows what the last run wrote.
 - This is not fixed by changing settings or secrets. If the login or key were wrong, the lake would not have attached
-  at all (LAKE_ATTACH_FAILED).
+  at all (LAKE_ATTACH_FAILED), and a login that is refused a table is LAKE_ATTACH_FAILED with `details.denied` (croft
+  0.7.0 gives it as this code, with Postgres's "permission denied" in the message).
