@@ -138,6 +138,21 @@ describe("reconcile", () => {
     expect(r.releasedLeases).toEqual(["customers", "orders", "refs"]);
   });
 
+  test("a stop during the read is thrown, not kept as a warning; the read is given the signal", async () => {
+    await crashedRun();
+    const stop = new AbortController();
+    const why = new CroftError("INTERRUPTED", { message: "the run was stopped by SIGTERM", hint: "run it again" });
+    let given: AbortSignal | undefined;
+    const wh = fakeWarehouse({ writes: [] });
+    wh.read = (async (_fn: unknown, o?: { signal?: AbortSignal }) => {
+      given = o?.signal;
+      stop.abort(why);
+      throw why;
+    }) as typeof wh.read;
+    await expect(reconcile({ db, warehouse: wh, signal: stop.signal })).rejects.toBe(why);
+    expect(given).toBe(stop.signal);
+  });
+
   test("a dead run becomes crashed; a landed commit becomes ok (recovered); the rest crashed", async () => {
     const run = await crashedRun();
     const other = db.createRun({ trigger: "manual", human: true, argv: ["run"] });   // live, untouched

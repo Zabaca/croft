@@ -88,7 +88,7 @@ import { Confirmations } from "../safety/confirm.ts";
 import { deletedByCroft } from "../safety/trash.ts";
 import { canonicalPath } from "../db/connect.ts";
 import { lakeOption } from "../db/lake.ts";
-import { openWarehouse, type DuckWarehouse } from "../db/warehouse.ts";
+import { giveUpLease, openWarehouse, type DuckWarehouse } from "../db/warehouse.ts";
 import { type Lease, lakeWaitText } from "../db/lake-lease.ts";
 import { allCatalog, type CatalogAsset, cursorState, getCatalog } from "../history/catalog.ts";
 import { acquire, release, tryAcquire, holderOf } from "../history/leases.ts";
@@ -121,7 +121,10 @@ import { backfillUnsupported, buildFirst, isGlob, loadErrors, planRun, type Plan
 import { rebuildQuestion, Rebuilds, rebuildTrashes } from "./rebuild.ts";
 import { redactValue } from "./redact.ts";
 import { sendHistory } from "../history/lake-history.ts";
-import { takeUnsent } from "../history/lake-unsent.ts";
+import { sayUnsent, takeUnsent } from "../history/lake-unsent.ts";
+import { leftBehind } from "../db/lease-lost.ts";
+import { testPause } from "../db/test-pause.ts";
+import { stoppedEnding } from "./stop.ts";
 import { overdueJobs } from "../schedule/overdue.ts";
 import { runSqlStep } from "./sql.ts";
 import { staleReasons } from "./staleness.ts";
@@ -612,15 +615,17 @@ async function afterRun(o: RunnerOptions, out: RunOutcome): Promise<void> {
   // A lake keeps itself short (D150): a pass runs here when the last one is old enough. It never fails the run; a pass that fails is kept
   // for croft status and croft doctor. It comes last, so the run's own result and its notification never wait for it.
   const maintain = async () => {
-    // A lake the run could not read is not attached again for its maintenance.
-    if (!o.project.config.lake || out.problems.some((p) => p.code === "LAKE_UNREAD")) return;
+    // A lake the run could not read is not attached again for its maintenance, and a stopped run starts nothing more.
+    if (!o.project.config.lake || o.signal?.aborted || leftBehind.lake || out.problems.some((p) => p.code === "LAKE_UNREAD")) return;
     const now = (o.now ?? clockNow)();
-    await quietly(async () => {
+    // A stop during a pass does not wait for one that a silent lake leaves hanging: the alert comes after this.
+    const ending = stoppedEnding(o.signal, { onLeft: () => { leftBehind.lake = true; } });
+    await ending(() => quietly(async () => {
       if (o.hooks?.maintainLake) return o.hooks.maintainLake(o.project, o.env, now);
       const { maintainIfDue, retryKnob } = await import("../db/lake-pass.ts");
       // A lake another machine holds by now is left to a later pass: a run does not wait for it here.
       return maintainIfDue(o.project, o.env, { now, isTTY: false, waitMs: 0, ...retryKnob(process.env) });
-    });
+    }));
   };
   const scheduled = o.trigger === "schedule";
   const told = failuresOf(out);
@@ -658,11 +663,12 @@ async function readTheLake(o: RunnerOptions, warehouse: DuckWarehouse, events: E
         what: o.unattended ? "an unattended run" : o.trigger === "schedule" ? "a scheduled run" : "a run by hand",
         runId: o.runId ?? null, ...(o.noWait ? { waitMs: 0 } : {}), ...(o.signal ? { signal: o.signal } : {}),
       });
+      await testPause("held");
       // Read with the lease held: what is read is what the run decides from, and nothing else writes meanwhile.
-      await fillMirror(o.project, () => o.env, { writes: true, warehouse, required: true, always: true, ...(lease ? { lease } : {}) });
+      await fillMirror(o.project, () => o.env, { writes: true, warehouse, required: true, always: true, ...(lease ? { lease } : {}), ...(o.signal ? { signal: o.signal } : {}) });
       return { lease };
     } catch (e) {
-      await lease?.release();
+      if (lease) await giveUpLease(lease);
       const err = croftError(e);
       if (!err || err.code === "DB_BUSY" || err.code === "LAKE_LEASE_LOST" || err.code === "INTERRUPTED") throw e;
       // Every delay is tried, also after an attach that waited out its connect timeouts: a host that was away that
@@ -752,6 +758,7 @@ async function runSteps(o: RunnerOptions): Promise<RunOutcome> {
   let warehouse: DuckWarehouse | undefined;
   /** A lake project, once the run has read what the lake records. */
   let lakeRead = false;
+  const ending = stoppedEnding(o.signal, { left: () => leftBehind.lake, onLeft: () => { leftBehind.lake = true; } });
   /** A lake on Postgres: held from before that read to the run's end. */
   let lease: Lease | null = null;
   const redact = <T>(v: T): T => redactValue(v, env);
@@ -810,7 +817,7 @@ async function runSteps(o: RunnerOptions): Promise<RunOutcome> {
       }));
       checkRunFlags(plan, o);
       plan = await withProjectChecks(plan, project, env);
-      rec = await reconcile({ db: runs, warehouse });
+      rec = await reconcile({ db: runs, warehouse, ...(o.signal ? { signal: o.signal } : {}) });
       for (const dir of rec.stagingDirs) rmSync(dir, { recursive: true, force: true });
       pruneStaging(paths.stateDir, runs);
       fromSkips = await checkFrom(plan, o, warehouse);
@@ -838,7 +845,10 @@ async function runSteps(o: RunnerOptions): Promise<RunOutcome> {
     const onLeaseLost = () => runAc.abort(lease!.signal.reason);
     if (lease?.signal.aborted) onLeaseLost();
     else lease?.signal.addEventListener("abort", onLeaseLost, { once: true });
-    await lease?.tag(runId);
+    if (lease) {
+      const held = lease;
+      await ending(() => held.tag(runId));
+    }
 
     const reserved = stateDirProblem(project);
     const problems: Problem[] = [...(reserved ? [reserved] : []), ...rec.problems, ...plan.problems, ...overdue];
@@ -918,8 +928,13 @@ async function runSteps(o: RunnerOptions): Promise<RunOutcome> {
       if (o.afterFollows && status === "succeeded" && summary.exit === 0 && !confirmation) writeRunRecord(paths.stateDir, runId, AFTER_PENDING_RECORD, {});
       // Into the lake before runs.sqlite says ended: whoever sees the run ended finds it there (D216). A run that lost
       // the lake is refused it (db/lease-lost.ts), and its next run sends it.
-      const sent = lakeRead && warehouse
-        ? await sendHistory({ project, env, warehouse, runs, ending: { runId, status, summary: stored }, heldSinceRead: true }) : null;
+      let sent: (() => void) | null = null;
+      if (lakeRead && warehouse) {
+        const lake = warehouse;
+        const answered = await ending(() => sendHistory({ project, env, warehouse: lake, runs, ending: { runId, status, summary: stored }, heldSinceRead: true }));
+        if (answered) sent = answered.value;
+        else sayUnsent("the run was stopped, and the lake did not answer in time");
+      }
       // On the run's own result, so that whoever follows it or asks `croft wait` is told.
       stored.problems.push(...redactValue(takeUnsent(), env));
       runs.finishRun(runId, status, stored);
@@ -1438,9 +1453,15 @@ async function runSteps(o: RunnerOptions): Promise<RunOutcome> {
     }
   } finally {
     // What this run wrote, and any other machine meanwhile, so that the next command need not read it again.
-    if (lakeRead && warehouse) await fillMirror(project, () => env, { writes: true, warehouse, ...(lease ? { lease } : {}) }).catch(() => {});
+    if (lakeRead && warehouse) {
+      const lake = warehouse;
+      await ending(() => fillMirror(project, () => env, { writes: true, warehouse: lake, ...(lease ? { lease } : {}) }).catch(() => {}));
+    }
     // Given up once the run has written the last of it; its maintenance takes it again.
-    await lease?.release();
+    if (lease) {
+      const held = lease;
+      await ending(() => held.release(), { anyway: true });
+    }
     // A run refused before it existed may have waited for the file too.
     try {
       runs.unregisterWaiter();

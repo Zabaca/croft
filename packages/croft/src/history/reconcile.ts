@@ -20,6 +20,8 @@ export interface ReconcileOptions {
   db: RunsDb;
   warehouse: Warehouse;
   waitMs?: number;   // for the short read lease; default 2 s, since every command pays for it
+  /** A run's stop: it ends the read of a lake that does not answer, and reconcile() then throws the stop. */
+  signal?: AbortSignal;
 }
 export interface StepRef { runId: string; asset: string; attempt: number }
 export interface ReconcileResult {
@@ -204,8 +206,10 @@ export async function reconcile(o: ReconcileOptions): Promise<ReconcileResult> {
     ({ writes, entries } = await o.warehouse.read(async (sql) => {
       const w = await writesOf(sql, runIds);
       return { writes: w, entries: await catalogEntries(sql, db, dangling, w) };
-    }, { purpose: "reconcile", waitMs: o.waitMs ?? DEFAULT_WAIT_MS }));
+    }, { purpose: "reconcile", waitMs: o.waitMs ?? DEFAULT_WAIT_MS, ...(o.signal ? { signal: o.signal } : {}) }));
   } catch (e) {
+    // A stop is not a check that failed: the command ends.
+    if (o.signal?.aborted) throw o.signal.reason;
     out.unresolved = dangling.map(({ runId, asset, attempt }) => ({ runId, asset, attempt }));
     out.problems.push(asWarning(e, dangling.length));
     return out;

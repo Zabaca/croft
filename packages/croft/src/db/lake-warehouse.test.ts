@@ -11,8 +11,10 @@ import { CroftError } from "../core/errors.ts";
 import type { Sql } from "../core/types.ts";
 import { retypeColumns } from "../load/evolve.ts";
 import { delayProxy } from "./delay-proxy-testkit.ts";
+import { forgetLostLeases, leftBehind } from "./lease-lost.ts";
 import { extensionPath, hostPlatform } from "./extension-files.ts";
 import { lakeRigReady, type LakeRig, RIG_SECRETS, rigConnection, startLakeRig, WRITER_KEY, WRITER_LOGIN } from "./lake-testkit.ts";
+import { until } from "../run/testkit.ts";
 import { bookkeepingOf } from "./bookkeeping.ts";
 import { columnNames } from "./bookkeeping-testkit.ts";
 import { ensureState, lakeStamp, LOG_FORMAT_VERSION } from "./state.ts";
@@ -119,6 +121,62 @@ describe("a warehouse that is a lake", () => {
     // Once the lock is released the other writes.
     await b.w.write("third", (tx) => tx.exec("CREATE TABLE u (a INTEGER)"), { runId: "r_third", waitMs: 5000 });
     expect(await b.w.holder()).toBeNull();
+  }, 60_000);
+
+  // What a stop does not wait for is left running (a statement the catalog never answers hears no abort). Should it be
+  // answered after all, it must not commit: the run has been recorded as stopped.
+  maybe("a write a stop stopped waiting for never commits", async () => {
+    const a = await fresh();
+    await a.w.write("make t", (tx) => tx.exec("CREATE TABLE t (a INTEGER)"), { runId: "r1" });
+    const stop = new AbortController();
+    let answer = () => {};
+    const unanswered = new Promise<void>((resolve) => { answer = resolve; });
+    let ended = false;
+    const write = a.w.write("late", async (tx) => {
+      await tx.exec("INSERT INTO t VALUES (1)");
+      stop.abort(new CroftError("INTERRUPTED", { message: "the run was stopped by SIGTERM", hint: "run it again" }));
+      await unanswered;
+      ended = true;
+    }, { runId: "r2", signal: stop.signal });
+    await expect(write).rejects.toMatchObject({ code: "INTERRUPTED" });
+    expect(ended).toBe(false);
+    answer();
+    await until(() => ended, 10_000);
+    // Waits for the write left behind to be over: the lock on writes is its until then.
+    await a.w.write("after", (tx) => tx.exec("INSERT INTO t VALUES (2)"), { runId: "r3" });
+    expect(await a.w.read((tx) => tx.all("SELECT a FROM t ORDER BY a"))).toEqual([{ a: 2 }]);
+    forgetLostLeases(); // the process remembers that something was left behind
+  }, 60_000);
+
+  // A statement a stop only stopped waiting for would keep the lease and this machine's write lock until the process ended.
+  maybe("a stop interrupts the statement under way: the work ends at once, as interrupted, and holds nothing", async () => {
+    const a = await fresh();
+    const stopIn = (ms: number) => {
+      const stop = new AbortController();
+      setTimeout(() => stop.abort(new CroftError("INTERRUPTED", { message: "the run was stopped by SIGTERM", hint: "run it again" })), ms);
+      return stop.signal;
+    };
+    const long = "SELECT max(md5(i::VARCHAR)) AS m FROM range(4000000000) t(i)";
+    await a.w.write("make t", (tx) => tx.exec("CREATE TABLE t (a INTEGER)"), { runId: "r1" });
+    for (const [name, swallows] of [["as it says", false], ["a body that goes on", true]] as const) {
+      let over = false;
+      const write = a.w.write("long", async (tx) => {
+        await tx.exec("INSERT INTO t VALUES (1)");
+        try {
+          await tx.exec(`CREATE TABLE big AS ${long}`);
+        } catch (e) {
+          if (!swallows) throw e;
+        } finally {
+          over = true;
+        }
+      }, { runId: "r2", signal: stopIn(500) });
+      await expect(write, name).rejects.toMatchObject({ code: "INTERRUPTED" });
+      expect(over, name).toBe(true);
+      await a.w.write("after", (tx) => tx.exec("INSERT INTO t VALUES (2)"), { runId: "r3", waitMs: 0 });
+    }
+    await expect(a.w.read((tx) => tx.all(long), { purpose: "long", signal: stopIn(500) })).rejects.toMatchObject({ code: "INTERRUPTED" });
+    expect(await a.w.read((tx) => tx.all("SELECT a FROM t ORDER BY a"), { purpose: "rows" })).toEqual([{ a: 2 }, { a: 2 }]);
+    expect(leftBehind.lake).toBe(false);
   }, 60_000);
 
   maybe("a catalog connection that was ended between leases reconnects by itself", async () => {
