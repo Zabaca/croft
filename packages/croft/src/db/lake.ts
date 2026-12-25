@@ -177,6 +177,10 @@ export function newCommitTag(): string {
   return `croft:${process.pid}:${randomUUID()}`;
 }
 
+/** Whether a commit message is a tag of newCommitTag's form, which no two commits share. Another client's words may be
+ *  the same every time, and so is croft's own for a flush. */
+export const isCommitTag = (message: string): boolean => /^croft:\d+:[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/.test(message);
+
 // ---- Types a lake cannot hold -----------------------------------------------------------------------------------
 
 /** The column types DuckLake refuses: ENUM, UNION, VARINT (DuckDB 2.0 spells it BIGNUM when it names the type of a column), BIT and a fixed-size

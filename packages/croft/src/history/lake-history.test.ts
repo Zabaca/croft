@@ -685,38 +685,60 @@ export default ingest({ key: "id", async *rows() {
     expect(listed.json.data.runs.map((r: any) => r.runId ?? r.id), listed.stdout).toContain(theirs);
   }, 180_000);
 
+  /** DuckLake's own tables of a catalog, kept aside in a schema now; what returns puts them back in place, as a restore
+   *  of a backup that leaves the tables themselves does. */
+  async function keptCatalog(db: string): Promise<() => Promise<unknown>> {
+    const eachTable = (body: string) => `DO $$ DECLARE t text; BEGIN FOR t IN SELECT tablename FROM pg_tables WHERE schemaname = 'public' AND starts_with(tablename, 'ducklake_') LOOP ${body} END LOOP; END $$`;
+    await rig.pg.sql(`CREATE SCHEMA kept; ${eachTable("EXECUTE format('CREATE TABLE kept.%I AS TABLE public.%I', t, t);")}`, db);
+    return () => rig.pg.sql(eachTable(`IF to_regclass('kept.' || quote_ident(t)) IS NULL THEN EXECUTE format('DROP TABLE public.%I', t);
+      ELSE EXECUTE format('TRUNCATE public.%I', t); EXECUTE format('INSERT INTO public.%I SELECT * FROM kept.%I', t, t); END IF;`), db);
+  }
+  const top = (lake: RigLake) => rig.pg.sql("SELECT max(snapshot_id) FROM public.ducklake_snapshot", lake.db);
+
   // A catalog restored from a backup, its tables the ones they were, reaches a snapshot number again with other snapshots.
-  // A snapshot with no commit tag of its own is told apart by its time.
-  for (const tagged of [true, false]) {
-    maybe(`a catalog put back to an earlier state that reaches the same snapshot number again hides nothing (${tagged ? "by the commit's tag" : "by the snapshot's time"})`, async () => {
+  // A snapshot with no commit tag of croft's is told apart by its time.
+  for (const [how, message] of [["by the commit's tag", undefined], ["by the snapshot's time", "NULL"],
+    ["by its time where another client commits with the same words each time", "'nightly load'"]] as const) {
+    maybe(`a catalog put back to an earlier state that reaches the same snapshot number again hides nothing (${how})`, async () => {
       const lake = await rig.lake();
       const a = machine(lake, "machine-a");
       await run(a);
       const b = machine(lake, "machine-b", { from: a });
-      /** DuckLake's own tables, kept aside in a schema and put back in place. */
-      const eachTable = (body: string) => `DO $$ DECLARE t text; BEGIN ${body} END $$`;
-      const tables = "FOR t IN SELECT tablename FROM pg_tables WHERE schemaname = 'public' AND starts_with(tablename, 'ducklake_') LOOP";
-      await rig.pg.sql(`CREATE SCHEMA kept; ${eachTable(`${tables} EXECUTE format('CREATE TABLE kept.%I AS TABLE public.%I', t, t); END LOOP;`)}`, lake.db);
-      const top = () => rig.pg.sql("SELECT max(snapshot_id) FROM public.ducklake_snapshot", lake.db);
-      const untag = async () => {
-        if (!tagged) await rig.pg.sql("UPDATE public.ducklake_snapshot_changes SET commit_message = NULL WHERE snapshot_id = (SELECT max(snapshot_id) FROM public.ducklake_snapshot)", lake.db);
+      const putBack = await keptCatalog(lake.db);
+      const retag = async () => {
+        if (message) await rig.pg.sql(`UPDATE public.ducklake_snapshot_changes SET commit_message = ${message} WHERE snapshot_id = (SELECT max(snapshot_id) FROM public.ducklake_snapshot)`, lake.db);
       };
       await run(a);
-      await untag();
+      await retag();
       // A machine that has read nothing yet reads the lake as it stands, so its mark is of that snapshot.
       const reader = machine(lake, "machine-c", { from: a });
       await own(reader, ["logs", "--runs"]);
-      const reached = await top();
-      await rig.pg.sql(eachTable(`${tables}
-        IF to_regclass('kept.' || quote_ident(t)) IS NULL THEN EXECUTE format('DROP TABLE public.%I', t);
-        ELSE EXECUTE format('TRUNCATE public.%I', t); EXECUTE format('INSERT INTO public.%I SELECT * FROM kept.%I', t, t); END IF; END LOOP;`), lake.db);
+      const reached = await top(lake);
+      await putBack();
       const theirs = (await own(b, ["run", "--foreground"])).json.data.runId;
-      await untag();
-      expect(await top()).toBe(reached);
+      await retag();
+      expect(await top(lake)).toBe(reached);
       const listed = await own(reader, ["logs", "--runs"]);
       expect(listed.json.data.runs.map((r: any) => r.runId ?? r.id), listed.stdout).toContain(theirs);
     }, 180_000);
   }
+
+  // The outcome of an after command is sent by a command that has not held the lake since it read it.
+  maybe("a catalog put back during an after command, to the same snapshot number, hides no run from the machine that sends the outcome", async () => {
+    const lake = await rig.lake();
+    const first = machine(lake, "machine-c");
+    await run(first);
+    const putBack = await keptCatalog(lake.db);
+    const { a, end } = await inAfter(lake);
+    const reached = await top(lake);
+    await putBack();
+    const theirs = (await own(machine(lake, "machine-b", { from: first }), ["run", "--foreground"])).json.data.runId;
+    expect(await top(lake)).toBe(reached);
+    const done = await end(0);
+    expect(done.code, done.stdout + done.stderr).toBe(0);
+    const listed = await own(a, ["logs", "--runs"]);
+    expect(listed.json.data.runs.map((r: any) => r.runId ?? r.id), listed.stdout).toContain(theirs);
+  }, 180_000);
 
   maybe("a project pointed at another lake gives that lake its maintenance clock", async () => {
     const [first, second] = [await rig.lake(), await rig.lake()];

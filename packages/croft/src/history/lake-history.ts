@@ -11,9 +11,8 @@ import { randomUUID } from "node:crypto";
 import { existsSync, mkdirSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { bookkeepingOf, inliningLimit, inLake, stateObjects } from "../db/bookkeeping.ts";
-import { TX_VARIABLE } from "../db/lake.ts";
+import { isCommitTag, TX_VARIABLE } from "../db/lake.ts";
 import { METADATA_ALIAS } from "../db/lake-alias.ts";
-import { FLUSH_TAG } from "../db/lake-maintenance.ts";
 import { LAKE_ALIAS } from "../db/modes.ts";
 import { believable, CLOCK_SKEW_MS, isAhead, mergeClock, readState, sharedClock, type SharedClock, writeState } from "../db/lake-maintenance-state.ts";
 import { ensureState, hasState } from "../db/state.ts";
@@ -117,8 +116,8 @@ async function snapshotOf(sql: Sql): Promise<number> {
 
 /**
  * What tells a snapshot from another of the same number: the tag its commit carried, which every croft write has and no
- * two share, so that a command knows its own commit without asking; where a commit has none of its own, its time. One
- * round trip to a Postgres catalog for the tag.
+ * two share, so that a command knows its own commit without asking; where a commit has no such tag, its time. One round
+ * trip to a Postgres catalog for the tag.
  */
 async function stampOf(sql: Sql, snapshot: number, postgres: boolean): Promise<string> {
   const ask = async (column: string, from: string): Promise<string> => {
@@ -129,7 +128,7 @@ async function stampOf(sql: Sql, snapshot: number, postgres: boolean): Promise<s
     ? [`${METADATA_ALIAS}.public.ducklake_snapshot_changes`, `${METADATA_ALIAS}.public.ducklake_snapshot`]
     : [`ducklake_snapshots('${LAKE_ALIAS}')`, `ducklake_snapshots('${LAKE_ALIAS}')`];
   const tag = await ask("commit_message", tags);
-  return tag && tag !== FLUSH_TAG ? tag : ask("epoch(snapshot_time)", times);
+  return isCommitTag(tag) ? tag : ask("epoch(snapshot_time)", times);
 }
 
 /** Which database and which table hold a Postgres catalog's snapshots (history/lake-mark.ts keeps the same two). */
@@ -234,12 +233,16 @@ export async function sendHistory(o: SendOptions): Promise<() => void> {
   }
 }
 
-/** What the send did to how far runs.sqlite's copy reaches: its own commit is the one after `base`, and adds only what is here. */
-function note(runs: RunsDb, lake: string, sent: { base: number; unread: boolean; tag: string }, wrote: boolean, held: boolean): void {
+/**
+ * What the send did to how far runs.sqlite's copy reaches: its own commit is the one after `base`, and adds only what is
+ * here. `was`: the stamp of `base`, asked where the lake was not held since it was read, and the copy then reaches past
+ * the commit only where it reached that very snapshot (a catalog put back in between has another of its number).
+ */
+function note(runs: RunsDb, lake: string, sent: { base: number; was: string | null; unread: boolean; tag: string }, wrote: boolean): void {
   const seen = runs.getSetting<Seen>(SEEN_SETTING);
   if (seen?.lake !== lake) return;
   if (sent.unread) runs.setSetting(SEEN_SETTING, { ...seen, unread: true });
-  else if (wrote && (held || seen.snapshot === sent.base)) runs.setSetting(SEEN_SETTING, { ...seen, snapshot: sent.base + 1, stamp: sent.tag });
+  else if (wrote && (sent.was === null || (seen.snapshot === sent.base && seen.stamp === sent.was))) runs.setSetting(SEEN_SETTING, { ...seen, snapshot: sent.base + 1, stamp: sent.tag });
 }
 
 /** A record the lake would not take is tried again after this long: each try costs a write of its own. */
@@ -295,6 +298,8 @@ async function put(o: SendOptions, what: Pick<Sending, "records" | "tokens">, se
     const postgres = o.project.config.lake!.kind === "postgres";
     const write = (part: Sending) => o.warehouse.write("record the history", async (tx) => {
       const base = await snapshotOf(tx);
+      // A caller that held the lake since it read lacks nothing: the commit goes through only where the lease held (D215).
+      const was = o.heldSinceRead === true && lease !== null ? null : await stampOf(tx, base, postgres);
       const [{ tag } = { tag: "" }] = await tx.all<{ tag: string }>(`SELECT getvariable('${TX_VARIABLE}') AS tag`);
       await ensureHistory(tx);
       const clock = !postgres ? null : lease ? skewOf(Date.now() + lease.dbAheadMs, machineClock(o.env)) : await lakeClock(tx, () => machineClock(o.env));
@@ -304,7 +309,7 @@ async function put(o: SendOptions, what: Pick<Sending, "records" | "tokens">, se
       const spent = await putConfirmations(tx, part.tokens.map((t) => movedToken(t, skew)), notAhead(o.runs.now(), clock && new Date(clock.nowMs)));
       const theirClock = part.clock ? await putClock(tx, o.runs, o.project.databaseLabel, o.env, o.now ?? o.runs.now(), clock) : null;
       // Whether the lake now holds something of another machine's that this one has not taken in.
-      return { base, tag, unread: kept > 0 || part.dead.length > 0 || spent || theirClock?.unread === true, clock: theirClock?.key ?? null };
+      return { base, was, tag, unread: kept > 0 || part.dead.length > 0 || spent || theirClock?.unread === true, clock: theirClock?.key ?? null };
     }, { runId: o.ending?.runId ?? "", unrecorded: true, ...stop });
     const took = (part: Sending, done: { clock: string | null }) => {
       if (done.clock !== null) o.runs.setSetting(CLOCK_SENT_SETTING, done.clock);
@@ -316,8 +321,7 @@ async function put(o: SendOptions, what: Pick<Sending, "records" | "tokens">, se
     try {
       const done = await write(all);
       took(all, done);
-      // The commit went through, so the lease held to here (D215): a caller that held it since it read lacks nothing.
-      note(o.runs, o.project.databaseLabel, done, what.records.length + what.tokens.length > 0, o.heldSinceRead === true && lease !== null);
+      note(o.runs, o.project.databaseLabel, done, what.records.length + what.tokens.length > 0);
     } catch (first) {
       if (lakeGone(first)) throw first;
       const none: Sending = { records: [], dead: [], tokens: [], clock: false };
@@ -341,7 +345,7 @@ async function put(o: SendOptions, what: Pick<Sending, "records" | "tokens">, se
         throw first;
       }
       // Several commits: the next read takes everything in again, rather than count them.
-      note(o.runs, o.project.databaseLabel, { base: 0, tag: "", unread: true }, false, false);
+      note(o.runs, o.project.databaseLabel, { base: 0, was: null, tag: "", unread: true }, false);
       if (other !== undefined) sayUnsent(reason(o.env, other));
     }
     if (dead.length && sent.dead.length === dead.length) await lease!.buried();
