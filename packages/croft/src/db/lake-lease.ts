@@ -293,6 +293,8 @@ class Held {
   stamped = false;
   private unsettled = false;
   refs = 0;
+  /** How far the database's clock is ahead of this process's Date.now(), as it was when the lease was taken. */
+  dbAheadMs = 0;
 
   constructor(private readonly spec: LeaseSpec, private readonly keeper: KeeperClient, readonly holder: string, public fence: number,
     /** Taken with another process of this machine, whose number this is. */
@@ -418,6 +420,8 @@ const taking = new Map<string, Promise<unknown>>();
 export interface Lease {
   readonly fence: number;
   readonly joined: boolean;
+  /** The database's clock less this process's Date.now(), from the take. */
+  readonly dbAheadMs: number;
   /** Aborts, with LAKE_LEASE_LOST, when the lease is lost. */
   readonly signal: AbortSignal;
   stamped: boolean;
@@ -433,12 +437,20 @@ export interface Lease {
   release(): Promise<void>;
 }
 
+/** `asked`: this process's time before the question. The nearer of it and now counts, so that a machine that slept while
+ *  it was asking is not thereby wrong. */
+function withClock(h: Held, nowMs: number | undefined, asked: number): Held {
+  if (nowMs !== undefined) h.dbAheadMs = [nowMs - asked, nowMs - Date.now()].reduce((a, b) => (Math.abs(a) <= Math.abs(b) ? a : b));
+  return h;
+}
+
 function use(h: Held): Lease {
   h.refs++;
   let released = false;
   return {
     get fence() { return h.fence; },
     joined: h.joined,
+    get dbAheadMs() { return h.dbAheadMs; },
     clean: h.clean,
     signal: h.signal,
     unsettle: () => h.unsettle(),
@@ -514,10 +526,11 @@ async function take(spec: LeaseSpec, o: HoldOptions): Promise<Held> {
         const record = readRecord(stateDir, label);
         const rest = record ? others(record) : [];
         if (record && rest.length) {
+          const asked = Date.now();
           const r = await keeper.send({ cmd: "join", name: WRITER_ROW, holder: record.holder, fence: record.fence });
           if (r.ok) {
             writeRecord(stateDir, { ...record, owners: [...rest, me], dirty: record.dirty === true || killedOne(record) });
-            return new Held(spec, keeper, record.holder, record.fence, true, record.clean, o.runId);
+            return withClock(new Held(spec, keeper, record.holder, record.fence, true, record.clean, o.runId), r.nowMs, asked);
           }
           if (r.why === "error") return r;
           removeRecord(stateDir);
@@ -525,10 +538,11 @@ async function take(spec: LeaseSpec, o: HoldOptions): Promise<Held> {
         // A croft of this folder that was killed left its lease running: nothing else holds it, so it is taken back now.
         const holder = randomUUID();
         const dead = record && ours(record) ? { replaces: record.holder } : {};
+        const asked = Date.now();
         const r = await keeper.send({ cmd: "take", name: WRITER_ROW, holder, what: o.what, host: hostname(), runId: o.runId, ...dead });
         if (!r.ok) return r;
         writeRecord(stateDir, { lake: label, holder, fence: r.fence!, owners: [me], host: hostname(), machine: machineId(), pidNamespace: pidNamespace(), clean: r.clean === true });
-        return new Held(spec, keeper, holder, r.fence!, false, r.clean === true, o.runId);
+        return withClock(new Held(spec, keeper, holder, r.fence!, false, r.clean === true, o.runId), r.nowMs, asked);
       });
       if (got instanceof Held) return got;
       const waited = Math.round(performance.now() - started);
