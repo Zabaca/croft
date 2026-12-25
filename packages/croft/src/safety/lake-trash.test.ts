@@ -6,6 +6,7 @@ import { lakeProject, type LakeProject, ORDERS_SQL } from "../cli/commands/lake-
 import { cli, makeProject } from "../cli/commands/inspect-testkit.ts";
 import { lakeOption } from "../db/lake.ts";
 import { DuckDBInstance } from "@duckdb/node-api";
+import { cli as spawnCli, cliEnv } from "../run/testkit.ts";
 import { extensionPath, hostPlatform } from "../db/extension-files.ts";
 import { METADATA_ALIAS } from "../db/lake-alias.ts";
 import { type LakeRig, lakeRigReady, sqliteLakeClock, startLakeRig, WRITER_KEY, WRITER_LOGIN } from "../db/lake-testkit.ts";
@@ -298,6 +299,33 @@ export default ingest({ key: "id", incremental: "id",${pin} async *rows() { yiel
     expect(listed.map((v) => v.asset)).toEqual(["sales"]);
     await agreed(l, ["restore", "sales"]);
     expect(await rows(l, "SELECT id, k, note FROM main.sales ORDER BY id")).toEqual(before);
+  }, 240_000);
+
+  maybe("a deleted asset, renamed: its versions follow it, and the table comes back under the new name", async () => {
+    const l = await lakeProject("local", { extensionDir: ready.dir });
+    const before = await rows(l);
+    await agreed(l, ["delete", "orders"]);
+    const renamed = await exec(l, ["rename", "orders", "sales"]);
+    expect(renamed.exit, renamed.stdout).toBe(0);
+    expect(renamed.json.data.trash.versions).toBe(1);
+    const listed = (await exec(l, ["restore"])).json.data.versions as { asset: string }[];
+    expect(listed.map((v) => v.asset)).toEqual(["sales"]);
+    await agreed(l, ["restore", "sales"]);
+    expect(await rows(l, "SELECT id, k, note FROM main.sales ORDER BY id")).toEqual(before);
+    expect(await rows(l, "SELECT name FROM _croft.assets")).toEqual(["sales"]);
+  }, 240_000);
+
+  maybe("a deleted asset's rename, killed after its commit and run again, leaves the versions under the new name", async () => {
+    const l = await lakeProject("postgres", { extensionDir: ready.dir, rig });
+    await agreed(l, ["delete", "orders"]);
+    const killed = await spawnCli(l.p.root, ["rename", "orders", "sales", "--json"], cliEnv({ ...l.env, CROFT_FAULT: "rename_after_commit" }));
+    // The launcher hands over to the project's croft, so its death is an exit code here.
+    expect(killed.signal === "SIGKILL" || killed.code === 137, killed.stdout).toBe(true);
+    const again = await exec(l, ["rename", "orders", "sales"]);
+    expect(again.exit, again.stdout).toBe(0);
+    expect(again.json.data.mode).toBe("resume");
+    const listed = (await exec(l, ["restore"])).json.data.versions as { asset: string }[];
+    expect(listed.map((v) => v.asset)).toEqual(["sales"]);
   }, 240_000);
 
   maybe("a deleted table's versions are kept apart from those of a table renamed onto its name", async () => {

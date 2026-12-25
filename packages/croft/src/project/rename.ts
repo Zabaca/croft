@@ -55,7 +55,7 @@ import { lakeOption } from "../db/lake.ts";
 import type { DuckWarehouse, LeaseSql } from "../db/warehouse.ts";
 import type { Lease } from "../db/lake-lease.ts";
 import { renameHistory, syncHistory } from "../history/lake-history.ts";
-import { type RenamedTrash, renameLakeTrash } from "../safety/lake-trash.ts";
+import { type RenamedTrash, readLakeTrash, renameLakeTrash } from "../safety/lake-trash.ts";
 import { fillMirror } from "../history/lake-mirror.ts";
 import type { CatalogAsset } from "../history/catalog.ts";
 import { newRunId, RUNS_DB_FILE, RunsDb } from "../history/runs-db.ts";
@@ -912,9 +912,10 @@ async function renameInWarehouse(w: DuckWarehouse, runs: RunsDb, plan: RenamePla
         await renameLastGood(tx, from, to, clockNow().toISOString());
         await renameHistory(tx, from, to);
       }
-      // Only with the table's own rename: after it, the versions of the new name are the renamed asset's (a lake's, D221).
+      // A lake's versions (D221) go by the new name in this transaction, with a table or without one (a deleted asset). A rename
+      // taken up again after it has nothing left under the old name: what is under the new one is then the renamed asset's own.
       let trash: RenamedTrash = { versions: 0, earlier: null };
-      if (fromRel === "table" && w.isLake) {
+      if (w.isLake && (fromRel === "table" || !resume || (await readLakeTrash(tx)).some((r) => r.asset === from))) {
         trash = await renameLakeTrash(tx, from, to, {
           ...(plan.earlier ? { earlier: plan.earlier.name } : {}),
           taken: async (name) => (await relationOf(tx, db, name)) !== null,
