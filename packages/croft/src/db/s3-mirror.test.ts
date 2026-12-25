@@ -109,6 +109,8 @@ describe("a store that does not answer", () => {
     const server = createServer((c) => { c.once("data", () => c.end(answer)); });
     await new Promise<void>((done) => server.listen(0, "127.0.0.1", done));
     const a = access({ endpoint: `127.0.0.1:${(server.address() as { port: number }).port}` });
+    // A download makes its folder once an answer begins, and a dropped connection may be told before that (Bun 1.3.14).
+    mkdirSync(join(dir, "cut"), { recursive: true });
     const failure = (p: Promise<unknown>) => p.then(() => "it was taken for an answer", (e: unknown) => e);
     try {
       return [
