@@ -861,6 +861,39 @@ export default ingest(spec);
     });
   });
 
+  test("a build that fails for a variable the kit hid says which, why, and how to pass it", async () => {
+    await withReal("CROFT_KIT_REGION", async () => {
+      process.env.CROFT_KIT_REGION = "eu";
+      const failure = (files: Record<string, string>) => value(makeProject(files)).then(() => "built", (e: Error) => e.message);
+      const LIST = { "lib/common.json": `{ "secrets": ["CROFT_KIT_REGION"] }` };
+      // A list the asset only reads.
+      expect(await failure({ "assets/a.ts": `import "../lib/common.json";\n${REGION}`, ...LIST }))
+        .toContain(`The test kit hid CROFT_KIT_REGION (lib/common.json lists it under "secrets"), so it read as unset. If the code needs it, pass a test value: build(..., { secrets: { CROFT_KIT_REGION: "..." } })`);
+      // A list that is not of plain strings, so what the code spells is hidden.
+      expect(await failure({ "assets/a.ts": `import "../lib/common.ts";\n${REGION}`, "lib/common.ts": `const other = [1];\nexport const spec = { secrets: other };\n` }))
+        .toContain(`CROFT_KIT_REGION (lib/common.ts may set "secrets" from something other than plain strings`);
+      // Read as the asset runs, not as it loads.
+      expect(await failure({
+        "assets/a.ts": `import { ingest } from "@zabaca/croft";\nimport "../lib/common.json";\nexport default ingest({ async *rows() { const r = process.env["CROFT_KIT_REGION"]; if (!r) throw new Error("no region"); yield [{ id: 1, v: r }]; } });\n`,
+        ...LIST,
+      })).toContain("The test kit hid CROFT_KIT_REGION (lib/common.json lists it");
+      // A secret the asset lists itself is no surprise.
+      expect(await failure({ "assets/a.ts": `import { ingest } from "@zabaca/croft";\nexport default ingest({ secrets: ["CROFT_KIT_REGION"], async *rows() { throw new Error("CROFT_KIT_REGION is wrong"); } });\n` }))
+        .not.toContain("The test kit hid");
+    });
+  });
+
+  test("files that start with #! build, and one that does not parse holds only the assets that import it", async () => {
+    const root = makeProject({
+      "lib/tag.ts": `#!/usr/bin/env bun\nexport const tag = "one";\n`,
+      "assets/a.ts": `#!/usr/bin/env bun\nimport { ingest } from "@zabaca/croft";\nimport { tag } from "../lib/tag.ts";\nexport default ingest({ async *rows() { yield [{ id: 1, v: tag }]; } });\n`,
+      "lib/bad.ts": `export const = ;\n`,
+      "assets/broken.ts": `import { ingest } from "@zabaca/croft";\nimport "../lib/bad.ts";\nexport default ingest({ async *rows() {} });\n`,
+    });
+    expect(await value(root)).toBe("one");
+    await expect(build("broken", { root })).rejects.toThrow(/ASSET_INVALID/);
+  });
+
   test("a secret croft.json's own settings name is not read either", async () => {
     await withReal("CROFT_KIT_ALERT", async () => {
       const { v, saw } = await run({

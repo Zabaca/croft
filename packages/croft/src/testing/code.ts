@@ -16,7 +16,7 @@ import { parseDotenv, staticSecrets } from "../project/env.ts";
 import { lakeSecretNames } from "../project/lake-config.ts";
 import { afterSecretNames, alertSecretNames, loadProject, type Project } from "../project/root.ts";
 import { resolveProject } from "../project/resolve.ts";
-import { type LoadedTsAsset, loadTsAsset, scanImportGraph, type Unimportable } from "../project/ts-asset.ts";
+import { importsIn, type LoadedTsAsset, loadTsAsset, scanImportGraph, type Unimportable } from "../project/ts-asset.ts";
 import { type PlannedStep, planRun, type RunPlan } from "../run/plan.ts";
 import { hideFrom, isKey, newRequests, type Requests, runNow, withRequests } from "./sandbox.ts";
 
@@ -26,6 +26,8 @@ export interface ProjectCode {
   declared: string[];
   /** A secret may be declared through something other than a string, so what files spell is hidden where they run. */
   indirect: boolean;
+  /** Why the kit hides `name` from asset code, in words for a failure. */
+  why(name: string): string | undefined;
   /** The files of the project that are never run here, for a top-level await in them or in what they import: each
    *  with the file that has it, root-relative. */
   awaits: ReadonlyMap<string, string>;
@@ -129,6 +131,9 @@ function requireAll(store: Requests, files: readonly string[], awaits: ReadonlyM
   });
 }
 
+/** As which the text of a code file is parsed: JSX is taken in a .js too. */
+const loaderOf = (file: string): "ts" | "tsx" => (/\.[mc]?ts$/.test(file) ? "ts" : "tsx");
+
 /** The files that relative imports of these lead to beyond them: scanImportGraph does not follow one out of the
  *  project folder, and what is there can still give a spec its secrets. */
 function outsideOf(files: readonly string[]): string[] {
@@ -137,8 +142,7 @@ function outsideOf(files: readonly string[]): string[] {
   for (const file of all) {
     if (!/\.[mc]?[jt]sx?$/.test(file)) continue;
     try {
-      // scan(), which takes a "#!" first line.
-      for (const { path } of new Bun.Transpiler({ loader: file.endsWith("x") ? "tsx" : "ts", macro: false } as object).scan(readFileSync(file, "utf8")).imports) {
+      for (const { path } of importsIn(loaderOf(file), readFileSync(file, "utf8"))) {
         if (!/^(\.\.?(\/|$)|\/)/.test(path)) continue;
         const to = real(Bun.resolveSync(path, dirname(file)));
         if (seen.has(to) || to.split(sep).includes("node_modules")) continue;
@@ -232,7 +236,8 @@ async function load(project: Project): Promise<{ code: ProjectCode; beyond: stri
   const files = [...inProject, ...outsideOf(inProject)];
   // The plain lists of every one of them: a list can be in a helper beside assets/ and lib/, or in a JSON file.
   const named = files.flatMap((f) => staticSecrets(readFileSync(f, "utf8")));
-  const indirect = files.some((f) => OTHER_SECRETS.test(codeOnly(bare(f).replace(PLAIN_SECRETS, ""))));
+  const odd = files.find((f) => OTHER_SECRETS.test(codeOnly(bare(f).replace(PLAIN_SECRETS, ""))));
+  const indirect = odd !== undefined;
   const settings = settingsSecrets(project.root);
   const early = [...dotenvNames(project), ...settings, ...named, ...(indirect ? inEnvironment(spelledIn(files)) : [])];
   // A package's await is waited out before anything require()s a file that imports it.
@@ -262,6 +267,15 @@ async function load(project: Project): Promise<{ code: ProjectCode; beyond: stri
       plan,
       declared: [...new Set([...named, ...settings, ...plan.steps.flatMap((s) => s.spec?.secrets ?? [])])],
       indirect,
+      why: (name) => {
+        const rel = (file: string) => relative(real(project.root), file);
+        if (dotenvNames(project).includes(name)) return "a .env file sets it";
+        if (settings.includes(name)) return "croft.json's own settings name it";
+        const lists = files.find((f) => staticSecrets(readFileSync(f, "utf8")).includes(name));
+        if (lists) return `${rel(lists)} lists it under "secrets"`;
+        if (odd) return `${rel(odd)} may set "secrets" from something other than plain strings, so what the code spells is hidden`;
+        return undefined;
+      },
       awaits,
       unimportable,
       bound: () => bound ??= unanswered(async () => {
@@ -343,8 +357,12 @@ export function importAnew(project: Project, code: ProjectCode, steps: readonly 
 function ownClient(files: readonly string[]): { package: string; file: string } | undefined {
   for (const file of files) {
     if (!/\.[cm]?[jt]sx?$/.test(file)) continue;
-    const found = new Bun.Transpiler({ loader: "tsx" }).scanImports(readFileSync(file, "utf8")).find((i) => OWN_CLIENT.test(i.path));
-    if (found) return { package: found.path, file };
+    try {
+      const found = importsIn(loaderOf(file), readFileSync(file, "utf8")).find((i) => OWN_CLIENT.test(i.path));
+      if (found) return { package: found.path, file };
+    } catch {
+      // A file that does not parse fails the load of the assets that import it, and no others.
+    }
   }
   return undefined;
 }

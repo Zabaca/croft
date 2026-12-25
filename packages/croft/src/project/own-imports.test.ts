@@ -1,10 +1,12 @@
 // The code hash covers the project's own code however it is imported (DESIGN.md D219). `packages: "external"`
 // leaves every import named like a package to the run, so a "#subpath", a package's import of itself and a tsconfig
 // baseUrl path once changed nothing when what they load was edited, and the scheduler ran the edit.
-import { afterAll, beforeAll, describe, expect, test } from "bun:test";
+import { afterAll, beforeAll, describe, expect, spyOn, test } from "bun:test";
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
+import { cleanupProjects, cli, makeProject } from "../run/testkit.ts";
+import { loadTsAssets } from "./ts-asset.ts";
 
 const around: string[] = [];
 let HASH = "";
@@ -24,6 +26,7 @@ console.log(JSON.stringify({ hash: await tsFingerprint(entry, project), source: 
 });
 afterAll(() => {
   for (const d of around.splice(0)) rmSync(d, { recursive: true, force: true });
+  cleanupProjects();
 });
 
 function folder(): string {
@@ -393,4 +396,50 @@ console.log(JSON.stringify([first, await counted()]));`;
     write(root, { "node_modules/dep/index.js": "export const x = 2;" });
     expect(await hash(root)).toBe(first.hash);
   }, 30_000);
+});
+
+describe("a file a parser stumbles on holds no more than its own asset", () => {
+  const ingest = (body: string) => `#!/usr/bin/env bun\nimport { ingest } from "@zabaca/croft";\n${body}`;
+  const reads = (specifier: string) => ingest(`import { v } from "${specifier}";\nexport default ingest({ key: "id", async *rows() { yield [{ id: 1, v }]; } });\n`);
+  const helper = `#!/usr/bin/env bun\nexport const v = 1;\n`;
+
+  test("files that start with #!, however they are imported: run and validate work", async () => {
+    const root = makeProject({
+      "package.json": JSON.stringify({ name: "mine-project", type: "module", imports: { "#x": "./lib/x.ts" }, exports: { "./own": "./lib/own.ts" } }),
+      "tsconfig.json": JSON.stringify({ compilerOptions: { baseUrl: "." } }),
+      "lib/x.ts": helper, "lib/own.ts": helper, "lib/based.ts": helper,
+      "assets/by_subpath.ts": reads("#x"), "assets/by_name.ts": reads("mine-project/own"), "assets/by_base.ts": reads("lib/based"),
+      "assets/unrelated.ts": `import { ingest } from "@zabaca/croft";\nexport default ingest({ key: "id", async *rows() { yield [{ id: 1 }]; } });\n`,
+    });
+    const run = await cli(root, ["run", "--json"]);
+    expect([run.code, run.stderr]).toEqual([0, ""]);
+    for (const name of ["by_subpath", "by_name", "by_base", "unrelated"]) expect(run.stdout).toContain(name);
+    const validate = await cli(root, ["validate"]);
+    expect([validate.code, validate.stdout]).toEqual([0, expect.stringContaining("0 errors")]);
+  }, 60_000);
+
+  // No file is known that the build takes and the parser then refuses but for "#!": stood in for here.
+  test("a parser that throws on a build's output holds that asset, or counts an own import by its bytes", async () => {
+    const root = makeProject({
+      "package.json": JSON.stringify({ type: "module", imports: { "#x": "./lib/x.ts" } }),
+      "lib/x.ts": `export const v = "THROWS-HERE";\n`,
+      "assets/own.ts": reads("#x"),
+      "assets/held.ts": ingest(`export default ingest({ async *rows() { yield [{ v: "THROWS-HERE" }]; } });\n`),
+      "assets/fine.ts": ingest(`export default ingest({ async *rows() { yield [{ id: 1 }]; } });\n`),
+    });
+    const real = Bun.Transpiler.prototype.scanImports;
+    const spy = spyOn(Bun.Transpiler.prototype, "scanImports").mockImplementation(function (this: InstanceType<typeof Bun.Transpiler>, code) {
+      // Of a build's output only, which exports in braces where a source here does not.
+      if (String(code).includes("THROWS-HERE") && !/export (const|default)/.test(String(code))) throw new Error("stumbled");
+      return real.call(this, code);
+    });
+    try {
+      const assets = ["own", "held", "fine"].map((name) => ({ name, kind: "ts" as const, file: `assets/${name}.ts`, path: join(root, `assets/${name}.ts`) }));
+      const loaded = Object.fromEntries((await loadTsAssets(assets, { root, timezone: "UTC" })).map((a) => [a.name, a]));
+      expect([loaded.own!.ok, loaded.held!.ok, loaded.fine!.ok]).toEqual([true, false, true]);
+      expect(loaded.held!.problems[0]!.message).toContain("stumbled");
+    } finally {
+      spy.mockRestore();
+    }
+  }, 60_000);
 });

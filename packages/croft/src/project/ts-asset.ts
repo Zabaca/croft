@@ -225,7 +225,7 @@ const LOADERS: Record<string, "ts" | "tsx" | "js" | "jsx"> = {
 
 /** What a source or a built output imports. A "#!" first line is Bun's to skip, and scanImports refuses it (1.3.14,
  *  1.4.5); an entry's build keeps it. Its line stays, so line numbers hold. */
-const importsIn = (loader: "ts" | "tsx" | "js" | "jsx", text: string) => new Bun.Transpiler({ loader }).scanImports(text.replace(/^#![^\n]*/, ""));
+export const importsIn = (loader: "ts" | "tsx" | "js" | "jsx", text: string) => new Bun.Transpiler({ loader }).scanImports(text.replace(/^#![^\n]*/, ""));
 
 /** Follow the asset's imports through project files (lib/ and anything else outside node_modules), and through
  *  the files of local packages (linkedPackageFile), which are the user's code too.
@@ -629,7 +629,13 @@ async function buildOne(entry: string, part = false): Promise<BundleResult> {
     return { ok: false, errors: (errors.length > 0 ? errors : result.logs).map(buildError) };
   }
   const code = await result.outputs[0]!.text();
-  const imports = importsIn("js", code).map((i) => i.path);
+  let imports: string[];
+  try {
+    imports = importsIn("js", code).map((i) => i.path);
+  } catch (e) {
+    // An output Bun wrote and cannot read back holds its own asset, never the project.
+    return { ok: false, errors: [buildError(e)] };
+  }
   const { inputs, edges } = read((result as { metafile?: Metafile }).metafile, seen.linked);
   // Only what the build did leave to the run (an alias it bundled is not), and of the import statements only those the
   // output still has: one nothing uses is not loaded. A require() is in no list of the output's.
