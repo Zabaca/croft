@@ -122,6 +122,10 @@ build() reject, with croft's error code first in the message (`UNKNOWN_COLUMN: .
 The tests of one real project crashed now and then inside Bun (SIGTRAP) on 1.3.14, and did not on 1.4.5. The cause is
 unknown, and it has not been reproduced elsewhere.
 
+On 1.3.14, one asset that uses a macro (`with { type: "macro" }`) breaks the tests of every asset in the project: a
+build() of any of them times out and `bun test` does not end, or Bun crashes. croft 0.6.0 does the same. Bun 1.4.5 is
+not affected.
+
 ## No request leaves
 
 ctx.http and fetch go to `http`. A request it does not answer fails the build, even where the code catches the
