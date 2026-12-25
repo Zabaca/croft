@@ -25,6 +25,7 @@ import { RunsDb, RUNS_DB_FILE } from "../../history/runs-db.ts";
 import { deleteOrphansOf, listOrphansOf, type MaintenancePlan, maintainIfDue, maintainProject, type PassOutcome, planProject, retryKnob } from "../../db/lake-pass.ts";
 import { lakeWaitText } from "../../db/lake-lease.ts";
 import { orphanCutoff } from "../../db/lake-maintenance.ts";
+import type { TrashHeld } from "../../safety/lake-trash.ts";
 import { type MaintenanceView, maintenanceView, readState } from "../../db/lake-maintenance-state.ts";
 import type { LakeStats, PassReport, StepReport } from "../../db/lake-maintenance.ts";
 import { Confirmations, type HashedImpact } from "../../safety/confirm.ts";
@@ -88,7 +89,7 @@ export const maintain: CommandImpl<MaintainData> = {
       return { data: data(ctx, plan ? "planned" : "no_lake", { plan }), problems: expiryProblems(plan), next: plan && plan.expire > 0 ? [{ command: "croft maintain", reason: "run the pass the plan describes" }] : [] };
     }
     const input = {
-      now: ctx.now(), isTTY: ctx.isTTY.stdin && ctx.isTTY.stdout, ...retryKnob(ctx.processEnv),
+      now: ctx.now(), isTTY: ctx.isTTY.stdin && ctx.isTTY.stdout, ...retryKnob(ctx.processEnv), sizeTrash: true,
       onStep: (step: string) => ctx.render.progress(`lake maintenance: ${step}`),
       onWait: (h: LockHolder, ms: number) => ctx.render.progress(h.host ? lakeWaitText(h, ms)
         : `waiting for the lake: ${h.action === "maintenance" ? "another pass" : `croft run ${h.runId ?? h.pid}`} holds it (${Math.round(ms / 1000)} s so far)`),
@@ -231,6 +232,11 @@ export const STEP_WORDS: Record<string, (s: StepReport) => string> = {
   cleanup: (s) => `${plural(s.did.files ?? 0, "file")} deleted`,
 };
 
+/** What the undo copies hold (D221): a version dropped from the trash is no longer counted, although the snapshots before still hold it. */
+function trashLine(t: TrashHeld): string {
+  return t.versions === 0 ? "the trash holds no versions" : `the trash holds ${plural(t.versions, "version")}: ${plural(t.rows, "row")}, ${formatBytes(t.bytes)} in files`;
+}
+
 function statsLine(a: LakeStats, b: LakeStats): string {
   return [
     `snapshots ${formatCount(a.snapshots)} → ${formatCount(b.snapshots)}`, `files ${formatCount(a.dataFiles)} → ${formatCount(b.dataFiles)}`,
@@ -253,6 +259,7 @@ function format(d: MaintainData): string {
         lines.push(`  ${s.step.padEnd(8)} ${s.status.padEnd(7)} ${formatDuration(s.tookMs).padStart(8)}  ${detail}`);
       }
       lines.push(statsLine(r.before, r.after));
+      if (r.trash) lines.push(trashLine(r.trash));
       lines.push(`kept ${formatCount(r.plan.kept)} of ${formatCount(r.plan.total)} snapshots: ${formatCount(r.plan.because.window)} from the last 30 days, ${formatCount(r.plan.because.versions)} as an asset's newest versions, ${formatCount(r.plan.because.pinned)} pinned by the trash`);
       lines.push(auto);
       break;
@@ -262,6 +269,7 @@ function format(d: MaintainData): string {
       lines.push(`A pass would expire ${plural(p.expire, "snapshot")} and keep ${formatCount(p.kept)} of ${formatCount(p.total)} (${d.lake})`);
       lines.push(`  kept: ${formatCount(p.because.window)} from the last 30 days, ${formatCount(p.because.windowStart)} as the state at the window's start, ${formatCount(p.because.versions)} as an asset's newest versions, ${formatCount(p.because.pinned)} pinned by the trash`);
       lines.push(`  now: ${formatCount(p.stats.snapshots)} snapshots · ${formatCount(p.stats.dataFiles)} files (${formatBytes(p.stats.liveBytes)} live) · ${formatCount(p.stats.inlinedTables)} inlined tables · ${formatCount(p.stats.pendingDeletion)} files waiting for deletion`);
+      lines.push(`  ${trashLine(p.trash)}`);
       lines.push("Nothing was changed.", auto);
       break;
     }

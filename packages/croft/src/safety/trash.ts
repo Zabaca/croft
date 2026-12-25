@@ -39,13 +39,6 @@ import { isLakeVersion, lakeNote, lakeVersions, versionPath } from "./lake-trash
 
 export const TRASH_DIR = "trash";
 
-/** A table of a lake set aside by the change that replaced or dropped it (D221): `_croft_trash__<asset>__<n>`, in the
- *  schema it was in. No asset has such a name (names start with a letter). */
-export const ASIDE_PREFIX = "_croft_trash__";
-export const asideName = (asset: string, n: number): string => `${ASIDE_PREFIX}${asset}__${n}`;
-/** The asset a table set aside was, or null for any other table. */
-export const assetOfAside = (table: string): string | null => /^_croft_trash__(.+)__\d+$/.exec(table)?.[1] ?? null;
-
 /** How long the trash keeps versions (§6): 30 days, and each asset's 5 newest whatever their age. */
 export const TRASH_RETENTION = { days: 30, versions: 5 } as const;
 
@@ -363,6 +356,23 @@ export function deletedByCroft(runs: Pick<RunsDb, "sqlite" | "catalogGet">, asse
   const ran = runs.sqlite.query(`SELECT reason FROM steps WHERE asset = ? AND attempt >= 1 AND status <> 'skipped'
     ORDER BY started_at DESC, attempt DESC LIMIT 1`).get(asset) as { reason: string | null } | null;
   return ran?.reason === "deleted" && runs.catalogGet(asset) === null;
+}
+
+/** The delete that removed `asset`'s table kept no copy (croft delete --no-undo), so there is nothing to bring back. Read
+ *  from the run's own arguments, which go with the run to a lake's other machines (D216). Only meant where
+ *  deletedByCroft says yes. */
+export function keptNoCopy(runs: Pick<RunsDb, "sqlite">, asset: string): boolean {
+  const ran = runs.sqlite.query(`SELECT r.argv FROM steps s JOIN runs r ON r.id = s.run_id
+    WHERE s.asset = ? AND s.attempt >= 1 AND s.status <> 'skipped' ORDER BY s.started_at DESC, s.attempt DESC LIMIT 1`)
+    .get(asset) as { argv: string | null } | null;
+  return ran?.argv?.includes(`"--no-undo"`) === true;
+}
+
+/** Remove every version of `asset` kept in files on this machine; how many there were (croft delete --no-undo). */
+export function removeTrashFiles(stateDir: string, asset: string): number {
+  const n = listTrash(stateDir, asset).filter((v) => !isLakeVersion(v)).length;
+  rmSync(trashDir(stateDir, asset), { recursive: true, force: true });
+  return n;
 }
 
 /** INTERNAL_ERROR when the trash could not be written: the destructive change must not go ahead. */

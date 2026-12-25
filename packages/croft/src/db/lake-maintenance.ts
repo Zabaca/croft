@@ -25,7 +25,9 @@
 // snapshot a trashed version was taken from), or is the newest snapshot. Everything else is expired.
 import { CroftError } from "../core/errors.ts";
 import type { Sql } from "../core/types.ts";
-import { assetOfAside, TRASH_RETENTION } from "../safety/trash.ts";
+import { assetOfAside } from "../safety/aside.ts";
+import type { TrashHeld } from "../safety/lake-trash.ts";
+import { TRASH_RETENTION } from "../safety/trash.ts";
 import { lakeNow, pruneHistory } from "../history/lake-history.ts";
 import { ASSET_TABLES, INLINE_MAX_ROWS, inliningLimit, kindOfObjects, STATE_SPECS, stateObjects } from "./bookkeeping.ts";
 import { isConnectionError } from "./lake.ts";
@@ -471,6 +473,8 @@ export interface PassReport {
   steps: StepReport[];
   before: LakeStats;
   after: LakeStats;
+  /** What the trash holds after the pass, for a pass `croft maintain` made. Absent when it could not be read. */
+  trash?: TrashHeld;
   /** What the promise kept, and what it let go. */
   plan: Omit<ExpiryPlan, "expire"> & { expired: number };
 }

@@ -326,6 +326,9 @@
         "files": {
           "type": "number"
         },
+        "versions": {
+          "type": "number"
+        },
         "asOf": {
           "type": "string"
         },
@@ -470,6 +473,9 @@
         },
         "supersededLogRows": {
           "type": "number"
+        },
+        "trash": {
+          "$ref": "#/$defs/TrashHeld"
         }
       },
       "required": [
@@ -481,7 +487,8 @@
         "assets",
         "pins",
         "expiryOptions",
-        "supersededLogRows"
+        "supersededLogRows",
+        "trash"
       ],
       "additionalProperties": false
     },
@@ -621,6 +628,9 @@
         },
         "after": {
           "$ref": "#/$defs/LakeStats"
+        },
+        "trash": {
+          "$ref": "#/$defs/TrashHeld"
         },
         "plan": {
           "type": "object",
@@ -794,6 +804,26 @@
         "tookMs",
         "attempts",
         "did"
+      ],
+      "additionalProperties": false
+    },
+    "TrashHeld": {
+      "type": "object",
+      "properties": {
+        "versions": {
+          "type": "number"
+        },
+        "rows": {
+          "type": "number"
+        },
+        "bytes": {
+          "type": "number"
+        }
+      },
+      "required": [
+        "versions",
+        "rows",
+        "bytes"
       ],
       "additionalProperties": false
     }

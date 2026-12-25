@@ -361,7 +361,7 @@ export async function afterWrite(project: Project): Promise<void> {
 // ---------------------------------------------------------------------------------------------------------
 // croft delete
 
-const USAGE = `croft delete <asset> [--where "<expr>"]`;
+const USAGE = `croft delete <asset> [--where "<expr>"] [--no-undo]`;
 
 /** `croft delete --json`'s data. */
 export interface DeleteData {
@@ -387,13 +387,15 @@ export interface DeleteData {
   held: boolean;
   /** Where the rows went. */
   trashed: { path: string; rows: number } | null;
+  /** --no-undo: no copy is kept; `versions` in the trash are removed with the rows (or would be). */
+  keptNoCopy?: { versions: number };
   /** The run record of a delete that ran. */
   runId: string | null;
 }
 
 /** The command `croft confirm` runs again. */
-export function deleteCommand(asset: string, where: string | null): string {
-  return ["croft", "delete", asset, ...(where !== null ? ["--where", where] : [])].map(shellQuote).join(" ");
+export function deleteCommand(asset: string, where: string | null, noUndo = false): string {
+  return ["croft", "delete", asset, ...(where !== null ? ["--where", where] : []), ...(noUndo ? ["--no-undo"] : [])].map(shellQuote).join(" ");
 }
 
 function deleteAction(where: string | null): string {
@@ -401,9 +403,11 @@ function deleteAction(where: string | null): string {
 }
 
 function toImpact(project: Project, i: DeleteImpact, at: Date): HashedImpact {
+  const kept = i.versions === undefined
+    ? { trashPath: plannedTrashPath(project.paths.stateDir, i.asset, { at, lake: !!project.config.lake }) } : { versions: i.versions };
   return {
-    asset: i.asset, action: deleteAction(i.where), rows: i.rows, trashPath: plannedTrashPath(project.paths.stateDir, i.asset, { at, lake: !!project.config.lake }), downstream: i.downstream,
-    generation: i.generation,
+    asset: i.asset, action: `${deleteAction(i.where)}${i.versions === undefined ? "" : ", keeping no copy"}`, rows: i.rows, ...kept,
+    downstream: i.downstream, generation: i.generation,
   };
 }
 
@@ -438,12 +442,24 @@ function keepsText(rebuild: readonly string[]): string {
   return `${names(rebuild)} ${one ? "keeps" : "keep"} what ${one ? "it" : "they"} made from the deleted rows: ${rebuildCommands(rebuild)} ${one ? "redoes it (it asks" : "redo it (they ask"} first)`;
 }
 
-/** The impact in words: the headline, then "first" (the trash) and "then" (downstream; the scheduler). */
-function impactLines(i: DeleteImpact, rebuild: readonly string[]): { head: string; first: string; then: string[]; held: string | null } {
-  const head = i.where === null
+/** What a delete that keeps no copy says before it is agreed to. It promises no erasure (D221). */
+function noCopyLines(asset: string, versions: number, lake: boolean): string[] {
+  const older = versions ? `, and the ${plural(versions, "version")} of ${asset} already in the trash ${versions === 1 ? "is" : "are"} removed with them` : "";
+  return [
+    `no copy is kept: croft restore cannot bring the rows back${older}`,
+    `it is not erasure: ${lake ? "the lake's earlier snapshots still hold the rows (croft docs trash), as do backups made before" : "backups made before still hold the rows"}`,
+  ];
+}
+
+/** The impact in words: the headline, then "first" (the trash; null when no copy is kept) and "then" (downstream; the
+ *  scheduler), and `warn`, what a delete without a copy says ahead of those. */
+function impactLines(i: DeleteImpact, rebuild: readonly string[], lake = false): { head: string; first: string | null; warn: string[]; then: string[]; held: string | null } {
+  const noCopy = i.versions !== undefined;
+  const head = (i.where === null
     ? `delete ${i.asset}, the whole table: ${plural(i.rows, "row")}`
-    : `delete ${plural(i.rows, "row")} of ${i.asset} (of ${formatCount(i.rowsBefore)}) where ${i.where}`;
-  const first = `the ${plural(i.rows, "row")} go to the trash (croft restore ${i.asset} brings them back)`;
+    : `delete ${plural(i.rows, "row")} of ${i.asset} (of ${formatCount(i.rowsBefore)}) where ${i.where}`) + (noCopy ? ", keeping no copy" : "");
+  const first = noCopy ? null : `the ${plural(i.rows, "row")} go to the trash (croft restore ${i.asset} brings them back)`;
+  const warn = noCopy ? noCopyLines(i.asset, i.versions!, lake) : [];
   const then: string[] = [];
   const held = i.where === null ? heldText(i.asset, i.kind) : null;
   if (i.where === null) {
@@ -454,12 +470,12 @@ function impactLines(i: DeleteImpact, rebuild: readonly string[]): { head: strin
     if (stale.length) then.push(`${names(stale)} go stale: the next croft run rebuilds them`);
     if (rebuild.length) then.push(keepsText(rebuild));
   }
-  return { head, first, then, held };
+  return { head, first, warn, then, held };
 }
 
-function question(i: DeleteImpact, rebuild: readonly string[]): string {
-  const { head, first, then } = impactLines(i, rebuild);
-  return questionText(head, first, then);
+function question(i: DeleteImpact, rebuild: readonly string[], lake: boolean): string {
+  const { head, first, warn, then } = impactLines(i, rebuild, lake);
+  return questionText(head, first, [...warn, ...then]);
 }
 
 function data(i: DeleteImpact, status: DeleteData["status"], rebuild: string[],
@@ -467,6 +483,7 @@ function data(i: DeleteImpact, status: DeleteData["status"], rebuild: string[],
   return {
     asset: i.asset, where: i.where, status, rows: i.rows, rowsBefore: i.rowsBefore, rowsAfter: o.rowsAfter ?? i.rowsBefore,
     downstream: i.downstream, rebuild, kind: i.kind, held: i.where === null && status !== "declined", trashed: o.trashed ?? null, runId: o.runId ?? null,
+    ...(i.versions !== undefined ? { keptNoCopy: { versions: i.versions } } : {}),
   };
 }
 
@@ -491,7 +508,8 @@ export const del: CommandImpl<DeleteData> = {
         effect: "nothing was changed", fix: { kind: "command", description: "list the assets", command: "croft status" },
       });
     }
-    const command = deleteCommand(asset, where);
+    const noUndo = ctx.values["no-undo"] === true;
+    const command = deleteCommand(asset, where, noUndo);
     const s = await openSession(ctx, `croft delete ${asset}`);
     let wrote = false;
     try {
@@ -502,18 +520,18 @@ export const del: CommandImpl<DeleteData> = {
       const rebuildOf = async (downstream: readonly string[]) => (rebuild ??= where === null ? [] : await rebuildReaders(project, asset, downstream));
       if (s.token === undefined) {
         // Nothing is locked for the question: the impact is counted again under the lease, after the yes.
-        const i = await deleteImpact(s.warehouse, asset, where);
+        const i = await deleteImpact(s.warehouse, asset, where, { noUndo });
         if (where !== null && i.rows === 0) return { data: data(i, "nothing_matched", []), problems, next: [] };
         const impact = toImpact(project, i, ctx.now());
         const readers = await rebuildOf(i.downstream);
         if (!s.ask) {
           const c = new Confirmations(s.runs).create({ command, impact });
           await syncHistory({ project, env: ctx.env, warehouse: s.warehouse, runs: s.runs });
-          const { head, first, held } = impactLines(i, readers);
-          problems.push(confirmationProblem(c, head, first, held));
+          const { head, first, warn, held } = impactLines(i, readers, !!project.config.lake);
+          problems.push(confirmationProblem(c, head, first, [...warn, ...(held ? [held] : [])].join("; ") || null));
           return { data: data(i, "needs_confirmation", readers), problems, next: [], confirmation: c };
         }
-        if (!(await prompter.ask(question(i, readers)))) return { data: data(i, "declined", readers), problems, next: [], ok: false, exit: 1 };
+        if (!(await prompter.ask(question(i, readers, !!project.config.lake)))) return { data: data(i, "declined", readers), problems, next: [], ok: false, exit: 1 };
         shown = impact;
       }
       const prev = getCatalog(s.runs, asset);
@@ -525,12 +543,12 @@ export const del: CommandImpl<DeleteData> = {
         asset, command, action: "delete", shown,
         argv: ["delete", ...ctx.argv.filter((a) => a !== "--json")],
         impact: async () => {
-          agreed = await deleteImpact(s.warehouse, asset, where);
+          agreed = await deleteImpact(s.warehouse, asset, where, { noUndo });
           return toImpact(project, agreed, ctx.now());
         },
         act: async (id, signal) => {
           const o = {
-            runId: id, now: ctx.now(), ...(signal ? { signal } : {}), ...(ctx.processEnv.CROFT_FAULT ? { fault: ctx.processEnv.CROFT_FAULT } : {}),
+            runId: id, now: ctx.now(), ...(noUndo ? { noUndo } : {}), ...(signal ? { signal } : {}), ...(ctx.processEnv.CROFT_FAULT ? { fault: ctx.processEnv.CROFT_FAULT } : {}),
             ...(agreed ? { expectRows: agreed.rows, expectGeneration: agreed.generation } : {}),
           };
           if (where !== null) return deleteWhere(s.warehouse, asset, where, o);
@@ -549,13 +567,13 @@ export const del: CommandImpl<DeleteData> = {
         },
         record: (x) => ({
           reason: x.where === null ? "deleted" : "deleted rows",
-          behavior: x.where === null ? "delete: the whole table went to the trash" : `delete: the rows where ${x.where} went to the trash`,
+          behavior: `delete: ${x.where === null ? "the whole table" : `the rows where ${x.where}`} ${x.trashed ? "went to the trash" : "deleted, keeping no copy"}`,
           rows: { in: 0, added: 0, updated: 0, unchanged: x.rowsAfter, deleted: x.rows, total: x.rowsAfter },
-          trashed: { path: x.trashed.path, rows: x.trashed.rows },
+          trashed: x.trashed ? { path: x.trashed.path, rows: x.trashed.rows } : null,
           lines: [
             `${ctx.now().toISOString()} ${command}`,
             x.where === null ? `deleted ${x.asset}, the whole table (${plural(x.rows, "row")}), and its state` : `deleted ${plural(x.rows, "row")} of ${x.asset} where ${x.where}; ${plural(x.rowsAfter, "row")} left`,
-            `trash: ${x.trashed.path}`,
+            x.trashed ? `trash: ${x.trashed.path}` : `no copy kept; versions removed from the trash: ${x.versions}`,
             ...(x.downstream.length ? [`read by: ${names(x.downstream)}`] : []),
           ],
         }),
@@ -564,7 +582,7 @@ export const del: CommandImpl<DeleteData> = {
       if (r.where === null) {
         // The asset is never built now; its entry, and the code the scheduler was allowed to run, stay with the
         // trashed version, for a restore.
-        if (prev || approved !== null) annotateVersion(r.trashed.path, { ...(prev ? { catalog: prev } : {}), ...(approved !== null ? { approvedCodeHash: approved } : {}) });
+        if (r.trashed && (prev || approved !== null)) annotateVersion(r.trashed.path, { ...(prev ? { catalog: prev } : {}), ...(approved !== null ? { approvedCodeHash: approved } : {}) });
         s.runs.catalogDelete(asset);
       } else {
         await refreshCatalog(s, asset, runId, prev);
@@ -572,7 +590,8 @@ export const del: CommandImpl<DeleteData> = {
       problems.push(...r.problems);
       const readers = await rebuildOf(r.downstream);
       const next: Next[] = r.downstream.length ? [{ command: "croft status", reason: `see ${names(r.downstream)}, which read ${asset}` }] : [];
-      return { data: data(r, "deleted", readers, { rowsAfter: r.rowsAfter, trashed: { path: r.trashed.path, rows: r.trashed.rows }, runId }), problems, next };
+      const trashed = r.trashed ? { path: r.trashed.path, rows: r.trashed.rows } : null;
+      return { data: data(r, "deleted", readers, { rowsAfter: r.rowsAfter, trashed, runId }), problems, next };
     } finally {
       await closeSession(s);
       if (wrote) await afterWrite(project);
@@ -581,11 +600,14 @@ export const del: CommandImpl<DeleteData> = {
   human(result, ctx) {
     const d = result.data;
     const project = ctx.project;
-    const i: DeleteImpact = { asset: d.asset, rows: d.rows, rowsBefore: d.rowsBefore, where: d.where, downstream: d.downstream, kind: d.kind, generation: null };
-    const { head, first, then } = impactLines(i, d.rebuild);
+    const i: DeleteImpact = {
+      asset: d.asset, rows: d.rows, rowsBefore: d.rowsBefore, where: d.where, downstream: d.downstream, kind: d.kind, generation: null,
+      ...(d.keptNoCopy ? { versions: d.keptNoCopy.versions } : {}),
+    };
+    const { head, first, warn, then } = impactLines(i, d.rebuild, !!project.config.lake);
     switch (d.status) {
       case "needs_confirmation":
-        return confirmationText(result.confirmation, head, first, then);
+        return confirmationText(result.confirmation, head, first, [...warn, ...then]);
       case "declined":
         return `not deleted: ${head} was not confirmed; nothing was changed`;
       case "nothing_matched":
@@ -593,6 +615,10 @@ export const del: CommandImpl<DeleteData> = {
       case "deleted": {
         const what = d.where === null ? `deleted the whole table (${plural(d.rows, "row")})` : `deleted ${plural(d.rows, "row")} where ${d.where}; ${plural(d.rowsAfter, "row")} left`;
         const lines = [`ok    ${d.asset}   ${what}`];
+        const removed = d.keptNoCopy?.versions;
+        if (removed !== undefined) {
+          lines.push(`      no copy was kept${removed ? `, and ${plural(removed, "version")} of ${d.asset} ${removed === 1 ? "was" : "were"} removed from the trash` : ""}`);
+        }
         if (d.trashed) lines.push(`      in the trash: ${shownPath(project, d.trashed.path)} (croft restore ${d.asset} brings ${d.where === null ? "it" : "them"} back)`);
         for (const line of then) lines.push(`      ${line}`);
         return lines.join("\n");

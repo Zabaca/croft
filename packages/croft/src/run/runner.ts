@@ -85,7 +85,7 @@ import { CroftError, exitCodeFor, problem } from "../core/errors.ts";
 import type { Confirmation, CursorType, Fix, Hold, LockHolder, Problem, Reason, StepResult } from "../core/types.ts";
 import type { ExampleResult } from "../project/init.ts";
 import { Confirmations } from "../safety/confirm.ts";
-import { deletedByCroft } from "../safety/trash.ts";
+import { deletedByCroft, keptNoCopy } from "../safety/trash.ts";
 import { canonicalPath } from "../db/connect.ts";
 import { lakeOption } from "../db/lake.ts";
 import { giveUpLease, openWarehouse, type DuckWarehouse } from "../db/warehouse.ts";
@@ -1557,7 +1557,7 @@ export async function holdAtStart(step: PlannedStep, runs: RunsDb, project: Pick
   } catch {
     // Gone: the hold says it does not load.
   }
-  const h = scheduleHeld({ asset: step.asset, file: step.file, approved, editedAt, loads: current !== undefined, now, deleted });
+  const h = scheduleHeld({ asset: step.asset, file: step.file, approved, editedAt, loads: current !== undefined, now, deleted, noCopy: deleted && keptNoCopy(runs, step.asset) });
   return { why: `held (SCHEDULE_HELD): ${h.reason}`, problem: h.problem };
 }
 

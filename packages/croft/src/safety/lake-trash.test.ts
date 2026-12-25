@@ -312,3 +312,51 @@ export default ingest({ key: "id", incremental: "id",${pin} async *rows() { yiel
     expect(await rows(l, "SELECT name FROM _croft.assets ORDER BY name")).toEqual(["old", "old_earlier"]);
   }, 240_000);
 });
+
+describe("croft delete --no-undo on a lake", () => {
+  const listed = async (l: LakeProject) => (await exec(l, ["restore"])).json.data.versions as { asset: string }[];
+
+  maybe("keeps no copy of the table, removes the versions kept of it, and leaves other assets' versions", async () => {
+    const l = await lakeProject("local", { extensionDir: ready.dir, files: { "assets/tally.sql": "-- description: tally\nSELECT 1 AS n\n" }, build: ["orders", "tally"] });
+    await agreed(l, ["delete", "orders", "--where", "k = 3"]);
+    await agreed(l, ["delete", "tally"]);
+    expect((await listed(l)).map((v) => v.asset).sort()).toEqual(["orders", "tally"]);
+    const done = await agreed(l, ["delete", "orders", "--no-undo"]);
+    expect(done.json.data.result).toMatchObject({ rows: 17, trashed: null, keptNoCopy: { versions: 1 } });
+    expect((await listed(l)).map((v) => v.asset)).toEqual(["tally"]);
+    // Nothing set aside, and no copy, of orders: only what the other asset's version keeps.
+    expect((await trashTables(l)).filter((t) => t.includes("orders"))).toEqual([]);
+    expect((await trashTables(l)).length).toBeGreaterThan(0);
+    expect(await rows(l, "SELECT table_name FROM duckdb_tables() WHERE database_name = current_database() AND schema_name = 'main' AND table_name = 'orders'")).toEqual([]);
+    expect((await exec(l, ["restore", "orders"])).exit).not.toBe(0);
+  }, 240_000);
+
+  maybe("with --where: the rows go with no copy, and so do the versions kept of the table", async () => {
+    const l = await lakeProject("local", { extensionDir: ready.dir });
+    await agreed(l, ["delete", "orders", "--where", "k = 3"]);
+    const done = await agreed(l, ["delete", "orders", "--where", "k = 4", "--no-undo"]);
+    expect(done.json.data.result).toMatchObject({ rows: 3, rowsAfter: 14, trashed: null, keptNoCopy: { versions: 1 } });
+    expect(await count(l, "main.orders")).toBe(14);
+    expect(await trashTables(l)).toEqual([]);
+    expect(await listed(l)).toEqual([]);
+  }, 240_000);
+});
+
+describe("what a lake's trash holds", () => {
+  maybe("maintain says how many versions there are, their rows and the files they hold", async () => {
+    const l = await lakeProject("local", { extensionDir: ready.dir });
+    // Enough rows to be written to files rather than into the catalog.
+    await lake(l, (sql) => sql.exec("CREATE OR REPLACE TABLE main.orders AS SELECT range AS id, range % 7 AS k, 'o' || range AS note FROM range(5000)"));
+    expect((await exec(l, ["maintain", "--dry-run"])).json.data.plan.trash).toEqual({ versions: 0, rows: 0, bytes: 0 });
+    await agreed(l, ["delete", "orders", "--where", "k = 3"]);
+    await agreed(l, ["delete", "orders"]);
+    const planned = (await exec(l, ["maintain", "--dry-run"])).json.data.plan.trash;
+    expect(planned).toMatchObject({ versions: 2, rows: 5000 });
+    // The copy of the rows and the table set aside, both in files.
+    expect(planned.bytes).toBeGreaterThan(10_000);
+    const pass = await exec(l, ["maintain"]);
+    expect(pass.json.data.report.trash).toMatchObject({ versions: 2, rows: 5000 });
+    const said = await cli(["maintain"], { cwd: l.p.root, env: l.env });
+    expect(said.stdout).toMatch(/the trash holds 2 versions: 5,000 rows, [\d.]+ [KM]B in files/);
+  }, 240_000);
+});

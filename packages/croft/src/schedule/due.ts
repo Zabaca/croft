@@ -69,7 +69,7 @@ import { budgetState } from "../http/budget.ts";
 import { commandText, secretsCommandHash, staticSecrets } from "../project/env.ts";
 import type { ResolvedAsset } from "../project/resolve.ts";
 import { type HostBudget, loadProject, type Project, type SecretsFrom } from "../project/root.ts";
-import { deletedByCroft } from "../safety/trash.ts";
+import { deletedByCroft, keptNoCopy } from "../safety/trash.ts";
 import type { DuePlanning, StepKind } from "../run/plan.ts";
 import { engineChange, sourceHashOf } from "../run/engine-change.ts";
 import { staleReasons, NOW_COUNTED } from "../run/staleness.ts";
@@ -924,8 +924,22 @@ export function scheduleHeld(o: {
   upgraded?: boolean;
   /** croft delete removed its table (safety/trash.ts deletedByCroft): held whatever the approved code. */
   deleted?: boolean;
+  /** With `deleted`: it kept no copy, so there is nothing to restore. */
+  noCopy?: boolean;
 }): { reason: string; problem: Problem } {
   const run = `croft run ${o.asset}`;
+  if (o.deleted && o.noCopy) {
+    const p = problem("SCHEDULE_HELD", {
+      asset: o.asset, file: o.file,
+      message: `${o.asset} is held from the scheduler: croft delete removed its table and kept no copy, and a scheduled run would build it again from scratch`,
+      hint: `ask the user: ${run}, by hand, builds it again from scratch (an ingest fetches its whole history again)`,
+      effect: "scheduled runs skip it until a person runs it",
+      fix: { kind: "manual", requiresHuman: true, description: `ask the user whether to build ${o.asset} again from scratch (${run})` },
+      details: { approvedCodeHash: o.approved, deleted: true },
+    });
+    const reason = `deleted by croft delete, keeping no copy; only ${run}, by hand, builds it again from scratch`;
+    return { reason, problem: { ...p, severity: "warning" } };
+  }
   if (o.deleted) {
     // A person decides between the deleted table (restore, after confirmation) and a build from scratch, which
     // refetches an ingest's whole history or reprocesses (and re-bills) a transform's every input row.
@@ -1154,6 +1168,7 @@ export async function dueWork(i: DueInput): Promise<DueWork> {
       project, now, scheduling, approved: h.state?.approvedCodeHash ?? null, leasedBy: leased.get(f.asset) ?? null,
       startingRun: starting.get(f.asset) ?? null, failedStart: failedStartOf(f.asset, h.lastOk), primaryDue: due.has(f.asset),
       inputs: transform ? inputsOf(f) : [], entry, deleted: runs ? deletedByCroft(runs, f.asset) : false,
+      noCopy: runs ? keptNoCopy(runs, f.asset) : false,
       secretsHeld: commandUnapproved && readsSecrets(f),
       wait: runs && !transform ? knownWait(h.latest, { runs, budgets: project.config.http.budgets, now }) : null,
       approvalCarries: carriesOver(runs, f, h.state?.approvedCodeHash ?? null, project, entry(f.asset)),
@@ -1250,6 +1265,8 @@ interface HoldContext {
   entry: (name: string) => CatalogAsset | null;
   /** croft delete removed its table (deletedByCroft). */
   deleted: boolean;
+  /** And kept no copy of it (keptNoCopy). */
+  noCopy?: boolean;
   /** The asset reads secrets while croft.json's secretsFrom command is not approved (secretsCommandUnapproved). */
   secretsHeld: boolean;
   /** An ingest's known wait (knownWait), or null. */
@@ -1277,7 +1294,7 @@ function holdOf(f: AssetFacts, h: History, c: HoldContext): { code: HoldCode; re
   if (c.deleted || f.codeHash === null || (f.codeHash !== c.approved && !c.approvalCarries)) {
     return { code: "SCHEDULE_HELD", reason: scheduleHeld({
       asset: f.asset, file: f.file, approved: c.approved, editedAt: editedAt(c.project.root, f.file), loads: f.ok && f.codeHash !== null, now: c.now,
-      timeZoneChanged: f.timeZoneChanged ?? null, deleted: c.deleted, upgraded: f.uncounted !== undefined && f.uncounted === c.approved,
+      timeZoneChanged: f.timeZoneChanged ?? null, deleted: c.deleted, noCopy: c.noCopy, upgraded: f.uncounted !== undefined && f.uncounted === c.approved,
     }).reason };
   }
   if (c.secretsHeld) {
@@ -1461,7 +1478,7 @@ export function duePlanning(o: { project: Project; runs: RunsDb; now: Date; fire
         const zone = known && known.codeHash === (step.codeHash ?? null) && known.approved === approved ? known.timeZoneChanged ?? null : null;
         const h = scheduleHeld({
           asset: step.asset, file: step.file, approved, editedAt: editedAt(project.root, step.file), loads: step.ok && step.codeHash !== undefined, now,
-          timeZoneChanged: zone, deleted, upgraded: known?.uncounted !== undefined && known.uncounted === approved,
+          timeZoneChanged: zone, deleted, noCopy: deleted && keptNoCopy(runs, step.asset), upgraded: known?.uncounted !== undefined && known.uncounted === approved,
         });
         return { hold: "code_not_run_by_hand" as Hold, reason: `held: ${h.reason}`, problem: h.problem };
       }

@@ -40,8 +40,8 @@ import { fillMirror } from "../../history/lake-mirror.ts";
 import { type Project, warehouseExists } from "../../project/root.ts";
 import { didYouMean } from "../../project/suggest.ts";
 import { mapQueryError } from "../../read/select.ts";
-import { deletedByCroft } from "../../safety/trash.ts";
-import { assertOneSelect } from "../../sql/gate.ts";
+import { deletedByCroft, keptNoCopy } from "../../safety/trash.ts";
+import { gateSelect } from "../../sql/gate.ts";
 import type { Row } from "../../types.ts";
 import type { CommandImpl, Ctx } from "../command.ts";
 import { formatCount, formatDuration, table } from "../render.ts";
@@ -157,10 +157,11 @@ export const query: CommandImpl<QueryData> = {
 
 /** Gate, prepare and stream one SELECT: at most `limit` rows are converted, the rest counted chunk by chunk. */
 async function selectRows(conn: DuckDBConnection, sql: string, limit: number, tz: string, stateDir: string): Promise<Raw> {
-  await assertOneSelect(conn, sql, { profile: "query", protect: [stateDir] });
+  // The gate's SQL: the query as written, but a listing of tables, which leaves out what the trash set aside (D221).
+  const gated = await gateSelect(conn, sql, { profile: "query", protect: [stateDir] });
   let stmt;
   try {
-    stmt = await conn.prepare(sql);
+    stmt = await conn.prepare(gated.sql);
   } catch (e) {
     throw mapQueryError(e, "query");
   }
@@ -406,10 +407,12 @@ async function notInWarehouse(e: unknown, o: { ctx: Ctx; project: Project; confi
       const build = { kind: "command" as const, description: `build ${asset}`, command: `croft run ${asset}` };
       if (db && deletedByCroft(db, asset)) {
         const step = db.latestStep(asset);
+        const gone = keptNoCopy(db, asset);
         return new CroftError("DB_NOT_FOUND", {
-          message: `${asset} has no table: croft delete removed it${step ? ` (${step.runId})` : ""}`,
-          hint: `croft restore ${asset} brings it back from the trash; croft run ${asset} would build it from scratch`,
-          fix: { kind: "command", description: `bring ${asset} back from the trash`, command: `croft restore ${asset}` },
+          message: `${asset} has no table: croft delete removed it${step ? ` (${step.runId})` : ""}${gone ? ", keeping no copy" : ""}`,
+          hint: gone ? `croft run ${asset} would build it from scratch`
+            : `croft restore ${asset} brings it back from the trash; croft run ${asset} would build it from scratch`,
+          fix: gone ? build : { kind: "command", description: `bring ${asset} back from the trash`, command: `croft restore ${asset}` },
           details: { ...base, asset },
         });
       }

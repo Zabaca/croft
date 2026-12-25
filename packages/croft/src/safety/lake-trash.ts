@@ -12,12 +12,14 @@ import { CroftError } from "../core/errors.ts";
 import { now as clockNow } from "../core/time.ts";
 import type { Sql } from "../core/types.ts";
 import { ASSET_TABLES, assetColumn, stateObjects } from "../db/bookkeeping.ts";
+import { METADATA_ALIAS as M } from "../db/lake-alias.ts";
 import { LAKE_ALIAS } from "../db/modes.ts";
 import { CROFT_VERSION, ensureState } from "../db/state.ts";
 import { quoteIdent, quoteLiteral, readTableSchema } from "../load/evolve.ts";
 import { LAST_GOOD_KEY } from "../run/last-good.ts";
 import { isLakeVersion, type LakeTrashRow, versionId, versionPath } from "./lake-trash-mirror.ts";
-import { asideName, assetOfAside, TRASH_RETENTION, type TrashEntry } from "./trash.ts";
+import { ASIDE_PREFIX, asideName, assetOfAside } from "./aside.ts";
+import { TRASH_RETENTION, type TrashEntry } from "./trash.ts";
 
 const TABLE = "trash";
 /** The schema of the tables that hold what was copied: rows, croft's rows about an asset, imported trash files. */
@@ -53,11 +55,22 @@ export function expiredRows(rows: readonly LakeTrashRow[], now: Date): LakeTrash
 /** Maintenance's part: forget the versions retention lets go, and drop their tables, those set aside among them. */
 export async function pruneLakeTrash(sql: Sql, now: Date): Promise<number> {
   const gone = expiredRows(await readLakeTrash(sql), now);
+  await dropVersions(sql, gone);
+  return gone.length;
+}
+
+/** Remove every version of `asset`, in the transaction that deletes without keeping one (croft delete --no-undo). */
+export async function dropAssetVersions(tx: Sql, asset: string): Promise<number> {
+  const gone = (await readLakeTrash(tx)).filter((r) => r.asset === asset);
+  await dropVersions(tx, gone);
+  return gone.length;
+}
+
+async function dropVersions(sql: Sql, gone: readonly LakeTrashRow[]): Promise<void> {
   for (const r of gone) {
     await sql.exec(`DELETE FROM _croft.${TABLE} WHERE id = $1`, [r.id]);
     for (const t of await keptTables(sql, r.kept)) await sql.exec(`DROP TABLE IF EXISTS ${t.schema}.${quoteIdent(t.name)}`);
   }
-  return gone.length;
 }
 
 /** The tables of one version: the rows (`kept`, set aside in main or copied into KEPT_SCHEMA), and one `kept__<name>` in
@@ -68,6 +81,20 @@ async function keptTables(sql: Sql, kept: string): Promise<{ schema: string; nam
     `SELECT schema_name AS schema, table_name AS name FROM duckdb_tables() WHERE database_name = current_database()
        AND ((schema_name = '${rows}' AND table_name = $1) OR (schema_name = '${KEPT_SCHEMA}' AND starts_with(table_name, $2)))`,
     [kept, `${kept}__`]);
+}
+
+/** What the trash holds now: its versions, their rows, and the bytes of the files their tables are made of. A table
+ *  small enough to be kept in the catalog has no file. */
+export interface TrashHeld { versions: number; rows: number; bytes: number }
+
+export async function trashHeld(sql: Sql): Promise<TrashHeld> {
+  const rows = await readLakeTrash(sql);
+  const [f] = await sql.all<{ n: number | bigint }>(
+    `SELECT coalesce(sum(f.file_size_bytes), 0) AS n FROM ${M}.ducklake_data_file f
+       JOIN ${M}.ducklake_table t ON t.table_id = f.table_id AND t.end_snapshot IS NULL
+       JOIN ${M}.ducklake_schema s ON s.schema_id = t.schema_id AND s.end_snapshot IS NULL
+      WHERE f.end_snapshot IS NULL AND (s.schema_name = '${KEPT_SCHEMA}' OR (s.schema_name = 'main' AND starts_with(t.table_name, '${ASIDE_PREFIX}')))`);
+  return { versions: rows.length, rows: rows.reduce((n, r) => n + r.rows, 0), bytes: Number(f?.n ?? 0) };
 }
 
 // ---- Keeping a version -----------------------------------------------------------------------------------------------

@@ -19,7 +19,7 @@ import { RunsDb } from "../history/runs-db.ts";
 import type { ProjectEnv } from "../project/env.ts";
 import { bucketPath } from "../project/lake-config.ts";
 import { type Project, runResources } from "../project/root.ts";
-import { importLocalTrash, pruneLakeTrash } from "../safety/lake-trash.ts";
+import { importLocalTrash, pruneLakeTrash, type TrashHeld, trashHeld } from "../safety/lake-trash.ts";
 import { listTrash, pinnedSnapshots, pruneTrash } from "../safety/trash.ts";
 import { backupRunning, lakeInexactColumns, lakeRefusedColumns, lakeOption, MAINTENANCE_LOCK_LABEL } from "./lake.ts";
 import {
@@ -67,6 +67,8 @@ export interface MaintainInput {
   retry?: RetryPolicy;
   onStep?: (step: StepName) => void | Promise<void>;
   onWait?: (holder: LockHolder, waitedMs: number) => void;
+  /** Put what the trash holds in the report: for a pass a person asked for. A run's own pass shows it to nobody, and each look costs trips. */
+  sizeTrash?: boolean;
 }
 
 /** Test knob: CROFT_MAINTAIN_RETRY_MS="5" makes a step's retries wait 5 ms, then 10, 20 (default 750 ms, doubling), instead of seconds. */
@@ -146,7 +148,10 @@ export async function maintainProject(project: Project, env: ProjectEnv, o: Main
         await pruneLakeTrash(sql, await lakeNow(sql, o.now, lake?.kind === "postgres"));
         // Trash files the lake could not take stay on this machine, each with the snapshot it holds.
         const pins = pinnedSnapshots(stateDir, { now: o.now });
-        return runPass(sql, { now: o.now, postgres: lake?.kind === "postgres", pins, ...(o.retry ? { retry: o.retry } : {}), onStep: before });
+        const done = await runPass(sql, { now: o.now, postgres: lake?.kind === "postgres", pins, ...(o.retry ? { retry: o.retry } : {}), onStep: before });
+        // A figure to read: a pass that stopped on a lake it cannot read is reported without it.
+        const trash = o.sizeTrash ? await trashHeld(sql).catch(() => undefined) : undefined;
+        return trash ? { ...done, trash } : done;
       }, { runId: "maintenance", transaction: false, touchesLake: false, ...(o.waitMs !== undefined ? { waitMs: o.waitMs } : {}) });
       if (report === null) {
         attempted = false;
@@ -309,6 +314,8 @@ export interface MaintenancePlan {
   expiryOptions: ExpiryOption[];
   /** Rows of croft's bookkeeping log that a newer row of the same key has superseded: what the pass's first step removes (D154). */
   supersededLogRows: number;
+  /** What the trash holds. */
+  trash: TrashHeld;
 }
 
 /** Read the lake with the read-only login and say what a pass would expire; nothing is written. Null when nobody has written the lake. */
@@ -328,7 +335,8 @@ export async function planProject(project: Project, env: ProjectEnv, o: { now: D
       const plan = planExpiry(snapshots, tables, { now: await lakeNow(db, o.now, project.config.lake!.kind === "postgres"), pins });
       const expiryOptions = await ageBasedExpiryOptions(db);
       const supersededLogRows = await countSuperseded(db);
-      return { stats, expire: plan.expire.length, total: plan.total, kept: plan.kept, because: plan.because, assets: plan.assets, pins, expiryOptions, supersededLogRows };
+      const trash = await trashHeld(db);
+      return { stats, expire: plan.expire.length, total: plan.total, kept: plan.kept, because: plan.because, assets: plan.assets, pins, expiryOptions, supersededLogRows, trash };
     }, { purpose: "lake maintenance", waitMs: 60_000 });
   } catch (e) {
     if (e instanceof CroftError && e.code === "DB_NOT_FOUND" && e.problem.details?.notCreated === true) return null;

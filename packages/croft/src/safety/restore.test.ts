@@ -101,8 +101,8 @@ describe("restoreVersion: a whole-table version", () => {
     await seed(w);
     const before = await orders(w);
     const del = await deleteTable(w, "orders", { now: T1 });
-    expect(await restoreImpact(w, del.trashed)).toMatchObject({ kind: "table", rows: 5, currentRows: null });
-    const r = await restoreVersion(w, del.trashed, { now: T2 });
+    expect(await restoreImpact(w, del.trashed!)).toMatchObject({ kind: "table", rows: 5, currentRows: null });
+    const r = await restoreVersion(w, del.trashed!, { now: T2 });
     expect(r.trashed).toBeNull();
     expect(r.rows).toBe(5);
     expect(listTrash(state, "orders")).toHaveLength(1);
@@ -145,11 +145,11 @@ describe("restoreVersion: the rows of a delete --where", () => {
     const { w, state } = warehouse();
     await seed(w);
     const del = await deleteWhere(w, "orders", "amount >= 30", { now: T1 });
-    expect(del.trashed.kind).toBe("rows");
+    expect(del.trashed!.kind).toBe("rows");
     // id 3 came back meanwhile (a refetch).
     await w.write("refetch", (tx) => tx.exec(`INSERT INTO orders VALUES (3, 30, 3, '{"n":3}', '2026-09-21 12:00:00+00')`), { runId: "r_x" });
-    expect(await restoreImpact(w, del.trashed)).toMatchObject({ kind: "rows", rows: 1, skipped: 1, currentRows: 4 });
-    const r = await restoreVersion(w, del.trashed, { runId: "r_0922_1000_rrrr", now: T2 });
+    expect(await restoreImpact(w, del.trashed!)).toMatchObject({ kind: "rows", rows: 1, skipped: 1, currentRows: 4 });
+    const r = await restoreVersion(w, del.trashed!, { runId: "r_0922_1000_rrrr", now: T2 });
     expect(r).toMatchObject({ kind: "rows", rows: 1, skipped: 1, rowsAfter: 5 });
     // The table it added to went to the trash first.
     expect(r.trashed).toMatchObject({ rows: 4, kind: "table" });
@@ -164,7 +164,7 @@ describe("restoreVersion: the rows of a delete --where", () => {
     await seed(w);
     const rows = await deleteWhere(w, "orders", "amount >= 30", { now: T1 });
     await deleteTable(w, "orders", { now: T2 });
-    const e = await expectCode(restoreVersion(w, rows.trashed, { now: T2 }), "USAGE_ERROR");
+    const e = await expectCode(restoreVersion(w, rows.trashed!, { now: T2 }), "USAGE_ERROR");
     expect(e.problem.message).toContain("does not exist");
     expect(e.problem.hint).toContain("croft restore orders");
   });
@@ -222,7 +222,7 @@ describe("restoreVersion: a rows version whose delete never happened (R41-10)", 
     const del = await deleteWhere(w, "events", "n = 1", { now: T1 });
     // Another copy of a deleted row arrives (an append): the version still puts both of its copies back.
     await w.write("append", (tx) => tx.exec(`INSERT INTO events VALUES (1, 'a')`), { runId: "r_x" });
-    expect(await restoreImpact(w, del.trashed)).toMatchObject({ rows: 2, skipped: 0 });
+    expect(await restoreImpact(w, del.trashed!)).toMatchObject({ rows: 2, skipped: 0 });
   });
 });
 
@@ -232,7 +232,7 @@ describe("restoreVersion: changes made outside croft", () => {
     await seed(w);
     const del = await deleteWhere(w, "orders", "amount >= 30", { now: T1 });
     await w.write("outside", (tx) => tx.exec(`DELETE FROM orders WHERE id = 0`), { runId: "r_x" });
-    const r = await restoreVersion(w, del.trashed, { now: T2 });
+    const r = await restoreVersion(w, del.trashed!, { now: T2 });
     expect(r.problems.map((p) => p.code)).toEqual(["OUT_OF_BAND_CHANGE"]);
     expect(r.problems[0]!.message).toContain("1 row removed (3 → 2)");
   });
