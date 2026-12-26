@@ -299,10 +299,16 @@ export function versionNote(stateDir: string, path: string, key: string): unknow
 // ---- The first 30 days ------------------------------------------------------------------------------------------------
 
 /** A lake's: nothing is removed by age before `from`, and whether its older history goes then too (_croft.meta, D222). */
-export interface LakeWait { from: string; history: boolean }
+export interface LakeWait {
+  from: string;
+  history: boolean;
+  /** The lake's folder it was started in: a lake restored into another waits again. */
+  folder?: string;
+}
 /** <state>/trash/30-days.json: from when this machine's trash files go by age, and its lake's wait as last read. Two, since a
  *  machine that comes to the lake late has files of its own, and its own week to be told. `seen`: the clock when the files
- *  were last pruned; `clock`: their wait was started again because the clock was far past that. */
+ *  were last pruned; `clock`: their wait was started again because the clock was far past that, and it has not been used
+ *  at shorter gaps since. */
 interface Waits { files?: string; seen?: string; clock?: boolean; lake?: LakeWait }
 
 const waitFile = (stateDir: string) => join(stateDir, TRASH_DIR, "30-days.json");
@@ -331,13 +337,18 @@ function writeWaits(stateDir: string, waits: Waits): void {
  *  what an older croft kept and is not 30 days old yet is said before it goes too. */
 export const retentionEnd = (now: Date): string => new Date(now.getTime() + RETENTION_WAIT_DAYS * DAY_MS).toISOString();
 
+/** The clock is more than the retention's days past where the files were last pruned. */
+const longSince = (waits: Waits, now: Date): boolean =>
+  waits.seen !== undefined && now.getTime() - Date.parse(waits.seen) > TRASH_RETENTION.days * DAY_MS;
+
 /**
- * Whether the files' wait, once started, no longer holds for this clock, and starts again: the clock is more than the
- * retention's days past where the files were last pruned (it jumped, or the machine was left that long: either way
- * everything looks old at once), or the wait ends later than one started now would (the clock was put back).
+ * Whether the files' wait, once started, no longer holds for this clock, and starts again: the clock is long past where
+ * the files were last pruned (it jumped, or the machine was left that long: either way everything looks old at once), or
+ * the wait ends later than one started now would (the clock was put back). A wait that was itself started for this, and
+ * has run out, holds: a machine used less often than every 30 days would otherwise wait for ever.
  */
 const clockMoved = (waits: Waits, now: Date): boolean => waits.files !== undefined
-  && ((waits.seen !== undefined && now.getTime() - Date.parse(waits.seen) > TRASH_RETENTION.days * DAY_MS)
+  && ((longSince(waits, now) && !(waits.clock && now.getTime() >= Date.parse(waits.files)))
     || Date.parse(waits.files) - now.getTime() > RETENTION_WAIT_DAYS * DAY_MS);
 
 /** Keep the lake's wait, as read from it, for what lists this machine's copy of the trash. */
@@ -419,6 +430,8 @@ export function pruneTrash(stateDir: string, o: { asset?: string; now?: Date; ke
   let waits = readWaits(stateDir);
   const again = clockMoved(waits, now);
   if (again || (!waits.files && olderThanDays(stateDir, now).length)) waits = { ...waits, files: retentionEnd(now), ...(again ? { clock: true } : {}) };
+  // Used again within the days, with the wait over: the next long gap is a jump again.
+  else if (waits.files && !longSince(waits, now) && now.getTime() >= Date.parse(waits.files)) delete waits.clock;
   // The clock is noted from when the wait is started: before that, the first wait is still to come.
   if (waits.files) writeWaits(stateDir, { ...waits, seen: now.toISOString() });
   const pruned = expiredVersions(stateDir, { ...o, now });

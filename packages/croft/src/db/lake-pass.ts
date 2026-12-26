@@ -24,10 +24,10 @@ import { mirrorRows } from "../safety/lake-trash-mirror.ts";
 import { listTrash, pinnedSnapshots, pruneTrash, setLakeRetention } from "../safety/trash.ts";
 import { backupRunning, lakeInexactColumns, lakeRefusedColumns, lakeOption, MAINTENANCE_LOCK_LABEL } from "./lake.ts";
 import {
-  ageBasedExpiryOptions, countSuperseded, DEFAULT_RETRY, deleteOrphans, type ExpiryOption, lakeStats, type LakeStats, listOrphans, type PassReport, planExpiry, putLakeWait, type RetryPolicy, readLakeWait, readSnapshots, lakeWait, runPass,
+  ageBasedExpiryOptions, countSuperseded, DEFAULT_RETRY, deleteOrphans, type ExpiryOption, lakeStats, type LakeStats, listOrphans, type PassReport, planExpiry, putLakeWait, type RetryPolicy, readLakeWait, readSnapshots, lakeWait, runPass, waitHere,
   type StepName,
 } from "./lake-maintenance.ts";
-import { markerStatement } from "./modes.ts";
+import { lakeFolder, markerStatement } from "./modes.ts";
 import { lakeNow, syncHistory } from "../history/lake-history.ts";
 import { ensureState, MAINTENANCE_RETRY, maintenanceDue, passCauseProblem, type MaintenanceState, type PassSummary, writeState } from "./lake-maintenance-state.ts";
 import { storeTlsProblem } from "./store-tls.ts";
@@ -146,10 +146,11 @@ export async function maintainProject(project: Project, env: ProjectEnv, o: Main
           // The files stay where they are, and are restorable there; the next pass tries again.
         }
         // The first pass that would remove something by the 30 days waits a week instead, and says so (D224).
-        let wait = await readLakeWait(sql);
+        const folder = lakeFolder(warehouse.options.lake!.mode("write"))!;
+        let wait = waitHere(await readLakeWait(sql), folder);
         if (!wait) {
           wait = await lakeWait(sql, at, expiredRows(await readLakeTrash(sql), at).length > 0, pinnedSnapshots(stateDir, { now: o.now }));
-          if (wait) await putLakeWait(sql, wait);
+          if (wait) await putLakeWait(sql, { ...wait, folder });
         }
         if (wait) setLakeRetention(stateDir, wait);
         const waitingUntil = wait && at.getTime() < Date.parse(wait.from) ? wait.from : undefined;
@@ -346,7 +347,8 @@ export async function planProject(project: Project, env: ProjectEnv, o: { now: D
       const stats = await lakeStats(db);
       const at = await lakeNow(db, o.now, project.config.lake!.kind === "postgres");
       const plan = planExpiry(await readSnapshots(db), { now: at, pins });
-      const wait = await readLakeWait(db) ?? await lakeWait(db, at, expiredRows(await readLakeTrash(db), at).length > 0, pins);
+      const wait = waitHere(await readLakeWait(db), lakeFolder(w.options.lake!.mode("read"))!)
+        ?? await lakeWait(db, at, expiredRows(await readLakeTrash(db), at).length > 0, pins);
       const waitingUntil = wait && at.getTime() < Date.parse(wait.from) ? wait.from : undefined;
       const expiryOptions = await ageBasedExpiryOptions(db);
       const supersededLogRows = await countSuperseded(db);

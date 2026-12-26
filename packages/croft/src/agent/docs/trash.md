@@ -24,7 +24,8 @@ croft status, run, restore, maintain and doctor say until then what goes and fro
 holds for a new project too: its first clearing comes at about 37 days, and after it each version goes at 30.
 
 In a file warehouse, a clock more than 30 days past where croft last pruned (or one put back after that) would make
-everything look old at once, so croft waits 7 days again and says so. A machine left unused that long waits the same.
+everything look old at once, so croft waits 7 days again and says so. A machine left unused that long waits the same,
+once: a warehouse used less often than every 30 days is told, and at its next use after those days they go.
 
 ## Deleting
 
