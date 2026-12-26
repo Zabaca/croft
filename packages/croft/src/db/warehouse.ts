@@ -108,7 +108,7 @@ export interface WriteOptions {
    *  number there (holdLease), and records about runs (history/lake-history.ts). The lease is checked as for any write. */
   unrecorded?: true;
   /** A second run of this write adds its rows again (an append with no saved position): after a commit that was sent and
-   *  never confirmed, it is not tried again by itself. */
+   *  never confirmed, it is not tried again by itself, neither here nor by the run. */
   loadsAgain?: boolean;
   /** Tests only: the tag the lake commit carries, in place of a fresh one. */
   commitTag?: string;
@@ -878,11 +878,7 @@ export class DuckWarehouse implements Warehouse {
           const conflict = isConflict(e) && !lostConnection;
           // A commit that was answered with a failure did not land.
           if (mine && !unsure) commitRefused(this.stateDir, mine);
-          if (!lostConnection && !unsure && !conflict) {
-            // An earlier try's commit is still unconfirmed: the step is not run again by itself over it.
-            if (again !== null && maybe.length && e instanceof CroftError) e.problem.retryable = false;
-            throw e;
-          }
+          if (!lostConnection && !unsure && !conflict) throw e;
           if (unsure) {
             maybe.push({ tag, result });
             lease?.unsettle();
@@ -902,8 +898,10 @@ export class DuckWarehouse implements Warehouse {
               if (!own) return maybe.find((m) => m.tag === landed)!.result as T;
               throw uncertain(`write "${label}" landed (its commit was found in the lake by its tag), but croft lost the answer and cannot report what it did`, { landed: true });
             }
+            // It may still land after that look, and a second try would then add the rows twice.
+            if (again !== null) throw this.lost(e, true);
           }
-          if (attempt + 1 >= (conflict ? LAKE_RETRY.conflict : LAKE_RETRY.connection)) throw lostConnection || unsure || maybe.length ? this.lost(e, again !== null && maybe.length > 0) : e;
+          if (attempt + 1 >= (conflict ? LAKE_RETRY.conflict : LAKE_RETRY.connection)) throw lostConnection || unsure || maybe.length ? this.lost(e) : e;
           await sleep(lakeBackoffMs(attempt));
           if (o?.signal?.aborted) throw waitAborted(o.signal);
         } finally {
