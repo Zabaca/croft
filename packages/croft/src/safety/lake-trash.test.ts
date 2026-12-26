@@ -10,6 +10,7 @@ import { cli as spawnCli, cliEnv } from "../run/testkit.ts";
 import { extensionPath, hostPlatform } from "../db/extension-files.ts";
 import { METADATA_ALIAS } from "../db/lake-alias.ts";
 import { type LakeRig, lakeRigReady, sqliteLakeClock, startLakeRig, READER_LOGIN, WRITER_KEY, WRITER_LOGIN } from "../db/lake-testkit.ts";
+import { putLakeWait } from "../db/lake-maintenance.ts";
 import { deleteTable } from "./delete.ts";
 import { expiredRows } from "./lake-trash.ts";
 import type { LakeTrashRow } from "./lake-trash-mirror.ts";
@@ -61,11 +62,14 @@ async function lake<T>(l: LakeProject, fn: (sql: Sql) => Promise<T>): Promise<T>
 const rows = (l: LakeProject, query = "SELECT id, k, note FROM main.orders ORDER BY id") =>
   lake(l, async (sql) => (await sql.all<Record<string, unknown>>(query)).map((r) => Object.values(r).map(String).join("|")));
 
+/** As a lake whose one wait is long over: a pass removes by the 30 days at once. */
+const waited = (l: LakeProject) => lake(l, (sql) => putLakeWait(sql, { from: "2026-01-01T00:00:00.000Z", history: false }));
+
 /** Forty days pass, with newer writes than the trash's versions and a maintenance pass after them: only what is pinned stays. */
 async function aged(l: LakeProject, writes: (sql: Sql, n: number) => Promise<void>): Promise<void> {
   const clock = sqliteLakeClock(join(l.p.root, "lake", "catalog.sqlite"));
-  // A lake that has had a pass since before anything in it was 30 days old: the 30 days remove without the first week's wait.
-  expect((await exec(l, ["maintain"])).exit).toBe(0);
+  // The lake's one wait (D223) is long over.
+  await waited(l);
   for (let n = 0; n < 7; n++) await lake(l, (sql) => writes(sql, n));
   await clock.mark(new Date(Date.now() - 40 * DAY));
   await lake(l, (sql) => sql.exec("CREATE OR REPLACE TABLE main.later AS SELECT 1 AS x"));
@@ -179,7 +183,7 @@ describe("the trash of a lake", () => {
     const l = await lakeProject("local", { extensionDir: ready.dir });
     await agreed(l, ["delete", "orders"]);
     expect((await trashTables(l)).length).toBeGreaterThan(1);
-    expect((await exec(l, ["maintain"])).exit).toBe(0);
+    await waited(l);
     // As if it were 40 days old: it goes, though it is the only version of its table.
     await lake(l, (sql) => sql.exec("UPDATE _croft.trash SET added_at = '2026-01-01T00:00:00.000Z', trashed_at = '2026-01-01T00:00:00.000Z'"));
     const pass = await exec(l, ["maintain"]);
@@ -188,7 +192,7 @@ describe("the trash of a lake", () => {
     expect(await count(l, "_croft.trash")).toBe(0);
   }, 240_000);
 
-  maybe("the first pass of a lake with older history waits 7 days, and says what goes (D222)", async () => {
+  maybe("the first pass that would remove something waits 7 days, and says what goes (D223)", async () => {
     const l = await lakeProject("local", { extensionDir: ready.dir });
     await agreed(l, ["delete", "orders"]);
     const clock = sqliteLakeClock(join(l.p.root, "lake", "catalog.sqlite"));

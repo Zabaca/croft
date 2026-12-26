@@ -131,9 +131,7 @@ if (!LAKE) {
 
     test("a. the history builds: a table made 70 days ago, orders rewritten for 8 days, rows deleted from rowsdel for 7, and gone deleted 29 days ago", async () => {
       p.write("assets/gone.sql", "-- description: a table that will be deleted\n-- key: id\nSELECT range AS id FROM range(30)\n");
-      expect((await at(70, ["run", "gone"])).id).toBeGreaterThan(0);
-      // A pass while nothing is 30 days old: a lake that has had one removes by the 30 days without the first week's wait (D222).
-      let last = (await at(70, ["maintain"])).id;
+      let last = (await at(70, ["run", "gone"])).id;
       for (let k = 1; k <= 8; k++) {
         p.write("assets/orders.sql", orders(k));
         const r = await at(61 - k, ["run", "orders"]);
@@ -163,6 +161,13 @@ if (!LAKE) {
       // Nothing was expired by anything so far: every version still reads back.
       for (let k = 1; k <= 8; k++) expect(await ordersAt(so[k]!), `orders v${k} before the pass`).toBe(k);
       expect(await rowsdelAt(sRowsdel)).toBe(40);
+      // The first pass that would remove something by the 30 days removes nothing, and says from when it will (D223).
+      const first = golden("maintain", await p.croft(["maintain", "--json"], { env: { CROFT_NOW: iso(ago(8)) } }));
+      expect(first.data.report.plan.expired).toBe(0);
+      expect(first.data.report.waitingUntil).toBe(iso(ago(1)));
+      expect(first.problems.map((x: { code: string }) => x.code)).toContain("TRASH_RETENTION_CHANGE");
+      await clock.mark(ago(8));
+      for (let k = 1; k <= 8; k++) expect(await ordersAt(so[k]!), `orders v${k} while the lake waits`).toBe(k);
       // The pass is not due (maintenance by itself is off here); a plan is a read.
       const plan = golden("maintain", await p.croft(["maintain", "--dry-run", "--json"], { env: { CROFT_NOW: iso(T) } }));
       expect(plan.data.status).toBe("planned");

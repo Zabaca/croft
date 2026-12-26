@@ -102,7 +102,7 @@ async function maintainCommand(ctx: Ctx): Promise<CommandResult<MaintainData>> {
 export const maintain: CommandImpl<MaintainData> = {
   async run(ctx): Promise<CommandResult<MaintainData>> {
     const result = await maintainCommand(ctx);
-    // What the pass just found, or found earlier, that goes once the first 30 days' wait is over (D222).
+    // What the pass just found, or found earlier, that goes once the wait is over (D223).
     const notice = ctx.project.config.lake ? retentionProblem(ctx.project.paths.stateDir, ctx.now(), ctx.project.timezone) : null;
     return notice ? { ...result, problems: [...result.problems, notice] } : result;
   },
@@ -269,7 +269,7 @@ function format(d: MaintainData): string {
       lines.push(statsLine(r.before, r.after));
       if (r.trash) lines.push(trashLine(r.trash));
       lines.push(`kept ${formatCount(r.plan.kept)} of ${formatCount(r.plan.total)} snapshots: ${formatCount(r.plan.because.window)} from the last 30 days, ${formatCount(r.plan.because.pinned)} pinned by the trash`);
-      if (r.waitingUntil) lines.push(`nothing is expired before ${r.waitingUntil.slice(0, 10)}: the first 30 days wait, so that what goes is said first`);
+      if (r.waitingUntil) lines.push(`nothing is expired before ${r.waitingUntil.slice(0, 10)}: the first time something would go, croft says so and waits 7 days`);
       lines.push(auto);
       break;
     }
@@ -277,7 +277,7 @@ function format(d: MaintainData): string {
       const p = d.plan!;
       lines.push(`A pass would expire ${plural(p.expire, "snapshot")} and keep ${formatCount(p.kept)} of ${formatCount(p.total)} (${d.lake})`);
       lines.push(`  kept: ${formatCount(p.because.window)} from the last 30 days, ${formatCount(p.because.windowStart)} as the state at the window's start, ${formatCount(p.because.pinned)} pinned by the trash`);
-      if (p.waitingUntil) lines.push(`  nothing is expired before ${p.waitingUntil.slice(0, 10)}: the first 30 days wait, so that what goes is said first`);
+      if (p.waitingUntil) lines.push(`  nothing is expired before ${p.waitingUntil.slice(0, 10)}: the first time something would go, croft says so and waits 7 days`);
       lines.push(`  now: ${formatCount(p.stats.snapshots)} snapshots · ${formatCount(p.stats.dataFiles)} files (${formatBytes(p.stats.liveBytes)} live) · ${formatCount(p.stats.inlinedTables)} inlined tables · ${formatCount(p.stats.pendingDeletion)} files waiting for deletion`);
       lines.push(`  ${trashLine(p.trash)}`);
       lines.push("Nothing was changed.", auto);

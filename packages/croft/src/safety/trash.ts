@@ -18,7 +18,8 @@
 // - Retention (§6, D222): a version is kept for 30 days, however few there are. trashTable prunes the asset it
 //   trashed, once the new version is safe; a run and croft doctor prune every asset. None prunes the version just
 //   written, nor what the caller names in `keep` (the version a restore is about to read). croft before this also
-//   kept each asset's 5 newest: the first prune here that would remove something waits 7 days (retentionNotice).
+//   kept each asset's 5 newest: the first time the 30 days would remove something, nothing goes for 7 days more
+//   (retentionNotice).
 // - All of this is a file warehouse's. A lake's version is a row in the lake, written with the change itself
 //   (safety/lake-trash.ts, D222); listTrash reads this machine's copy of those rows beside its own files.
 // Restore and delete are safety/restore.ts and safety/delete.ts. Listing and pruning load no DuckDB binding.
@@ -41,7 +42,7 @@ export const TRASH_DIR = "trash";
 /** How long croft keeps what a change replaced or deleted (§6, D222): 30 days, however few versions there are. A lake's
  *  history goes by the same days (db/lake-maintenance.ts). */
 export const TRASH_RETENTION = { days: 30 } as const;
-/** Where the 30 days first remove something, on a machine or a lake, nothing is removed for this long (D222). */
+/** The first time the 30 days would remove something, on a machine or in a lake, nothing is removed for this long (D223). */
 export const RETENTION_WAIT_DAYS = 7;
 const DAY_MS = 86_400_000;
 
@@ -322,9 +323,9 @@ function writeWaits(stateDir: string, waits: Waits): void {
   renameSync(tmp, waitFile(stateDir));
 }
 
-/** When the first look starts counting: a week from `now` where there is `something` the 30 days would remove. */
-export const retentionStart = (now: Date, something: boolean): string =>
-  new Date(now.getTime() + (something ? RETENTION_WAIT_DAYS * DAY_MS : 0)).toISOString();
+/** When a wait that starts `now` ends. It starts only when something would be removed, once: not at a first look, so that
+ *  what an older croft kept and is not 30 days old yet is said before it goes too. */
+export const retentionEnd = (now: Date): string => new Date(now.getTime() + RETENTION_WAIT_DAYS * DAY_MS).toISOString();
 
 /** Keep the lake's wait, as read from it, for what lists this machine's copy of the trash. */
 export function setLakeRetention(stateDir: string, lake: LakeWait): void {
@@ -338,7 +339,7 @@ export function retentionProblem(stateDir: string, now: Date, timezone: string):
   const counted = Object.entries(n.versions).sort().map(([asset, k]) => `${k} ${k === 1 ? "version" : "versions"} of ${asset}`);
   const goes = [...(counted.length ? [counted.join(", ")] : []), ...(n.history ? ["the lake's history older than 30 days"] : [])].join(", and ");
   return problem("TRASH_RETENTION_CHANGE", {
-    message: `croft now keeps what was deleted or replaced 30 days, however few versions there are (before, also each table's 5 newest): from ${formatInstant(n.from, timezone).slice(0, 10)} it removes ${goes}`,
+    message: `croft keeps what was deleted or replaced 30 days, however few versions there are (0.7.0 and older also kept each table's 5 newest): the first time that removes something it waits 7 days, and from ${formatInstant(n.from, timezone).slice(0, 10)} it removes ${goes}`,
     hint: "bring a version back before then with croft restore; to keep data longer, copy it into a table of your own (croft docs TRASH_RETENTION_CHANGE)",
     fix: { kind: "command", description: "list what the trash holds", command: "croft restore" },
     details: { from: n.from, versions: n.versions, history: n.history },
@@ -370,7 +371,7 @@ export function retentionNotice(stateDir: string, now: Date): { from: string; ve
 export function pruneTrash(stateDir: string, o: { asset?: string; now?: Date; keep?: readonly string[] } = {}): TrashEntry[] {
   const now = o.now ?? clockNow();
   const waits = readWaits(stateDir);
-  if (existsSync(trashDir(stateDir)) && !waits.files) writeWaits(stateDir, { ...waits, files: retentionStart(now, olderThanDays(stateDir, now).length > 0) });
+  if (!waits.files && olderThanDays(stateDir, now).length) writeWaits(stateDir, { ...waits, files: retentionEnd(now) });
   const pruned = expiredVersions(stateDir, { ...o, now });
   for (const e of pruned) for (const f of [e.path, `${e.path}.wal`, e.path.replace(/\.duckdb$/, ".json")]) rmSync(f, { force: true });
   for (const asset of new Set(pruned.map((e) => e.asset))) {
@@ -400,7 +401,7 @@ function olderThanDays(stateDir: string, now: Date, asset?: string): TrashEntry[
 }
 
 /** The versions pruneTrash would remove now, without removing any: older than the retention's days and not in `keep`;
- *  none before the first look, or while its wait runs. */
+ *  none before the wait has started, or while it runs. */
 export function expiredVersions(stateDir: string, o: { asset?: string; now?: Date; keep?: readonly string[] } = {}): TrashEntry[] {
   const now = o.now ?? clockNow();
   const { files } = readWaits(stateDir);

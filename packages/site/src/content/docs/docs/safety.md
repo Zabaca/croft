@@ -51,7 +51,7 @@ croft restore orders             # bring back the newest version of orders
 croft restore orders --at <time> # or another one
 ```
 
-A restore puts the current table in the trash first, so a restore can itself be undone, and the transforms that read it rebuild. Versions are kept for 30 days, however few there are: the only copy of a table goes at 30 days too. What must be kept longer goes into a table of its own, or a [backup](#backups). croft 0.7.0 and older also kept each table's 5 newest versions; where the 30 days would remove some of those, croft waits 7 days first and says which, from when, in `croft status`, `run`, `restore`, `maintain` and `doctor`.
+A restore puts the current table in the trash first, so a restore can itself be undone, and the transforms that read it rebuild. Versions are kept for 30 days, however few there are: the only copy of a table goes at 30 days too. What must be kept longer goes into a table of its own, or a [backup](#backups). croft 0.7.0 and older also kept each table's 5 newest versions, so the first time the 30 days would remove something, croft waits 7 days and says what goes, and from when, in `croft status`, `run`, `restore`, `maintain` and `doctor`.
 
 A [lake](/docs/guides/lake/) keeps its trash in the lake itself, so what one machine deleted any machine restores. The destructive change writes the version in its own transaction: a table it throws away is set aside under another name, and rows it removes or rewrites are copied first. croft 0.7.0 and 0.6.0 go on using such a lake, but they neither list nor restore these versions, and their maintenance leaves them; upgrade every machine of a lake.
 
@@ -59,7 +59,7 @@ A [lake](/docs/guides/lake/) keeps its trash in the lake itself, so what one mac
 
 `croft delete` keeps a copy for 30 days (with `--no-undo`, none), and croft has no command that erases data for good. 30 days is how long rows can be brought back, not when they are gone from the disk or the bucket. Say so before anyone deletes rows that must be gone, such as a person's data:
 
-- The trash holds them for 30 days (7 more on a project that already had older versions), as does every earlier copy of the table that a `--rebuild`, a shrink, a restore or a type or key change kept.
+- The trash holds them for 30 days (up to 7 more the first time anything goes), as does every earlier copy of the table that a `--rebuild`, a shrink, a restore or a type or key change kept.
 - In a lake they can be read from its history for at least 30 days. After that, rows removed by `delete --where` stay inside their file in the bucket while that file lives, which for a table that rarely changes is for good. The files of a whole table go with the first maintenance after about 60 days, later on a lake nobody writes.
 - A lake's catalog keeps the smallest and largest value of each column, per file and per table. A table's can stay as long as the table does. A few rows written at once are kept inside the catalog until maintenance moves them into a file, and what Postgres keeps of a deleted row is Postgres's.
 - In a file warehouse, DuckDB does not promise that a deleted row's bytes leave `warehouse.duckdb`.

@@ -18,9 +18,9 @@ croft delete --where removed. Versions are kept 30 days, however few there are: 
 days too. Each new version clears what is older for its table, and croft run and croft doctor for every table. What
 must be kept longer goes into a table of its own, or into a croft backup.
 
-croft 0.7.0 and older also kept each table's 5 newest versions whatever their age. Where the 30 days would remove
-something on a machine or in a lake that has such versions, nothing is removed for 7 days from the first time this
-croft looks, and croft status, run, restore, maintain and doctor say what goes and from when (TRASH_RETENTION_CHANGE).
+croft 0.7.0 and older also kept each table's 5 newest versions whatever their age. So that nothing goes unsaid, the
+first time the 30 days would remove something, on a machine or in a lake, it is removed 7 days later instead, and
+croft status, run, restore, maintain and doctor say until then what goes and from when (TRASH_RETENTION_CHANGE).
 
 ## Deleting
 
@@ -46,7 +46,7 @@ croft delete keeps a copy for 30 days (with --no-undo it keeps none), and croft 
 good. Say so before anyone deletes rows that must be gone, such as a person's data. 30 days is how long croft lets
 rows be brought back; it is not when they are gone from the disk or the bucket. Where they still are:
 
-- In the trash, for 30 days (7 more where this croft first finds older versions), and in every earlier copy of the
+- In the trash, for 30 days (up to 7 more the first time anything goes), and in every earlier copy of the
   table there: --rebuild, --allow-shrink, restore and a confirmed type or key change each keep one, for 30 days.
 - In a file warehouse, possibly in warehouse.duckdb itself: DuckDB does not promise that a deleted row's bytes leave
   the file.

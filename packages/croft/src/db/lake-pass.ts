@@ -147,14 +147,14 @@ export async function maintainProject(project: Project, env: ProjectEnv, o: Main
           // The files stay where they are, and are restorable there; the next pass tries again.
         }
         const at = await lakeNow(sql, o.now, lake?.kind === "postgres");
-        // The first pass by the 30 days waits a week where it would remove something, and says so (D222).
+        // The first pass that would remove something by the 30 days waits a week instead, and says so (D223).
         let wait = await readLakeWait(sql);
         if (!wait) {
           wait = await lakeWait(sql, at, expiredRows(await readLakeTrash(sql), at).length > 0, pinnedSnapshots(stateDir, { now: o.now }));
-          await putLakeWait(sql, wait);
+          if (wait) await putLakeWait(sql, wait);
         }
-        setLakeRetention(stateDir, wait);
-        const waitingUntil = at.getTime() < Date.parse(wait.from) ? wait.from : undefined;
+        if (wait) setLakeRetention(stateDir, wait);
+        const waitingUntil = wait && at.getTime() < Date.parse(wait.from) ? wait.from : undefined;
         if (waitingUntil) mirrorRows(stateDir, await readLakeTrash(sql));
         else await pruneLakeTrash(sql, at);
         // Trash files the lake could not take stay on this machine, each with the snapshot it holds.
@@ -318,7 +318,7 @@ export interface MaintenancePlan {
   total: number;
   kept: number;
   because: { window: number; windowStart: number; pinned: number; latest: number };
-  /** Nothing is expired before this (the first 30 days of a lake that has older history). */
+  /** Nothing is expired before this: the wait before the 30 days first remove something from a lake. */
   waitingUntil?: string;
   /** The snapshots the trash pins. */
   pins: number[];
@@ -346,7 +346,7 @@ export async function planProject(project: Project, env: ProjectEnv, o: { now: D
       const at = await lakeNow(db, o.now, project.config.lake!.kind === "postgres");
       const plan = planExpiry(await readSnapshots(db), { now: at, pins });
       const wait = await readLakeWait(db) ?? await lakeWait(db, at, expiredRows(await readLakeTrash(db), at).length > 0, pins);
-      const waitingUntil = at.getTime() < Date.parse(wait.from) ? wait.from : undefined;
+      const waitingUntil = wait && at.getTime() < Date.parse(wait.from) ? wait.from : undefined;
       const expiryOptions = await ageBasedExpiryOptions(db);
       const supersededLogRows = await countSuperseded(db);
       const trash = await trashHeld(db);

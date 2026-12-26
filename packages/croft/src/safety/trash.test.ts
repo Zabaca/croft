@@ -154,13 +154,13 @@ describe("retention: a version goes at 30 days, however few there are", () => {
   const NOW = new Date("2026-09-22T12:00:00Z");
   const daysAgo = (d: number, h = 0) => new Date(NOW.getTime() - d * 86_400_000 - h * 3_600_000).toISOString();
   const later = (d: number) => new Date(NOW.getTime() + d * 86_400_000);
-  /** A machine past its first prune: it removes by the 30 days. */
-  const settled = () => {
-    const state = tempState();
+  /** A machine whose one wait is over: it removes by the 30 days. */
+  const waited = (state: string) => {
     mkdirSync(join(state, "trash"), { recursive: true });
-    pruneTrash(state, { now: NOW });
+    writeFileSync(join(state, "trash", "30-days.json"), JSON.stringify({ files: daysAgo(100) }));
     return state;
   };
+  const settled = () => waited(tempState());
 
   test("older than 30 days goes, the only version of its asset too", () => {
     const state = settled();
@@ -193,12 +193,18 @@ describe("retention: a version goes at 30 days, however few there are", () => {
     expect(existsSync(young)).toBe(true);
   });
 
-  test("a machine with nothing to remove waits for nothing and says nothing", () => {
+  test("the wait begins when something would first be removed, however long after the upgrade", () => {
     const state = tempState();
-    const a = fakeVersion(state, "a", daysAgo(1));
+    // 25 days old at the first look, and nothing older: nothing to say yet, and nothing goes unsaid when it is 30.
+    const a = fakeVersion(state, "a", daysAgo(25));
     expect(pruneTrash(state, { now: NOW })).toEqual([]);
     expect(retentionNotice(state, NOW)).toBeNull();
-    expect(pruneTrash(state, { now: later(30) }).map((e) => e.path)).toEqual([a]);
+    expect(pruneTrash(state, { now: later(6) })).toEqual([]);
+    expect(retentionNotice(state, later(6))).toEqual({ from: later(13).toISOString(), versions: { a: 1 }, history: false });
+    expect(pruneTrash(state, { now: later(13) }).map((e) => e.path)).toEqual([a]);
+    // Once: what grows old after that goes at its day.
+    const b = fakeVersion(state, "a", daysAgo(25));
+    expect(pruneTrash(state, { now: later(14) }).map((e) => e.path)).toEqual([b]);
   });
 
   test("one asset only, and never what `keep` names", () => {
@@ -226,8 +232,7 @@ describe("retention: a version goes at 30 days, however few there are", () => {
   test("trashTable prunes the asset's expired versions at trash time and keeps the one it wrote", async () => {
     const { w, state } = warehouse();
     await w.write("seed", async (tx) => tx.exec(`CREATE TABLE a AS SELECT 1 AS x`), { runId: "r_seed" });
-    mkdirSync(join(state, "trash"), { recursive: true });
-    pruneTrash(state, { now: NOW });
+    waited(state);
     const old = [40, 50].map((d) => fakeVersion(state, "a", daysAgo(d)));
     const other = [40, 50].map((d) => fakeVersion(state, "other", daysAgo(d)));
     const e = (await trashTable(w, "a", "delete", { now: NOW }))!;

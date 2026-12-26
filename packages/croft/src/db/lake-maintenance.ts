@@ -28,7 +28,7 @@ import { CroftError } from "../core/errors.ts";
 import type { Sql } from "../core/types.ts";
 import { KEPT_SCHEMA } from "../safety/aside.ts";
 import type { TrashHeld } from "../safety/lake-trash.ts";
-import { type LakeWait, retentionStart, TRASH_RETENTION } from "../safety/trash.ts";
+import { type LakeWait, retentionEnd, TRASH_RETENTION } from "../safety/trash.ts";
 import { lakeNow, pruneHistory } from "../history/lake-history.ts";
 import { ASSET_TABLES, bookkeepingOf, INLINE_MAX_ROWS, inliningLimit, kindOfObjects, STATE_SPECS, stateObjects } from "./bookkeeping.ts";
 import { isConnectionError } from "./lake.ts";
@@ -177,11 +177,11 @@ export async function readLakeWait(sql: Sql): Promise<LakeWait | null> {
   return row ? JSON.parse(row.value) as LakeWait : null;
 }
 
-/** The wait a first pass would start now (`at`, by the lake's clock): a week where the 30 days would remove something,
- *  `versions` of the trash or snapshots of the history. Nothing is written. */
-export async function lakeWait(sql: Sql, at: Date, versions: boolean, pins: readonly number[] = []): Promise<LakeWait> {
+/** The wait a pass would start now (`at`, by the lake's clock), where the 30 days would for the first time remove
+ *  something: `versions` of the trash, or snapshots of the history. Null where there is nothing. Nothing is written. */
+export async function lakeWait(sql: Sql, at: Date, versions: boolean, pins: readonly number[] = []): Promise<LakeWait | null> {
   const history = planExpiry(await readSnapshots(sql), { now: at, pins }).expire.length > 0;
-  return { from: retentionStart(at, versions || history), history };
+  return versions || history ? { from: retentionEnd(at), history } : null;
 }
 
 export async function putLakeWait(sql: Sql, wait: LakeWait): Promise<void> {
@@ -412,7 +412,7 @@ export interface PassReport {
   trash?: TrashHeld;
   /** What the promise kept, and what it let go. */
   plan: Omit<ExpiryPlan, "expire"> & { expired: number };
-  /** Nothing is expired before this (the first 30 days of a lake that has older history). */
+  /** Nothing is expired before this: the wait before the 30 days first remove something from a lake. */
   waitingUntil?: string;
 }
 
@@ -421,7 +421,7 @@ export interface PassOptions {
   /** The catalog is a Postgres, whose clock is every machine's. */
   postgres?: boolean;
   pins?: readonly number[];
-  /** Expire nothing: the lake's first 30 days wait until then (lakeWait). */
+  /** Expire nothing: the lake waits until then (lakeWait). */
   waitingUntil?: string;
   retry?: RetryPolicy;
   /** Called as each step starts (progress for a person waiting). */
