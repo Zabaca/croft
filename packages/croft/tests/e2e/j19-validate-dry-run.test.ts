@@ -421,7 +421,7 @@ test("journey 19c: the §4.2 validate JSON: UNKNOWN_COLUMN with an edit fix that
   p.write("assets/issue_stats.sql", ISSUE_STATS);
 }, 120_000);
 
-test("journey 19d: dry-run lines: windows, reasons, --from echoed, confirmations a run would stop for; nothing runs", async () => {
+test("journey 19d: dry-run lines: windows, reasons, --from echoed, confirmations a run would stop for; nothing runs [slow]", async () => {
   expect(shared).toBeDefined();
   const p = shared!;
   const requests = api.log.length;

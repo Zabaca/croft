@@ -1,43 +1,53 @@
+# Two sets of tests (DESIGN.md D226). The QUICK set runs on every pull request and every push to main: each test file once, without the
+# tests marked slow (scripts/quick-set.ts), one smoke on the other Bun, and the site. The FULL set is every test on every kind of lake, the
+# log run, both Buns, two machines and every platform's smoke: once a day when main has changed, by hand (`gh workflow run ci.yml --ref
+# main`), and before a release, since publish-npm.yml refuses a tag without a full green run on its commit (scripts/release-gate.ts).
 name: ci
 on:
   push:
     branches: [main]
-    # Not the release tag (croft-v*): its commit was tested by the push to main, and publish-npm.yml refuses a release unless that run passed (D196).
+    # Not the release tag (croft-v*): publish-npm.yml refuses a release unless a full run passed on its commit (D196, D226).
     tags: ["phase-*"]
-  # ready_for_review: a draft runs the suite's shards alone, so marking it ready has to start the rest (D223).
+  # A draft runs the same quick set as a ready pull request, so marking it ready starts nothing again.
   pull_request:
-    types: [opened, synchronize, reopened, ready_for_review]
-  # The daily run is a push to main's run with the change detector always saying yes (DESIGN.md D191, D206). It is on main's ref, so the
-  # concurrency group names the event as well: a push to main must not cancel it, nor it a push.
+  # The full set, when main has a commit no full run has passed on. It is on main's ref, so the concurrency group names the event as well: a
+  # push to main must not cancel it, nor it a push.
   schedule:
     - cron: "17 9 * * *"
+  # The full set, always.
   workflow_dispatch:
-# A re-run of a draft's job has a group of its own: in the shared one it would cancel the full run that marking ready started. A first
-# attempt shares the group, so that marking ready still cancels a draft's run that is under way.
 concurrency:
-  group: ci-${{ github.event_name }}-${{ github.ref }}${{ github.event.pull_request.draft && github.run_attempt > 1 && '-draft-rerun' || '' }}
+  # A run by hand is in a group of its own: a release may be waiting for it, and a second one must not cancel it.
+  group: ci-${{ github.event_name }}-${{ github.ref }}${{ github.event_name == 'workflow_dispatch' && format('-{0}', github.run_id) || '' }}
   cancel-in-progress: true
 # At most 8 machines at a time for one run (DESIGN.md D223): GitHub gives the whole organization 20 at once, over all its repositories, and
-# everyone else's short jobs wait behind croft's. Every job still runs and every one still gates. `max-parallel` and `needs` make four lines:
-#   - the suite's shards, the typecheck in the first: 4 at a time (7 on a draft, which runs nothing else);
-#   - the bookkeeping as a log: 2;
-#   - the journeys on a local lake: 1 at a time;
-#   - one job at a time: the smokes, what Bun versions change, two machines, Alpine, Windows, the site.
-# The journeys on a Postgres lake (5) start when the first and the fourth line are done. A job that needs another one for its place in line
-# says `!cancelled()`, so that it runs when that one failed. tests/workflows.test.ts counts the machines.
-# Whether the run passed is one check, `all of CI`, the last job: merge on that one, by name. A draft never shows it.
+# everyone else's short jobs wait behind croft's. `max-parallel` and `needs` make the lines:
+#   - the suite's shards, the typecheck in the first: 7 at a time in the quick set, 4 in the full one;
+#   - the bookkeeping as a log (full): 2;
+#   - the journeys on a local lake (full): 1 at a time;
+#   - one job at a time: the smokes, what Bun versions change and two machines (full), Alpine, Windows, the site.
+# The journeys on a Postgres lake (full, 5) start when the first and the fourth line are done. A job that needs another one for its place in
+# line says `!cancelled()`, so that it runs when that one failed. tests/workflows.test.ts counts the machines.
+# Whether the run passed is one check, `all of CI`, the last job: merge on that one, by name.
 jobs:
-  # Whether croft itself needs testing. A push or pull request that touches only the website, the infrastructure
-  # (zbc), the repository README or docs/ skips the suite and the smokes: croft's tests read none of those, and the
-  # site job below runs for every change anyway. Tags, manual runs, the daily run and a first push of a branch test everything.
-  # A job it skips shows its unexpanded name (`shard ${{ matrix.shard }}/7`), because GitHub fills in a matrix job's name only when the job runs; a matrix
+  # What this run is: whether croft itself needs testing, whether it is the full set, whether the other platforms' smokes are worth running,
+  # and which test files a pull request changed. A push or pull request that touches only the website, the infrastructure (zbc), the
+  # repository README or docs/ skips the suite and the smokes: croft's tests read none of those, and the site job runs for every change
+  # anyway. So does the daily run when a full run has already passed on main's commit.
+  # A job it skips shows its unexpanded name, because GitHub fills in a job's name from its matrix only when the job runs; a matrix
   # the detector empties (`fromJSON` of `[]`) fails the run instead, so the name stays (tried 2026-11-05). The release gate relies on it (scripts/release-gate.ts).
   changes:
     name: what changed
     runs-on: ubuntu-24.04
     timeout-minutes: 5
+    permissions:
+      contents: read
+      actions: read
     outputs:
       croft: ${{ steps.diff.outputs.croft }}
+      full: ${{ steps.diff.outputs.full }}
+      platforms: ${{ steps.diff.outputs.platforms }}
+      changed: ${{ steps.diff.outputs.changed }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -48,32 +58,52 @@ jobs:
           REF_TYPE: ${{ github.ref_type }}
           BEFORE: ${{ github.event.before }}
           BASE: ${{ github.event.pull_request.base.sha }}
+          GH_TOKEN: ${{ github.token }}
         run: |
           set -eu
+          croft=true full=false platforms=false changed=""
+          if [ "$EVENT" = schedule ] || [ "$EVENT" = workflow_dispatch ]; then full=true platforms=true; fi
+          if [ "$EVENT" = schedule ]; then
+            # A daily or manual run that passed at this commit was full, or said that an earlier one was. No answer: run. An error's text is on
+            # stdout too, so what gh printed counts only when it succeeded.
+            passed=$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/ci.yml/runs?head_sha=$GITHUB_SHA&status=success&per_page=100" \
+              --jq '[.workflow_runs[] | select(.event == "schedule" or .event == "workflow_dispatch")] | length') || passed=0
+            if [ "$passed" != 0 ]; then croft=false full=false platforms=false; echo "a full run has passed on this commit"; fi
+          fi
           base=""
           if [ "$EVENT" = push ] && [ "$REF_TYPE" = branch ]; then base="$BEFORE"; fi
           if [ "$EVENT" = pull_request ]; then base="$BASE"; fi
-          if [ -z "$base" ] || ! git cat-file -e "$base^{commit}" 2>/dev/null; then
-            echo "croft=true" >> "$GITHUB_OUTPUT"
-            exit 0
+          if [ -n "$base" ] && git cat-file -e "$base^{commit}" 2>/dev/null; then
+            files=$(git diff --name-only "$base" "$GITHUB_SHA")
+            rest=$(echo "$files" | grep -vE '^(packages/site/|packages/infra/|vendor/zbc/|docs/|README\.md$|zbc\.config\.ts$|\.zbc-vendor\.json$|\.sops\.yaml$)' || true)
+            if [ -z "$rest" ]; then croft=false; fi
+            echo "outside the site and infra: ${rest:-nothing}"
+            # What differs by platform: what is installed and started, the extension files, the smoke itself, and code that asks what it runs on.
+            if echo "$files" | grep -qE '^(bun\.lock$|package\.json$|\.github/workflows/ci\.yml$|packages/croft/(package\.json$|bin/|src/db/extension|scripts/(smoke|fetch-extensions|check-mode-tools)\.ts$))'; then platforms=true; fi
+            source=$(git diff --name-only --diff-filter=d "$base" "$GITHUB_SHA" -- packages/croft/src ':!*.test.ts')
+            if [ -n "$source" ] && echo "$source" | xargs grep -qE 'process\.(platform|arch)'; then platforms=true; fi
+            if [ "$EVENT" = pull_request ]; then changed=$(git diff --name-only --diff-filter=d "$base" "$GITHUB_SHA" -- 'packages/croft/*.test.ts' | sed 's|^packages/croft/||' | tr '\n' ' '); fi
+          elif [ "$EVENT" != schedule ]; then
+            # Nothing to compare with (a tag, a first push): every smoke.
+            platforms=true
           fi
-          rest=$(git diff --name-only "$base" "$GITHUB_SHA" \
-            | grep -vE '^(packages/site/|packages/infra/|vendor/zbc/|docs/|README\.md$|zbc\.config\.ts$|\.zbc-vendor\.json$|\.sops\.yaml$)' || true)
-          if [ -n "$rest" ]; then echo "croft=true" >> "$GITHUB_OUTPUT"; else echo "croft=false" >> "$GITHUB_OUTPUT"; fi
-          echo "outside the site and infra: ${rest:-nothing}"
+          { echo "croft=$croft"; echo "full=$full"; echo "platforms=$platforms"; echo "changed=$changed"; } >> "$GITHUB_OUTPUT"
+          echo "croft=$croft full=$full platforms=$platforms changed=$changed"
 
-  # What gates a pull request, and runs again on a push to main (DESIGN.md D191, D206): the whole suite once, and only there, on Linux x64 glibc and the Bun floor, split in shards so each runs about as
-  # long as the others (DESIGN.md §10 "Test strategy", D196: the files are dealt by the seconds each took, not in turn), with the typecheck in shard 1. Every other platform and Bun version
-  # runs the smoke (the `smoke` job below) and nothing more (D206), but for `test-bun` below, which runs the tests of what Bun versions change on BUN_TESTED (D217). There is no macOS job (D190).
+  # The suite, on Linux x64 glibc and the Bun floor, split in shards so each runs about as long as the others (DESIGN.md §10 "Test
+  # strategy", D196: the files are dealt by the seconds each took, not in turn), with the typecheck in shard 1: the quick set of it, or all of
+  # it in the full set (D226). Every other platform and Bun version runs the smoke (the `smoke` job below) and nothing more (D206), but for
+  # `test-bun` below, which runs the tests of what Bun versions change on BUN_TESTED (D217). There is no macOS job (D190). A quick shard has
+  # its own name, which the release gate does not count.
   test:
-    name: ubuntu-24.04 · bun 1.3.14 · shard ${{ matrix.shard }}/7
+    name: ubuntu-24.04 · bun 1.3.14 · ${{ needs.changes.outputs.full == 'true' && 'shard' || 'quick shard' }} ${{ matrix.shard }}/7
     needs: changes
     if: needs.changes.outputs.croft == 'true'
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 45
+    timeout-minutes: ${{ needs.changes.outputs.full == 'true' && 45 || 15 }}
     strategy:
       fail-fast: false
-      max-parallel: ${{ github.event.pull_request.draft && 7 || 4 }}
+      max-parallel: ${{ needs.changes.outputs.full == 'true' && 4 || 7 }}
       matrix:
         os: [ubuntu-24.04]
         bun: ["1.3.14"]
@@ -122,7 +152,8 @@ jobs:
         if: matrix.shard == 1
         working-directory: packages/croft
         run: bun run typecheck
-      - name: test
+      - name: test, the full set
+        if: needs.changes.outputs.full == 'true'
         working-directory: packages/croft
         env:
           CROFT_CI: "1"
@@ -134,6 +165,16 @@ jobs:
         run: |
           files=$(bun scripts/shard-files.ts ${{ matrix.shard }} 7)
           bun test --timeout 60000 $files
+      # The same files without the tests marked slow, but the changed ones whole, and a failure for a slow test nobody marked
+      # (scripts/quick-set.ts, D226).
+      - name: test, the quick set
+        if: needs.changes.outputs.full != 'true'
+        working-directory: packages/croft
+        env:
+          CROFT_CI: "1"
+          CROFT_EXTENSION_DIR: ${{ runner.temp }}/croft-extensions
+          CROFT_CHANGED_TESTS: ${{ needs.changes.outputs.changed }}
+        run: bun scripts/quick-set.ts ${{ matrix.shard }} 7
       # A test's temp folder goes when its file has run (packages/croft/src/core/temp-testkit.ts). The runner's /tmp starts with none.
       - name: the tests left no temp folder
         run: |
@@ -144,26 +185,21 @@ jobs:
           for dir in $left; do grep "^${dir##*/} " "$RUNNER_TEMP/croft-temp-left" || true; done
           exit 1
 
-  # Smoke: what every platform and Bun must do on a pull request, in a minute or two (scripts/smoke.ts, DESIGN.md D191): a fresh project
+  # Smoke: what every platform and Bun must do, in a minute or two (scripts/smoke.ts, DESIGN.md D191): a fresh project
   # runs a pipeline and answers a query, croft serve starts in server mode, answers a key and stops, and the DuckDB extension files pinned for
-  # the platform load. The platforms `test` does not cover; always, since it is cheap. There is no macOS job (D190).
+  # the platform load. The platforms `test` does not cover. The quick set runs the newest Bun on x64 alone; the other platforms' smokes run in
+  # the full set, and on a change to what differs by platform (D226). There is no macOS job (D190).
   smoke:
     name: ${{ matrix.os }} · bun ${{ matrix.bun }} · smoke
     needs: changes
-    if: needs.changes.outputs.croft == 'true' && !github.event.pull_request.draft
+    if: needs.changes.outputs.croft == 'true'
     runs-on: ${{ matrix.os }}
     timeout-minutes: 15
     strategy:
       fail-fast: false
       max-parallel: 1
       matrix:
-        include:
-          - os: ubuntu-24.04
-            bun: latest
-          - os: ubuntu-24.04-arm
-            bun: "1.3.14"
-          - os: ubuntu-24.04-arm
-            bun: latest
+        include: ${{ fromJSON(needs.changes.outputs.platforms == 'true' && '[{"os":"ubuntu-24.04","bun":"latest"},{"os":"ubuntu-24.04-arm","bun":"1.3.14"},{"os":"ubuntu-24.04-arm","bun":"latest"}]' || '[{"os":"ubuntu-24.04","bun":"latest"}]') }}
     steps:
       - uses: actions/checkout@v4
       - uses: oven-sh/setup-bun@v2
@@ -193,7 +229,7 @@ jobs:
   test-bun:
     name: ubuntu-24.04 · bun 1.4.5 · what Bun versions change
     needs: [changes, smoke]
-    if: ${{ !cancelled() && needs.changes.outputs.croft == 'true' && !github.event.pull_request.draft }}
+    if: ${{ !cancelled() && needs.changes.outputs.croft == 'true' && needs.changes.outputs.full == 'true' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     steps:
@@ -240,13 +276,12 @@ jobs:
 
   # The suite with croft's bookkeeping kept as a lake keeps it, an append-only log on a plain DuckDB file (DESIGN.md D132): no Postgres for
   # the lake, no lake. A job of its own, beside the others, so neither run lengthens the other. One platform is enough, since the log is
-  # the same everywhere. On a pull request only the test files that touch the bookkeeping run (scripts/bookkeeping-tests.ts: chosen by what
-  # the files say, never by a list; the journeys already run on a log in the lake jobs); on a push to main and daily, all of them.
+  # the same everywhere. In the full set only (D226).
   # CROFT_BOOKKEEPING is set here and nowhere else; tests/preload.ts adds the mark that lets it take effect (db/bookkeeping.ts).
   test-log:
     name: ubuntu-24.04 · bun 1.3.14 · bookkeeping as a log · shard ${{ matrix.shard }}/2
     needs: changes
-    if: needs.changes.outputs.croft == 'true' && !github.event.pull_request.draft
+    if: needs.changes.outputs.croft == 'true' && needs.changes.outputs.full == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     strategy:
@@ -290,20 +325,7 @@ jobs:
             sudo rm -f /usr/sbin/policy-rc.d
             bun scripts/check-mode-tools.ts
           fi
-      - name: test, bookkeeping as a log, the files that touch it
-        if: github.event_name == 'pull_request'
-        working-directory: packages/croft
-        env:
-          CROFT_CI: "1"
-          CROFT_BOOKKEEPING: log
-          CROFT_EXTENSION_DIR: ${{ runner.temp }}/croft-extensions
-        # The list is made first, so that a script that fails stops the step: inside the test command it would leave no filter, and the
-        # whole suite would run.
-        run: |
-          files=$(bun scripts/bookkeeping-tests.ts)
-          bun test --timeout 60000 --shard=${{ matrix.shard }}/2 $files
       - name: test, bookkeeping as a log
-        if: github.event_name != 'pull_request'
         working-directory: packages/croft
         env:
           CROFT_CI: "1"
@@ -323,13 +345,13 @@ jobs:
   # The end-to-end journeys again with every project's warehouse in a lake (DESIGN.md D146): a SQLite catalog and a local folder in one job,
   # a Postgres catalog and an S3-compatible store (children of the test, never services) in the other. Each is a job of its own with its own
   # timeout, beside the others, so no run lengthens another, and each in shards (DESIGN.md §10 "Test strategy", D191): four for the local lake and
-  # five for the Postgres one, so that each runs about 8 to 10 minutes. They run on every pull request; the Postgres one took 29 minutes whole.
+  # five for the Postgres one, so that each runs about 8 to 10 minutes; the Postgres one took 29 minutes whole. In the full set only (D226).
   # A journey that is about the warehouse file or about server mode says so (fileOnly in tests/e2e/harness.ts) and does not run on a lake.
   # One platform is enough: what differs from the other jobs is the lake.
   test-lake-local:
     name: ubuntu-24.04 · bun 1.3.14 · journeys on a local lake · shard ${{ matrix.shard }}/4
     needs: changes
-    if: needs.changes.outputs.croft == 'true' && !github.event.pull_request.draft
+    if: needs.changes.outputs.croft == 'true' && needs.changes.outputs.full == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     strategy:
@@ -398,7 +420,7 @@ jobs:
   test-lake-postgres:
     name: ubuntu-24.04 · bun 1.3.14 · journeys on a Postgres lake · shard ${{ matrix.shard }}/5
     needs: [changes, test, site]
-    if: ${{ !cancelled() && needs.changes.outputs.croft == 'true' && !github.event.pull_request.draft }}
+    if: ${{ !cancelled() && needs.changes.outputs.croft == 'true' && needs.changes.outputs.full == 'true' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     strategy:
@@ -490,7 +512,7 @@ jobs:
   test-two-machines:
     name: ubuntu-24.04 · bun 1.3.14 · two machines, one lake
     needs: [changes, test-bun]
-    if: ${{ !cancelled() && needs.changes.outputs.croft == 'true' && !github.event.pull_request.draft }}
+    if: ${{ !cancelled() && needs.changes.outputs.croft == 'true' && needs.changes.outputs.full == 'true' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     steps:
@@ -545,7 +567,7 @@ jobs:
   alpine:
     name: alpine smoke
     needs: [changes, test-two-machines]
-    if: ${{ !cancelled() && needs.changes.outputs.croft == 'true' && !github.event.pull_request.draft }}
+    if: ${{ !cancelled() && needs.changes.outputs.croft == 'true' && needs.changes.outputs.platforms == 'true' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     container: oven/bun:1.3.14-alpine
@@ -568,7 +590,7 @@ jobs:
   windows:
     name: windows smoke
     needs: [changes, alpine]
-    if: ${{ !cancelled() && needs.changes.outputs.croft == 'true' && !github.event.pull_request.draft }}
+    if: ${{ !cancelled() && needs.changes.outputs.croft == 'true' && needs.changes.outputs.platforms == 'true' }}
     runs-on: windows-2025
     timeout-minutes: 15
     steps:
@@ -590,7 +612,7 @@ jobs:
     name: site
     # The last of the one-at-a-time line; it runs when croft's jobs before it were skipped.
     needs: windows
-    if: ${{ !cancelled() && !github.event.pull_request.draft }}
+    if: ${{ !cancelled() }}
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     steps:
@@ -609,12 +631,14 @@ jobs:
         working-directory: packages/site
         run: bun test
 
-  # The one check that says the whole run passed: every job above a success, or skipped for the one reason `changes` gives. It needs
-  # them all, so it waits for a machine of its own. `always()`: without it a failure before it would skip it, and a skipped job counts
-  # as a success where a check is required. On a draft, which runs the shards alone, it has another name, so that a pull request just
-  # marked ready, or a draft's job run again, never shows `all of CI` green (D223). Re-running a failed job re-runs this one.
+  # The one check that says the whole run passed: every job above a success, or skipped for a reason `changes` gives. It needs them all, so it
+  # waits for a machine of its own. `always()`: without it a failure before it would skip it, and a skipped job counts as a success where a
+  # check is required. Re-running a failed job re-runs this one. It says that THIS run passed, quick or full; a release asks for a full one
+  # (scripts/release-gate.ts).
   complete:
-    name: ${{ github.event.pull_request.draft && 'draft, the shards only' || 'all of CI' }}
+    name: all of CI
+    permissions:
+      issues: write
     needs: [changes, test, smoke, test-bun, test-log, test-lake-local, test-lake-postgres, test-two-machines, alpine, windows, site]
     if: ${{ always() }}
     runs-on: ubuntu-24.04
@@ -623,12 +647,26 @@ jobs:
       - name: every job passed
         env:
           NEEDS: ${{ toJSON(needs) }}
-          DRAFT: ${{ github.event.pull_request.draft == true }}
         run: |
-          jq -e --arg draft "$DRAFT" '
-            (.changes.outputs.croft == "true") as $croft
+          jq -e '
+            .changes.outputs as $o
+            | ($o.croft == "true") as $croft | ($o.full == "true") as $full | ($o.platforms == "true") as $platforms
             | to_entries
             | map(select(.value.result != "success" and (
                 .value.result == "skipped" and .key != "changes"
-                and (($draft == "true" and .key != "test") or (($croft | not) and .key != "site")) | not)))
+                and ((($croft | not) and .key != "site")
+                  or (($full | not) and (.key | IN("test-bun", "test-log", "test-lake-local", "test-lake-postgres", "test-two-machines")))
+                  or (($platforms | not) and (.key | IN("alpine", "windows")))) | not)))
             | if length == 0 then true else (map("\(.key): \(.value.result)") | join(", ") | halt_error(1)) end' <<<"$NEEDS"
+      # Nobody watches the daily run, and it alone runs the slow tests, so a red one says so in an issue: one, however many days it is red.
+      # A step and not a job: a job skipped on a green day would make the release gate refuse the run.
+      - name: say that the daily run is red
+        if: failure() && github.event_name == 'schedule'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TITLE: The daily full test run is red
+          BODY: "${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }} failed on ${{ github.sha }}."
+        run: |
+          open=$(gh issue list --state open --limit 200 --json number,title --jq 'map(select(.title == env.TITLE)) | .[0].number // empty')
+          if [ -n "$open" ]; then gh issue comment "$open" --body "$BODY"; else gh issue create --title "$TITLE" --body "$BODY"; fi

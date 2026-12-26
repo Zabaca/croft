@@ -70,7 +70,7 @@ describe("two machines and one lake", () => {
     expect((await leaseRow(lake))!.live, "the last run gave the lake up").toBe(false);
   }, 180_000);
 
-  maybe("--no-wait is refused while another machine writes, naming it; a delete waits for it", async () => {
+  maybe("--no-wait is refused while another machine writes, naming it; a delete waits for it [slow]", async () => {
     const lake = await rig.lake();
     api.feed("invoices", { total: 3 });
     const [a, b] = [machine(lake, "a", ["invoices"]), machine(lake, "b", ["invoices"])];
@@ -237,7 +237,7 @@ globalThis.Date = class extends Real { constructor(...a: any[]) { if (a.length) 
   }
 
   for (const defaults of [true, false]) {
-    maybe(`a writer that may not create in public, a lake of 0.6 and a reader ${defaults ? "with" : "without"} default privileges: the statement it is told is all it takes`, async () => {
+    maybe(`a writer that may not create in public, a lake of 0.6 and a reader ${defaults ? "with" : "without"} default privileges: the statement it is told is all it takes [slow]`, async () => {
       const lake = await rig.lake();
       api.feed("gauge", { total: 2 });
       const a = machine(lake, "a", ["gauge"]);
@@ -281,7 +281,7 @@ globalThis.Date = class extends Real { constructor(...a: any[]) { if (a.length) 
   }
   const unread = (lake: RigLake) => rig.pg.sql(`SELECT string_agg(relname, ', ' ORDER BY relname) FROM pg_class WHERE relnamespace = 'public'::regnamespace AND relkind = 'r' AND NOT has_table_privilege('${READER_LOGIN.user}', oid, 'SELECT')`, lake.db);
 
-  maybe("a reader that lacks SELECT on the lake's tables is given it by the next writing command, croft backup included, and nothing else (D221)", async () => {
+  maybe("a reader that lacks SELECT on the lake's tables is given it by the next writing command, croft backup included, and nothing else (D221) [slow]", async () => {
     const lake = await rig.lake();
     api.feed("tide", { total: 2 });
     const a = machine(lake, "a", ["tide"]);
@@ -406,7 +406,7 @@ process.exit(r.exitCode);
     }
   }, 180_000);
 
-  maybe("a catalog gone silent after a delete has committed holds the command no longer than its read of the table", async () => {
+  maybe("a catalog gone silent after a delete has committed holds the command no longer than its read of the table [slow]", async () => {
     const lake = await rig.lake();
     api.feed("tide", { total: 4 });
     const proxy = delayProxy(rig.pg.port);

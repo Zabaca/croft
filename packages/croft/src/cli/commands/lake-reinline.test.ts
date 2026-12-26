@@ -38,7 +38,7 @@ function writer(l: LakeProject) {
 }
 
 for (const kind of ["local", "postgres"] as const) {
-  (ready.ready ? test : test.skip)(`on a ${kind} lake: bookkeeping left in files by an older pass is found by doctor and brought back by croft maintain, and nothing a person reads changes`, async () => {
+  (ready.ready ? test : test.skip)(`on a ${kind} lake: bookkeeping left in files by an older pass is found by doctor and brought back by croft maintain, and nothing a person reads changes [slow]`, async () => {
     const l = await lakeProject(kind, { extensionDir: ready.dir, ...(kind === "postgres" ? { rig } : {}) });
     const ok = async (args: string[]) => {
       const r = await cli([...args, "--json"], { cwd: l.p.root, env: l.env });

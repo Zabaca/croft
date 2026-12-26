@@ -118,7 +118,7 @@ describe("journey 41: settings per machine", () => {
 
   const ready = lakeRigReady();
   const lakes = !LAKE && ready.ready ? test : test.skip;
-  lakes("a lake project reaches its own lake in each environment", async () => {
+  lakes("a lake project reaches its own lake in each environment [slow]", async () => {
     const rig = await lakeRig();
     const [laptop, server] = [await rig.lake(), await rig.lake()];
     const p = await builtProject();

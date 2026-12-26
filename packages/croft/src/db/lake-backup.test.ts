@@ -84,7 +84,7 @@ async function restoreBackup(l: LakeProject, backup: string): Promise<LakeProjec
 }
 
 describe("croft backup of a lake", () => {
-  maybe("a local lake: the catalog, the folder, run history and the trash are copied as one moment, and put back into a fresh lake they read back equal", async () => {
+  maybe("a local lake: the catalog, the folder, run history and the trash are copied as one moment, and put back into a fresh lake they read back equal [slow]", async () => {
     const l = await lakeProject("local", { extensionDir: ready.dir });
     const before = await snapshotOf(l);
     const made = await run(l, ["backup"]);
@@ -228,7 +228,7 @@ describe("croft backup of a lake", () => {
   }, 240_000);
 
   // A file that is there and not whole, and a store that says no, are not faults of the statement that met them either.
-  maybe("a command over a shared lake says when a file is cut short, and when the store refuses it", async () => {
+  maybe("a command over a shared lake says when a file is cut short, and when the store refuses it [slow]", async () => {
     const files = { "assets/big.sql": "-- description: b\nselect range as i from range(100000)\n", "assets/sum.sql": "-- description: s\nselect sum(i) as s from big\n" };
     const l = await lakeProject("postgres", { rig, extensionDir: ready.dir, files, build: ["big", "sum"] });
     const folder = join(rig.s3.root, l.shared!.bucket, l.shared!.folder);
@@ -279,7 +279,7 @@ describe("croft backup of a lake", () => {
   }, 240_000);
 
   // DuckDB quotes a value it cannot convert, so a table's own words are in its messages.
-  maybe("a value that holds the words of a lake's failure is a failed cast like any other, with a lake and without", async () => {
+  maybe("a value that holds the words of a lake's failure is a failed cast like any other, with a lake and without [slow]", async () => {
     const lake = await lakeProject("postgres", { rig, extensionDir: ready.dir });
     const file = makeProject({ files: { "files/x.csv": "a,b\n1,2\n" } });
     const uuid = "01a2ab6f-2826-747b-97da-888813ee5e51";
@@ -359,7 +359,7 @@ describe("croft backup of a lake", () => {
   }, 240_000);
 
   // An answer that is wrong or missing is an outage, not a loss: nothing may be kept as "incomplete" on its word.
-  maybePg("a store that cannot be believed gives no backup, whole or incomplete; only a file it says it has not got is lost", async () => {
+  maybePg("a store that cannot be believed gives no backup, whole or incomplete; only a file it says it has not got is lost [slow]", async () => {
     const big = (n: number) => `-- description: b${n}\nselect range + ${n} as i from range(100000)\n`;
     const l = await lakeProject("postgres", { extensionDir: ready.dir, rig, files: { "assets/big.sql": big(0), "assets/other.sql": big(1) }, build: ["big", "other"] });
     const folder = join(rig.s3.root, l.shared!.bucket, l.shared!.folder);
@@ -447,7 +447,7 @@ describe("croft backup of a lake", () => {
     expect(readdirSync(join(l.p.stateDir, "backups"))).toEqual([]);
   }, 240_000);
 
-  maybePg("a Postgres lake: pg_dump of the catalog and a mirror of the bucket folder; a second backup reuses the files the first holds; it restores to a fresh catalog and a fresh bucket (acceptance 7)", async () => {
+  maybePg("a Postgres lake: pg_dump of the catalog and a mirror of the bucket folder; a second backup reuses the files the first holds; it restores to a fresh catalog and a fresh bucket (acceptance 7) [slow]", async () => {
     const l = await lakeProject("postgres", { extensionDir: ready.dir, rig });
     const before = await snapshotOf(l);
     const first = await run(l, ["backup"], { CROFT_PG_DUMP: pgDump! });

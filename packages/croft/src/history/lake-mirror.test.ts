@@ -261,7 +261,7 @@ describe("a lake project on a machine that starts empty", () => {
     expect((await croft(b, "status")).json.data.assets.map((x: any) => x.rows)).toContain(4);
   }, 180_000);
 
-  maybe("a run that cannot read the lake does nothing and fails: an empty state folder builds nothing again, an old one skips nothing as up to date", async () => {
+  maybe("a run that cannot read the lake does nothing and fails: an empty state folder builds nothing again, an old one skips nothing as up to date [slow]", async () => {
     const lake = await rig.lake();
     const a = machine(lake, "machine-a");
     await run(a);
@@ -353,7 +353,7 @@ describe("a lake project on a machine that starts empty", () => {
     }
   }, 180_000);
 
-  maybe("a lake that is back within the run's retries is read before the run plans", async () => {
+  maybe("a lake that is back within the run's retries is read before the run plans [slow]", async () => {
     const lake = await rig.lake();
     const a = machine(lake, "machine-a");
     await run(a);
@@ -388,7 +388,7 @@ describe("a lake project on a machine that starts empty", () => {
   }, 180_000);
 
   // An address that accepts and never answers holds an attach for good: that the commands end at all is the test.
-  maybe("commands that only read give up on an address that answers nothing: one connection, a few seconds, and PGCONNECT_TIMEOUT counts", async () => {
+  maybe("commands that only read give up on an address that answers nothing: one connection, a few seconds, and PGCONNECT_TIMEOUT counts [slow]", async () => {
     const lake = await rig.lake();
     const proxy = delayProxy(rig.pg.port);
     const a = machine(through(lake, proxy.port), "machine-a");
@@ -470,7 +470,7 @@ describe("a lake project on a machine that starts empty", () => {
     expect((await assets(b)).get("items")!.rows).toBe(12);
   }, 180_000);
 
-  maybe("the scheduler's tick asks the lake when it has something to start, or once an hour: not every minute", async () => {
+  maybe("the scheduler's tick asks the lake when it has something to start, or once an hour: not every minute [slow]", async () => {
     const lake = await rig.lake();
     const a = machine(lake, "machine-a");
     await run(a);
@@ -609,7 +609,7 @@ export default ingest({ secrets: ["CHARGES_KEY", "CHARGES_ACCOUNT"], async *rows
   }, 240_000);
 
   // Real processes: what is asserted is that each one ends, so a hang is caught by the test's own time limit.
-  maybe("ends when the catalog's address drops its packets: status, a dry run and an unattended run do not stay up", async () => {
+  maybe("ends when the catalog's address drops its packets: status, a dry run and an unattended run do not stay up [slow]", async () => {
     const hole = await droppingPort();
     try {
       const m = machine(through(await rig.lake(), hole.port), "machine-a");
@@ -632,7 +632,7 @@ export default ingest({ secrets: ["CHARGES_KEY", "CHARGES_ACCOUNT"], async *rows
 
   // Outages a run of 0.6.0 came through: its two delayed tries are kept whatever an attach took, also one that waited
   // out its connect timeouts. The catalog changes as the run says it will try again, not by the clock.
-  maybe("a run tries the lake again after an attach that answered nothing, and again after that", async () => {
+  maybe("a run tries the lake again after an attach that answered nothing, and again after that [slow]", async () => {
     type Mode = "silent" | "refused" | "up";
     const through3 = async (modes: Mode[]) => {
       const lake = await rig.lake();
