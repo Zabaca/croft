@@ -307,9 +307,9 @@ export interface LakeWait {
 }
 /** <state>/trash/30-days.json: from when this machine's trash files go by age, and its lake's wait as last read. Two, since a
  *  machine that comes to the lake late has files of its own, and its own week to be told. `seen`: the clock when the files
- *  were last pruned; `clock`: their wait was started again because the clock was far past that, and it has not been used
- *  at shorter gaps since. */
-interface Waits { files?: string; seen?: string; clock?: boolean; lake?: LakeWait }
+ *  were last pruned; `told`: the end of the wait whose warning named what goes (namedBy), none after the clock was put
+ *  back; `clock`: the files' wait was started for the clock, which the warning says. */
+interface Waits { files?: string; seen?: string; told?: string; clock?: boolean; lake?: LakeWait }
 
 const waitFile = (stateDir: string) => join(stateDir, TRASH_DIR, "30-days.json");
 
@@ -318,7 +318,8 @@ function readWaits(stateDir: string): Waits {
     const w = JSON.parse(readFileSync(waitFile(stateDir), "utf8")) as Waits;
     const time = (v: unknown): v is string => typeof v === "string" && !Number.isNaN(Date.parse(v));
     return {
-      ...(time(w.files) ? { files: w.files } : {}), ...(time(w.seen) ? { seen: w.seen } : {}), ...(w.clock === true ? { clock: true } : {}),
+      ...(time(w.files) ? { files: w.files } : {}), ...(time(w.seen) ? { seen: w.seen } : {}), ...(time(w.told) ? { told: w.told } : {}),
+      ...(w.clock === true ? { clock: true } : {}),
       ...(w.lake && time(w.lake.from) ? { lake: { from: w.lake.from, history: w.lake.history === true } } : {}),
     };
   } catch {
@@ -341,15 +342,13 @@ export const retentionEnd = (now: Date): string => new Date(now.getTime() + RETE
 const longSince = (waits: Waits, now: Date): boolean =>
   waits.seen !== undefined && now.getTime() - Date.parse(waits.seen) > TRASH_RETENTION.days * DAY_MS;
 
-/**
- * Whether the files' wait, once started, no longer holds for this clock, and starts again: the clock is long past where
- * the files were last pruned (it jumped, or the machine was left that long: either way everything looks old at once), or
- * the wait ends later than one started now would (the clock was put back). A wait that was itself started for this, and
- * has run out, holds: a machine used less often than every 30 days would otherwise wait for ever.
- */
-const clockMoved = (waits: Waits, now: Date): boolean => waits.files !== undefined
-  && ((longSince(waits, now) && !(waits.clock && now.getTime() >= Date.parse(waits.files)))
-    || Date.parse(waits.files) - now.getTime() > RETENTION_WAIT_DAYS * DAY_MS);
+/** The wait ends later than one started now would: the clock was put back. */
+const putBack = (waits: Waits, now: Date): boolean =>
+  waits.files !== undefined && Date.parse(waits.files) - now.getTime() > RETENTION_WAIT_DAYS * DAY_MS;
+
+/** Whether a wait that has run out said this version would go: one that was old enough by the wait's end. */
+const namedBy = (waits: Waits, now: Date, e: TrashEntry): boolean => waits.told !== undefined && now.getTime() >= Date.parse(waits.told)
+  && Date.parse(e.trashedAt) < Date.parse(waits.told) - TRASH_RETENTION.days * DAY_MS;
 
 /** Keep the lake's wait, as read from it, for what lists this machine's copy of the trash. */
 export function setLakeRetention(stateDir: string, lake: LakeWait): void {
@@ -361,7 +360,7 @@ export interface RetentionNotice {
   from: string;
   versions: Record<string, number>;
   history: boolean;
-  /** The files' wait was started again because the clock moved (clockMoved). */
+  /** The files' wait was started for the clock: far past the last pruning, or put back. */
   clock?: true;
   /** Versions a lake took from a machine's trash files, which no wait above counts: from when they go. */
   imported?: { from: string; versions: Record<string, number> };
@@ -427,14 +426,17 @@ export function retentionNotice(stateDir: string, now: Date): RetentionNotice | 
  */
 export function pruneTrash(stateDir: string, o: { asset?: string; now?: Date; keep?: readonly string[] } = {}): TrashEntry[] {
   const now = o.now ?? clockNow();
+  // By the waits as they were: what this look starts a wait for does not go with it.
+  const pruned = expiredVersions(stateDir, { ...o, now });
   let waits = readWaits(stateDir);
-  const again = clockMoved(waits, now);
-  if (again || (!waits.files && olderThanDays(stateDir, now).length)) waits = { ...waits, files: retentionEnd(now), ...(again ? { clock: true } : {}) };
-  // Used again within the days, with the wait over: the next long gap is a jump again.
-  else if (waits.files && !longSince(waits, now) && now.getTime() >= Date.parse(waits.files)) delete waits.clock;
+  const old = olderThanDays(stateDir, now);
+  const end = retentionEnd(now);
+  // A clock put back proves that it was wrong: what was told by it is told again.
+  if (putBack(waits, now)) waits = { ...waits, files: end, told: undefined, clock: true };
+  else if (longSince(waits, now) && old.some((e) => !namedBy(waits, now, e))) waits = { ...waits, files: end, told: end, clock: true };
+  else if (!waits.files && old.length) waits = { ...waits, files: end, told: end };
   // The clock is noted from when the wait is started: before that, the first wait is still to come.
   if (waits.files) writeWaits(stateDir, { ...waits, seen: now.toISOString() });
-  const pruned = expiredVersions(stateDir, { ...o, now });
   for (const e of pruned) for (const f of [e.path, `${e.path}.wal`, e.path.replace(/\.duckdb$/, ".json")]) rmSync(f, { force: true });
   for (const asset of new Set(pruned.map((e) => e.asset))) {
     try {
@@ -463,13 +465,16 @@ function olderThanDays(stateDir: string, now: Date, asset?: string): TrashEntry[
 }
 
 /** The versions pruneTrash would remove now, without removing any: older than the retention's days and not in `keep`;
- *  none before the wait has started, or while it runs. */
+ *  none before the wait has started, or while it runs. After a long gap (the clock jumped, or the machine was left that
+ *  long: either way everything looks old at once) only what a wait that has run out named; the rest waits again. */
 export function expiredVersions(stateDir: string, o: { asset?: string; now?: Date; keep?: readonly string[] } = {}): TrashEntry[] {
   const now = o.now ?? clockNow();
   const waits = readWaits(stateDir);
-  if (!waits.files || clockMoved(waits, now) || now.getTime() < Date.parse(waits.files)) return [];
+  if (!waits.files || putBack(waits, now)) return [];
+  const gap = longSince(waits, now);
+  if (!gap && now.getTime() < Date.parse(waits.files)) return [];
   const keep = new Set(o.keep ?? []);
-  return olderThanDays(stateDir, now, o.asset).filter((e) => !keep.has(e.path));
+  return olderThanDays(stateDir, now, o.asset).filter((e) => !keep.has(e.path) && (!gap || namedBy(waits, now, e)));
 }
 
 /** Where the next version of an asset would go (for a confirmation's impact; the stamp is a guess). A lake keeps it itself. */
