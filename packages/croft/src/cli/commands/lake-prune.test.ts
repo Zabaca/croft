@@ -6,7 +6,7 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { lakeRigReady, type LakeRig, startLakeRig } from "../../db/lake-testkit.ts";
+import { lakeRigReady, type LakeRig, startLakeRig, TESTED_KINDS } from "../../db/lake-testkit.ts";
 import { closeAllWarehouses } from "../../db/warehouse.ts";
 import { cleanup, cli } from "./inspect-testkit.ts";
 import { lakeProject, type LakeProject, ORDERS_SQL } from "./lake-project-testkit.ts";
@@ -26,7 +26,7 @@ afterAll(async () => {
 
 const TABLES = ["assets", "columns", "inputs", "files", "writes"] as const;
 
-for (const kind of ["local", "postgres"] as const) {
+for (const kind of TESTED_KINDS) {
   (ready.ready ? test : test.skip)(`on a ${kind} lake: the log is one row per live key afterwards, the views read the same, and the bookkeeping goes on from the right numbers [slow]`, async () => {
     const l: LakeProject = await lakeProject(kind, { extensionDir: ready.dir, ...(kind === "postgres" ? { rig } : {}), files: { "assets/summary.sql": "-- description: orders by k\n-- key: k\nSELECT k, count(*) AS n FROM orders GROUP BY k\n" } });
     const run = async (args: string[]) => {

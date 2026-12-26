@@ -22,6 +22,14 @@ export function testFiles(pkg: string): string[] {
   return walk(pkg).map((f) => relative(pkg, f)).sort();
 }
 
+/** The agent evals' own tests: of the eval harness and its tasks, not of croft, so neither set of CI has them but where evals/ changed (D226). */
+export const isEval = (file: string): boolean => file.startsWith("evals/");
+
+/** The test files CI deals into shards: all of them but the evals'. */
+export function suiteFiles(pkg: string): string[] {
+  return testFiles(pkg).filter((f) => !isEval(f));
+}
+
 /** The weight of a file the table does not know: the median of those it does (1 s with no table at all). */
 function fallback(seconds: Record<string, number>): number {
   const known = Object.values(seconds).sort((a, b) => a - b);
@@ -53,7 +61,7 @@ if (import.meta.main) {
     console.error("usage: bun scripts/shard-files.ts K N   (K from 1 to N)");
     process.exit(2);
   }
-  const files = dealByTime(testFiles(resolve(import.meta.dir, "..")), readTimes(), n)[k - 1]!;
+  const files = dealByTime(suiteFiles(resolve(import.meta.dir, "..")), readTimes(), n)[k - 1]!;
   // Nothing chosen is a broken rule, not an empty run: `bun test` given no files runs them all.
   if (files.length === 0) {
     console.error(`shard-files: shard ${k}/${n} has no test file`);

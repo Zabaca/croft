@@ -8,7 +8,7 @@ import { writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { bookkeepingInFiles, runPass } from "../../db/lake-maintenance.ts";
 import { lakeOption, MAINTENANCE_LOCK_LABEL } from "../../db/lake.ts";
-import { lakeRigReady, type LakeRig, startLakeRig } from "../../db/lake-testkit.ts";
+import { lakeRigReady, type LakeRig, startLakeRig, TESTED_KINDS } from "../../db/lake-testkit.ts";
 import { closeAllWarehouses, openWarehouse } from "../../db/warehouse.ts";
 import { ProjectEnv } from "../../project/env.ts";
 import { cleanup, cli } from "./inspect-testkit.ts";
@@ -37,7 +37,7 @@ function writer(l: LakeProject) {
   });
 }
 
-for (const kind of ["local", "postgres"] as const) {
+for (const kind of TESTED_KINDS) {
   (ready.ready ? test : test.skip)(`on a ${kind} lake: bookkeeping left in files by an older pass is found by doctor and brought back by croft maintain, and nothing a person reads changes [slow]`, async () => {
     const l = await lakeProject(kind, { extensionDir: ready.dir, ...(kind === "postgres" ? { rig } : {}) });
     const ok = async (args: string[]) => {

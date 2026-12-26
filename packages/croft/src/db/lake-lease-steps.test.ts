@@ -86,7 +86,9 @@ function refused(r: CliResult): void {
   expect(said.some((c) => c === "LAKE_LEASE_LOST" || c === "CONFIRMATION_STALE"), r.stdout + r.stderr).toBe(true);
 }
 
-const STEPS = ["taken", "trash", "trashed"] as const;
+// Where each command is stopped: once it holds the lake and has read nothing, where the fence at the commit is all that refuses it, and at
+// its commit, where all it read is stale (D227: the pauses between read the trash and wrote nothing).
+const STEPS = ["taken"] as const;
 
 // The sweep is slow (tests/quick-set.test.ts says what that means): one case of it, a run frozen at its commit, is in every
 // pull request's run; the rest runs in the full set.

@@ -9,7 +9,7 @@ import { TIMING_GAP } from "../../tests/timing-gap.ts";
 import { cli } from "../cli/commands/inspect-testkit.ts";
 import { connect, openMemoryInstance } from "../db/connect.ts";
 import { lakeConnection } from "../db/lake.ts";
-import { type LakeRig, startLakeRig } from "../db/lake-testkit.ts";
+import { type LakeRig, startLakeRig, TESTED_KINDS } from "../db/lake-testkit.ts";
 import {
   absentFor, ALL_ATTACKS, ALLOWED, type Attack, CTE_SHAPES, HIDDEN_NAMES, HIDDEN_TABLES, lakeAttacks, lakeReaderAttacks, NOT_A_READ, REACHING_OUT, SHARED, variants,
 } from "../sql/attack-testkit.ts";
@@ -120,7 +120,7 @@ function pathAttacks(root: string, stateDir: string): Attack[] {
   ];
 }
 
-for (const kind of ["local", "postgres"] as LakeKind[]) {
+for (const kind of TESTED_KINDS) {
   maybe(`a person's DuckDB over Quack on a ${kind} lake`, () => {
     let s: LakeServe;
     let events: QuackEvent[];

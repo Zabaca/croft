@@ -84,7 +84,7 @@ describe("which workflows can publish", () => {
 
   test("every job of ci.yml, the log run of the suite (test-log) and the smoke included, publishes nothing, mints no token and holds no secret", () => {
     const { doc } = load("ci.yml");
-    expect(Object.keys(doc.jobs)).toEqual(["changes", "test", "smoke", "test-bun", "test-log", "test-lake-local", "test-lake-postgres", "test-two-machines", "alpine", "windows", "site", "complete"]);
+    expect(Object.keys(doc.jobs)).toEqual(["changes", "test", "smoke", "test-bun", "test-log", "test-lake-postgres", "test-two-machines", "alpine", "windows", "site", "complete"]);
     // ci.yml does not run on the release tag: publish-npm.yml refuses without a full run on the tagged commit (D196, D226).
     expect(doc.on.push.tags).toEqual(["phase-*"]);
     for (const [name, job] of Object.entries<any>(doc.jobs)) {
@@ -96,13 +96,13 @@ describe("which workflows can publish", () => {
     }
     // The log run sets CROFT_BOOKKEEPING and nothing that reaches a registry; it needs the extension files like the matrix does.
     const log = doc.jobs["test-log"];
-    expect(log.needs).toBe("changes");
+    expect(log.needs).toContain("changes");
     expect(JSON.stringify(log)).toContain("fetch-extensions.ts");
     expect(JSON.stringify(log)).toContain("CROFT_EXTENSION_DIR");
   });
 
   // DESIGN.md D226: a pull request and a push to main run the quick set; the daily run, a manual run and so a release have the full one.
-  const FULL_ONLY = ["test-bun", "test-log", "test-lake-local", "test-lake-postgres", "test-two-machines"];
+  const FULL_ONLY = ["test-bun", "test-log", "test-lake-postgres", "test-two-machines"];
   const needsOf = (job: any): string[] => [job.needs ?? []].flat();
 
   test("a pull request and a push to main run the quick set, and there is a daily and a manual run of the full one (D226)", () => {
@@ -137,6 +137,7 @@ describe("which workflows can publish", () => {
     expect(quick.if).toBe("needs.changes.outputs.full != 'true'");
     expect(quick.run).toBe(`bun scripts/quick-set.ts \${{ matrix.shard }} ${n}`);
     expect(quick.env.CROFT_CHANGED_TESTS, "the changed files run whole").toBe("${{ needs.changes.outputs.changed }}");
+    expect(quick.env.CROFT_EVALS, "the evals' tests run where evals/ changed").toBe("${{ needs.changes.outputs.evals }}");
     expect(job.name).toContain(`\${{ matrix.shard }}/${n}`);
     expect(job["timeout-minutes"], "a quick shard that hangs or has grown is ended").toBe(`\${{ ${WHEN("full")} && 45 || 15 }}`);
   });
@@ -168,17 +169,18 @@ describe("which workflows can publish", () => {
     for (const name of ["alpine", "windows"]) expect([inRun(doc.jobs[name], "quick"), inRun(doc.jobs[name], "platforms")], name).toEqual([false, true]);
   });
 
-  test("the log run is the whole suite with the bookkeeping as a log, in the full set (D132, D226)", () => {
+  test("the log run is the bookkeeping's tests with the bookkeeping as a log, in the full set (D132, D227)", () => {
     const { doc } = load("ci.yml");
     const log = doc.jobs["test-log"];
-    const steps: { run?: string }[] = log.steps.filter((st: any) => /--shard=/.test(st.run ?? ""));
-    expect(steps.map((st) => st.run)).toEqual(["bun test --timeout 60000 --shard=${{ matrix.shard }}/2"]);
+    const steps: { run?: string }[] = log.steps.filter((st: any) => /\bbun test\b/.test(st.run ?? ""));
+    // The files are listed first, so that a failing script stops the step and does not leave `bun test` with no filter (D196).
+    expect(steps.map((st) => st.run)).toEqual(["files=$(bun scripts/bookkeeping-tests.ts)\nbun test --timeout 60000 $files\n"]);
     expect(JSON.stringify(log)).toContain('"CROFT_BOOKKEEPING":"log"');
   });
 
   test("the jobs of the suite run in shards: the matrix lists 1 to N, the name says which, and the test step runs that one of N (DESIGN.md §10)", () => {
     const { doc } = load("ci.yml");
-    for (const name of ["test", "test-log", "test-lake-local", "test-lake-postgres"]) {
+    for (const name of ["test", "test-lake-postgres"]) {
       const job = doc.jobs[name];
       const shards: number[] = job.strategy.matrix.shard;
       expect(shards.length, name).toBeGreaterThan(1);
@@ -186,7 +188,7 @@ describe("which workflows can publish", () => {
       expect(job.strategy["fail-fast"], `${name}: one shard failing must not hide the other's result`).toBe(false);
       expect(job.name, name).toContain(`\${{ matrix.shard }}/${shards.length}`);
       const steps: { name?: string; run?: string; if?: string }[] = job.steps;
-      // The run of the whole suite deals its files by the seconds each took (scripts/shard-files.ts and quick-set.ts, D196); the others are Bun's own `--shard`.
+      // The runs of the whole suite deal their files by the seconds each took (scripts/shard-files.ts and quick-set.ts, D196); the journeys are Bun's own `--shard`.
       const dealt = name === "test";
       const sharded = steps.filter((st) => (dealt ? /shard-files\.ts|quick-set\.ts/ : /--shard=/).test(st.run ?? ""));
       // One step runs the shard; the suite has two, one for the quick set and one for the full.
@@ -287,7 +289,9 @@ describe("which workflows can publish", () => {
     expect(complete.permissions).toEqual({ issues: "write" });
     const root = realpathSync(testDir("ci-red-day"));
     const said = (open: string) => {
-      writeFileSync(join(root, "gh"), `#!/bin/sh\n[ "$2" = list ] && { echo "${open}"; exit 0; }\necho "$2 $3" >> "$SAID"\n`, { mode: 0o755 });
+      // "down": the list cannot be read, and gh prints the error's body on stdout too.
+      const list = open === "down" ? `echo '{"message":"x"}'; exit 1` : `echo "${open}"; exit 0`;
+      writeFileSync(join(root, "gh"), `#!/bin/sh\n[ "$2" = list ] && { ${list}; }\necho "$2 $3" >> "$SAID"\n`, { mode: 0o755 });
       const file = join(root, `said-${open}`);
       const r = Bun.spawnSync(["bash", "-e", "-c", step.run], { env: { PATH: `${root}:${process.env.PATH}`, SAID: file, TITLE: "t", BODY: "b" } });
       expect(r.exitCode, r.stderr.toString()).toBe(0);
@@ -295,6 +299,7 @@ describe("which workflows can publish", () => {
     };
     expect(said(""), "none open").toBe("create --title");
     expect(said("7"), "one open already").toBe("comment 7");
+    expect(said("down"), "the list cannot be read: better a second issue than none").toBe("create --title");
   }, 60_000);
 
   // The script of `what changed`, run on a repository of two commits.
@@ -335,8 +340,9 @@ describe("which workflows can publish", () => {
         return Object.fromEntries(readFileSync(out, "utf8").trim().split("\n").map((l) => [l.slice(0, l.indexOf("=")), l.slice(l.indexOf("=") + 1).trim()]));
       };
       const plain = { "packages/croft/src/a.ts": "2" };
-      expect(outputs("pull_request", plain)).toEqual({ croft: "true", full: "false", platforms: "false", changed: "" });
-      expect(outputs("push", plain)).toEqual({ croft: "true", full: "false", platforms: "false", changed: "" });
+      expect(outputs("pull_request", plain)).toEqual({ croft: "true", full: "false", platforms: "false", evals: "false", changed: "" });
+      expect(outputs("push", plain)).toEqual({ croft: "true", full: "false", platforms: "false", evals: "false", changed: "" });
+      for (const event of ["pull_request", "push"]) expect(outputs(event, { "packages/croft/evals/tasks/shop.ts": "x" }), event).toMatchObject({ croft: "true", evals: "true" });
       expect(outputs("pull_request", { "docs/x.md": "x", "packages/site/p": "x" })).toMatchObject({ croft: "false", full: "false" });
       expect(outputs("pull_request", { "packages/croft/src/a.test.ts": "t", "packages/croft/tests/e2e/j.test.ts": "t" }).changed).toBe("src/a.test.ts tests/e2e/j.test.ts");
       expect(outputs("push", { "packages/croft/src/a.test.ts": "t" }).changed, "only a pull request runs its files whole").toBe("");
@@ -344,7 +350,7 @@ describe("which workflows can publish", () => {
       expect(outputs("pull_request", { "packages/croft/src/db/extension-pins.ts": "x" }).platforms).toBe("true");
       expect(outputs("pull_request", { "packages/croft/src/a.ts": "if (process.platform === 'linux') {}" }).platforms).toBe("true");
       expect(outputs("pull_request", { "packages/croft/src/a.test.ts": "process.platform" }).platforms, "a test that asks is no change to croft").toBe("false");
-      expect(outputs("schedule", {})).toMatchObject({ croft: "true", full: "true", platforms: "true" });
+      expect(outputs("schedule", {})).toMatchObject({ croft: "true", full: "true", platforms: "true", evals: "false" });
       expect(outputs("schedule", {}, "1"), "a full run has passed on this commit").toMatchObject({ croft: "false", full: "false" });
       expect(outputs("schedule", {}, "down"), "no answer is no reason to skip").toMatchObject({ croft: "true", full: "true" });
       expect(outputs("workflow_dispatch", {}, "1"), "a manual run is always the full set").toMatchObject({ croft: "true", full: "true", platforms: "true" });
@@ -353,18 +359,16 @@ describe("which workflows can publish", () => {
     }
   }, 60_000);
 
-  test("the journeys run on a lake of each kind in jobs of their own, beside the others, each with its own timeout (DESIGN.md D146)", () => {
+  test("the journeys run on a Postgres lake in a job of its own, beside the others, with its own timeout (DESIGN.md D146, D227)", () => {
     const { doc } = load("ci.yml");
-    for (const [job, kind] of [["test-lake-local", "local"], ["test-lake-postgres", "postgres"]] as const) {
-      const j = doc.jobs[job];
-      expect(needsOf(j), job).toContain("changes");
-      expect(typeof j["timeout-minutes"], job).toBe("number");
-      const text = JSON.stringify(j);
-      expect(text, job).toContain(`"CROFT_E2E_LAKE":"${kind}"`);
-      expect(text, job).toContain("tests/e2e");
-      expect(text, job).toContain("fetch-extensions.ts");
-      expect(text, job).toContain("check-mode-tools.ts");
-    }
+    const j = doc.jobs["test-lake-postgres"];
+    expect(needsOf(j)).toContain("changes");
+    expect(typeof j["timeout-minutes"]).toBe("number");
+    const text = JSON.stringify(j);
+    expect(text).toContain('"CROFT_E2E_LAKE":"postgres"');
+    expect(text).toContain("tests/e2e");
+    expect(text).toContain("fetch-extensions.ts");
+    expect(text).toContain("check-mode-tools.ts");
     // The DuckDB 1.5 read of a lake (acceptance 11) is run in the Postgres job, with the older DuckDB fetched there.
     expect(JSON.stringify(doc.jobs["test-lake-postgres"])).toContain("fetch-old-duckdb.ts");
     expect(JSON.stringify(doc.jobs["test-lake-postgres"])).toContain("CROFT_TEST_OLD_DUCKDB");
@@ -480,8 +484,7 @@ describe("which workflows can publish", () => {
       const suite = (n: string) => /^ubuntu-24\.04 · bun 1\.3\.14 · shard \d+\/7$/.test(n);
       refused(without(suite), "the suite's shards (0 of 7)");
       refused(without((n) => n === "ubuntu-24.04 · bun 1.3.14 · shard 7/7"), "the suite's shards (6 of 7)");
-      refused(without((n) => n.includes("bookkeeping as a log")), "the log run (0 of 2)");
-      refused(without((n) => n.includes("journeys on a local lake") && n.endsWith("4/4")), "the journeys on a local lake (3 of 4)");
+      refused(without((n) => n.includes("bookkeeping as a log")), "the log run (0 of 1)");
       refused(without((n) => n.includes("journeys on a Postgres lake")), "the journeys on a Postgres lake (0 of 5)");
       refused(without((n) => n.endsWith("· smoke")), "the platform smokes (0 of 3)");
       refused(without((n) => n === "alpine smoke"), "the Alpine smoke (0 of 1)");

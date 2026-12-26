@@ -7,7 +7,7 @@
 import { afterAll, expect, test } from "bun:test";
 import { mkdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
-import { dealByTime, readTimes, testFiles } from "../scripts/shard-files.ts";
+import { dealByTime, readTimes, suiteFiles, testFiles } from "../scripts/shard-files.ts";
 import { fileSeconds } from "../scripts/shard-timings.ts";
 import { testDir } from "../src/core/temp-testkit.ts";
 
@@ -76,6 +76,10 @@ test("the shard script finds this package's test files, and none under node_modu
   expect(found.length).toBeGreaterThan(100);
   expect(found).toContain("tests/shards.test.ts");
   expect(found.every((f) => !f.startsWith("node_modules/") && !f.includes("/node_modules/"))).toBe(true);
+  // CI deals all of them but the agent evals' (D226).
+  const left = found.filter((f) => !suiteFiles(resolve(import.meta.dir, "..")).includes(f));
+  expect(left.length).toBeGreaterThan(0);
+  expect(left.every((f) => f.startsWith("evals/"))).toBe(true);
 });
 
 test("dealt by time, the shards are a partition of the files whatever the table says: none twice, none missing, a new file placed, a gone file ignored", () => {
@@ -102,7 +106,7 @@ test("dealt by time, a few heavy files do not share a shard while the others hav
 
 test("the committed table of times deals this package's files into seven shards within 10% of an even split, and every shard has files", () => {
   const pkg = resolve(import.meta.dir, "..");
-  const files = testFiles(pkg);
+  const files = suiteFiles(pkg);
   const table = readTimes();
   expect(Object.keys(table).length, "the table knows most of the files; refresh it with scripts/shard-timings.ts").toBeGreaterThan(files.length * 0.8);
   const shards = dealByTime(files, table, 7);

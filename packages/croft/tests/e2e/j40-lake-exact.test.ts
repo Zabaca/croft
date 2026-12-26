@@ -10,7 +10,7 @@
 //      DECIMAL(38,0), with every digit, before and after the maintenance pass.
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { join } from "node:path";
-import { lakeRigReady, type LakeRig, localLakeBlock, startLakeRig, useLake } from "../../src/db/lake-testkit.ts";
+import { lakeRigReady, type LakeRig, localLakeBlock, startLakeRig, useLake, TESTED_KINDS } from "../../src/db/lake-testkit.ts";
 import { cleanupAll, initProject, type MockApi, mockApi, type Project, rawJson, show } from "./harness.ts";
 
 const ready = lakeRigReady();
@@ -45,7 +45,7 @@ export default ingest({
 `;
 const rows = (n: number, extra = ""): string => `{"rows":[${Array.from({ length: n }, (_, i) => `{"id":${i + 1},"amount":${big(i + 1)}${extra}}`).join(",")}]}`;
 
-for (const kind of ["local", "postgres"] as const) {
+for (const kind of TESTED_KINDS) {
   maybe(`journey 40 (${kind} lake): a lake never silently changes a value`, () => {
     let p: Project;
     let state = { many: rows(450), few: rows(5), fraction: "" };

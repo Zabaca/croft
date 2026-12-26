@@ -9,7 +9,7 @@ import { mkdirSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { cli, makeProject, type TestProject } from "../cli/commands/inspect-testkit.ts";
 import { lakeProject } from "../cli/commands/lake-project-testkit.ts";
-import { lakeRigReady, type LakeRig, RIG_SECRETS, startLakeRig } from "../db/lake-testkit.ts";
+import { lakeRigReady, type LakeRig, RIG_SECRETS, startLakeRig, TESTED_KINDS, type TestLakeKind } from "../db/lake-testkit.ts";
 import { closeAllWarehouses } from "../db/warehouse.ts";
 import { ProjectEnv } from "../project/env.ts";
 import { type Rig, Rigs } from "../serve/key-rig-testkit.ts";
@@ -80,17 +80,16 @@ function paths(l: Lake) {
 // Both lakes are made first (making one closes every warehouse of the process, db/warehouse.ts closeAllWarehouses), and then the two
 // attack runs go side by side: each is its own project, lake and server, so what one sends never reaches the other. The positive controls
 // run after both, as they write the same two asset files the attacks do.
-const KINDS = ["local", "postgres"] as const;
 maybe("a lake project's gate", () => {
-  const lakes = {} as Record<(typeof KINDS)[number], Lake>;
+  const lakes = {} as Record<TestLakeKind, Lake>;
   beforeAll(async () => {
-    for (const kind of KINDS) {
+    for (const kind of TESTED_KINDS) {
       lakes[kind] = await lakeWithServer(kind);
       mkdirSync(join(lakes[kind].p.root, "assets"), { recursive: true });
     }
   }, 240_000);
 
-  for (const kind of KINDS) {
+  for (const kind of TESTED_KINDS) {
     test.concurrent(`(${kind} lake) every attack is refused by croft query, an SQL asset, a check and croft serve, and nothing it printed holds a credential [slow]`, async () => {
       const run = paths(lakes[kind]);
       const all = lakeAttacks(lakes[kind].bucket).flatMap(variants);
@@ -109,7 +108,7 @@ maybe("a lake project's gate", () => {
     }, 600_000);
   }
 
-  for (const kind of KINDS) {
+  for (const kind of TESTED_KINDS) {
     test(`(${kind} lake) a lake's tables still answer on every path (the positive control)`, async () => {
       const run = paths(lakes[kind]);
       const count = "SELECT count(*) AS n FROM orders";

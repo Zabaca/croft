@@ -527,7 +527,8 @@ if (!LAKE) {
   });
 
   describe(`journey 39 (${LAKE} lake): a kill -9 at each point of the move`, () => {
-    for (const point of ["move_after_backup", "move_after_copy", "move_before_switch", "move_after_switch"] as const) {
+    // Not between the proof and the switch: the proof writes nothing, so the lake and the project are as they were after the copy (D227).
+    for (const point of ["move_after_backup", "move_after_copy", "move_after_switch"] as const) {
       test(`${point}: the project is on the file or in the lake, never between, and the next move finishes it without copying twice`, async () => {
         const q = await small(`kill-${point}`);
         const sha0 = sha(warehouse(q));

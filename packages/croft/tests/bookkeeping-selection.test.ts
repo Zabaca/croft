@@ -1,6 +1,6 @@
-// The pull request's run of the suite with the bookkeeping as a log runs only the test files that touch the bookkeeping, chosen by
-// scripts/bookkeeping-tests.ts from what the files say (.github/workflows/ci.yml, DESIGN.md D191). The rule has to stay true as files come and go,
-// so this checks it on a throwaway package, and on this one: every test file that names the bookkeeping is chosen, whatever its folder.
+// The run of the tests with the bookkeeping as a log takes only the test files that touch the bookkeeping, chosen by
+// scripts/bookkeeping-tests.ts from what the files say (.github/workflows/ci.yml, DESIGN.md D227). The rule has to stay true as files come and
+// go, so this checks it on a throwaway package, and on this one: every test file that names the bookkeeping is chosen, whatever its folder.
 import { afterAll, expect, test } from "bun:test";
 import { mkdirSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { basename, join, relative, resolve } from "node:path";

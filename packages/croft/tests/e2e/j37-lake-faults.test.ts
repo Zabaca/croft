@@ -16,7 +16,7 @@ import { DuckDBInstance } from "@duckdb/node-api";
 import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
 import { join } from "node:path";
 import { extensionPath, hostPlatform } from "../../src/db/extension-files.ts";
-import { lakeRigReady, type LakeRig, localLakeBlock, READER_KEY, READER_LOGIN, RIG_SECRETS, startLakeRig, useLake, WRITER_KEY, WRITER_LOGIN } from "../../src/db/lake-testkit.ts";
+import { lakeRigReady, type LakeRig, localLakeBlock, READER_KEY, READER_LOGIN, RIG_SECRETS, startLakeRig, useLake, WRITER_KEY, WRITER_LOGIN, TESTED_KINDS } from "../../src/db/lake-testkit.ts";
 import { cleanupAll, type Envelope, initProject, json, type MockApi, mockApi, type Project, show, until } from "./harness.ts";
 
 const ready = lakeRigReady();
@@ -97,11 +97,11 @@ async function view(p: Project): Promise<{ rows: number; recorded: number; writt
 /** Bun runs concurrent tests that follow each other together, across describe blocks too, up to one with a hook: each block of five has one. */
 const endsItsGroup = () => afterAll(() => {});
 
-for (const kind of ["local", "postgres"] as const) {
+for (const kind of TESTED_KINDS) {
   maybe(`journey 37 (${kind} lake): faults of a run, a delete and a rebuild`, () => {
     endsItsGroup();
     for (const [fault, after] of [["after_stage", false], ["before_commit", false], ["after_commit_before_sqlite", true]] as const) {
-      test.concurrent(`a. kill -9 at ${fault}: the lake is as it was before the step${after ? " ended" : ""} or as it is after it, and the next run converges ${kind === "local" && fault !== "after_stage" ? "[kept]" : "[slow]"}`, async () => {
+      test.concurrent(`a. kill -9 at ${fault}: the lake is as it was before the step${after ? " ended" : ""} or as it is after it, and the next run converges ${fault !== "after_stage" ? "[kept]" : "[slow]"}`, async () => {
         const { p, state } = await shop(kind, [1, 2, 3].map(order));
         state.orders.push(order(4), order(5));
         // Long enough that a slow runner does not hand back the run still going (exit 6) before it has been killed.
@@ -142,7 +142,7 @@ for (const kind of ["local", "postgres"] as const) {
       expect(killedRestore.code).not.toBe(0);
       const ask2 = await run(p, ["restore", "orders"]);
       expect((await run(p, ["confirm", ask2.json.confirmation.token])).code).toBe(0);
-      expect(await view(p)).toMatchObject({ rows: 4, recorded: 4 });
+      expect(await view(p)).toMatchObject({ rows: 4, recorded: 4, cursor: at(4) });
       expect(await versions(p)).toBe(1); // the one delete that happened
     }, 300_000);
 
@@ -166,7 +166,9 @@ for (const kind of ["local", "postgres"] as const) {
 
   maybe(`journey 37 (${kind} lake): faults of a rename`, () => {
     endsItsGroup();
-    for (const point of ["rename_before_commit", "rename_after_commit", "rename_after_state", "rename_after_earlier", "rename_after_trash"]) {
+    // One point on each side of the commit: the steps after it are local, the same on a file, and killed one by one there
+    // (project/rename.test.ts, cli/commands/rename.test.ts).
+    for (const point of ["rename_before_commit", "rename_after_commit"]) {
       test.concurrent(`f. kill -9 at ${point} of a rename: nothing is lost, and the same rename finishes it [slow]`, async () => {
         const { p } = await shop(kind, [1, 2, 3].map(order));
         p.remove("assets/totals.sql");

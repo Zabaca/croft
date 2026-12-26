@@ -12,7 +12,7 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { existsSync } from "node:fs";
 import { join } from "node:path";
-import { lakeRigReady, type LakeRig, localLakeBlock, startLakeRig, useLake } from "../../src/db/lake-testkit.ts";
+import { lakeRigReady, type LakeRig, localLakeBlock, startLakeRig, useLake, TESTED_KINDS } from "../../src/db/lake-testkit.ts";
 import { cleanupAll, type Envelope, initProject, type Project, show } from "./harness.ts";
 
 const ready = lakeRigReady();
@@ -53,7 +53,7 @@ async function lakeProject(kind: Kind): Promise<Project> {
   return p;
 }
 
-for (const kind of ["local", "postgres"] as const) {
+for (const kind of TESTED_KINDS) {
   maybe(`journey 36 (${kind} lake): the warehouse is a lake`, () => {
     let p: Project;
     beforeAll(async () => {
@@ -101,6 +101,11 @@ for (const kind of ["local", "postgres"] as const) {
     }, 120_000);
 
     test("c. delete, then restore, round-trips the table exactly from the trash (acceptance 9) [slow]", async () => {
+      // Rows deleted mark the table replaced, so what reads it is stale; then they go back.
+      await confirmed(p, ["delete", "example_sales", "--where", "region = 'West'"]);
+      const reader = (await run(p, ["status"])).json.data.assets.find((a: { asset: string }) => a.asset === "region_summary");
+      expect(reader).toMatchObject({ stale: true, staleReasons: ["input_replaced"] });
+      await confirmed(p, ["restore", "example_sales"]);
       const before = (await run(p, ["query", "select * from example_sales order by order_id", "--limit", "1000"])).json.data.rows;
       await confirmed(p, ["delete", "example_sales"]);
       const gone = await run(p, ["query", "select count(*) from example_sales"]);
@@ -163,23 +168,17 @@ for (const kind of ["local", "postgres"] as const) {
 
     // Full refresh in a lake (D146): a SQL transform whose SELECT keeps its shape is rewritten in place, as a file's is, so its table is one
     // table of the lake across runs (a CREATE OR REPLACE would make a new one each time and leave the old to maintenance). Read from the
-    // SQLite catalog, which a local lake has on disk.
-    (kind === "local" ? test : test.skip)("h. a SQL transform that keeps its shape is changed in place: one table of the lake across runs, rows replaced", async () => {
+    // lake's catalog, as the test's superuser.
+    test("h. a SQL transform that keeps its shape is changed in place: one table of the lake across runs, rows replaced", async () => {
       p.write("assets/stable.sql", "-- description: stable\n-- key: id\nSELECT range AS id, 'a' AS v FROM range(30)\n");
       expect((await run(p, ["run", "stable"])).code).toBe(0);
       p.write("assets/stable.sql", "-- description: stable\n-- key: id\nSELECT range AS id, 'b' AS v FROM range(25)\n");
       const again = await run(p, ["run", "stable"]);
       expect(again.code, show(again)).toBe(0);
       expect(again.json.data.steps[0]).toMatchObject({ asset: "stable", rows: { updated: 25, deleted: 5, total: 25 } });
-      const { Database } = await import("bun:sqlite");
-      const db = new Database(join(p.root, "lake", "catalog.sqlite"), { readonly: true });
-      try {
-        const tables = db.query("SELECT table_id, end_snapshot FROM ducklake_table WHERE table_name = 'stable'").all() as { table_id: number; end_snapshot: number | null }[];
-        expect(tables.length).toBe(1);
-        expect(tables[0]!.end_snapshot).toBeNull();
-      } finally {
-        db.close();
-      }
+      const catalog = JSON.parse(p.read("croft.json")).lake.catalog.database as string;
+      const tables = await rig!.pg.sql("SELECT count(*), count(end_snapshot) FROM public.ducklake_table WHERE table_name = 'stable'", catalog);
+      expect(tables.trim(), "one table, and it has not ended").toBe("1|0");
     }, 180_000);
   });
 }

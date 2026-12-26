@@ -16,7 +16,7 @@ import {
   undoCopy, verifyLake,
 } from "./lake-move.ts";
 import { bookkeepingInFiles, pruneBookkeeping } from "./lake-maintenance.ts";
-import { lakeRigReady, type LakeRig, openTestLake, startLakeRig, type TestLake, type TestLakeKind } from "./lake-testkit.ts";
+import { lakeRigReady, type LakeRig, openTestLake, startLakeRig, type TestLake, type TestLakeKind, TESTED_KINDS } from "./lake-testkit.ts";
 import { closeAllWarehouses, openWarehouse } from "./warehouse.ts";
 
 const ready = lakeRigReady();
@@ -63,7 +63,7 @@ const marker = (tables: { name: string; rows: number }[], sha = "f".repeat(64)):
   v: 1, tag: newMoveTag(), at: "2026-11-02T00:00:00.000Z", croftVersion: "test", fileSha256: sha, fileBytes: 1, tables, bookkeeping: [],
 });
 
-for (const kind of ["local", "postgres"] as const) {
+for (const kind of TESTED_KINDS) {
   describe(`moving a file into a ${kind} lake`, () => {
     maybe("the inventory of a file: its tables, rows and columns, croft's records, and what cannot move", async () => {
       const l = await fresh(kind);

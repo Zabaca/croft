@@ -5,7 +5,7 @@ import { expect, test } from "bun:test";
 import { mkdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { LIMIT_SECONDS, overLimit, plan, QUICK_PATTERN, QUICK_TIMES_FILE, WHOLE_FILE_SECONDS, WHOLE_SECONDS, wholeFiles } from "../scripts/quick-set.ts";
-import { readTimes, testFiles } from "../scripts/shard-files.ts";
+import { isEval, readTimes, suiteFiles, testFiles } from "../scripts/shard-files.ts";
 import { testDir } from "../src/core/temp-testkit.ts";
 
 const PKG = resolve(import.meta.dir, "..");
@@ -48,6 +48,8 @@ test("a test without a mark that takes too long is found, whatever file it is in
     testcase("kept [kept]", "a group", 40),
     testcase("under a marked describe", "inner &amp;gt; outer [slow]", 90),
     testcase("not run", "", 0),
+    // An eval's test: run only where evals/ changed, and no part of either set.
+    testcase("a whole session", "an eval", 90).replace("src/x.test.ts", "evals/x.test.ts"),
   ].join("\n");
   expect(overLimit(report)).toEqual([{ file: "src/x.test.ts", name: "a group new and slow", seconds: LIMIT_SECONDS + 1 }]);
 });
@@ -60,8 +62,7 @@ test("the tests that stay in the quick set though slow are these, a few that sta
   expect(kept).toEqual({
     "src/db/lake-lease-steps.test.ts": 1, // a lost lease: a run frozen at its commit while another machine loads
     "src/safety/lake-trash.test.ts": 3, // an undo copy restored, a delete undone (the table, and rows of it)
-    "tests/e2e/j24-trash-restore-delete.test.ts": 1, // the same of a warehouse file
-    "tests/e2e/j37-lake-faults.test.ts": 1, // a kill -9 before and after a commit, on the local lake
+    "tests/e2e/j37-lake-faults.test.ts": 1, // a kill -9 before and after a commit, on a lake
   });
 });
 
@@ -75,7 +76,7 @@ test("a changed test file runs whole while that adds little: the cheapest first,
 });
 
 test("the quick shards are a partition of the test files, the changed ones among them whole", () => {
-  const files = testFiles(PKG);
+  const files = suiteFiles(PKG);
   const quick = readTimes(QUICK_TIMES_FILE);
   expect(Object.keys(quick).length, "the table knows most of the files; refresh it with scripts/shard-timings.ts --quick").toBeGreaterThan(files.length * 0.8);
   const changed = ["src/run/unattended.test.ts", "src/schedule/user-tick.test.ts", "src/gone.test.ts"];
@@ -85,6 +86,16 @@ test("the quick shards are a partition of the test files, the changed ones among
   for (const s of shards) expect(s.quick.length).toBeGreaterThan(0);
   // A changed file with nothing marked is the same either way, and costs none of the budget.
   expect(plan(1, 1, { files, changed, full: readTimes(), quick, hasSlow: () => false }).whole).toEqual([]);
+});
+
+test("where evals/ changed, the evals' files run too, whole, whatever they add", () => {
+  const evals = testFiles(PKG).filter(isEval);
+  expect(evals).toContain("evals/tasks/tasks.test.ts");
+  const files = suiteFiles(PKG);
+  const full = { "evals/tasks/tasks.test.ts": WHOLE_SECONDS * 4 };
+  const shards = Array.from({ length: 7 }, (_, i) => plan(i + 1, 7, { files, changed: [], full, quick: {}, hasSlow: () => true, evals }));
+  expect(shards.flatMap((s) => s.whole).sort()).toEqual(evals);
+  expect(shards.flatMap((s) => [...s.quick, ...s.whole]).sort()).toEqual(testFiles(PKG));
 });
 
 test("the seconds of a quick run's files are read from its first `bun test` alone, not from the changed files it then ran whole", async () => {
