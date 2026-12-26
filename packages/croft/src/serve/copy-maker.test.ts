@@ -177,8 +177,10 @@ describe("ending a real refresh in the middle of its copy", () => {
     expect(existsSync(p.project.paths.readCopy)).toBe(false);
     writeFileSync(join(dir, "proceed"), "");
     await stopping;
-    expect(alive(pid)).toBe(false);
+    // Heard of only once the child has exited: a stop() that returned early would leave this empty.
     expect(done).toEqual([{ need: "missing", ok: true, message: null }]);
+    // Linux can still list an ended child for a moment (seen once in CI, not reproduced).
+    await until("the ended child to be gone", () => !alive(pid));
     m.check(); // stopped: no more children
     expect(m.started).toBe(1);
     expect(statSync(p.project.paths.readCopy).mode & 0o222).toBe(0);

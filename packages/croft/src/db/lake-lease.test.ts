@@ -12,7 +12,7 @@ import { lakeRigReady, type LakeRig, READER_LOGIN, rigConnection, type RigLake, 
 import { findPgDump } from "./lake-backup.ts";
 import { lakeConnection } from "./lake.ts";
 import { LEASE_TIMES } from "./lake-lease.ts";
-import { forgetLostLeases } from "./lease-lost.ts";
+import { forgetLostLeases, writtenSoFar } from "./lease-lost.ts";
 import { closeAllWarehouses, type DuckWarehouse, openWarehouse } from "./warehouse.ts";
 import { testDir } from "../core/temp-testkit.ts";
 import { ProjectEnv } from "../project/env.ts";
@@ -548,14 +548,14 @@ describe("the fence at the commit", () => {
   interface Writer { w: DuckWarehouse; stateDir: string }
 
   /** A writing warehouse on the lake whose lease renews only after `renewMs`: it does not notice by itself. */
-  function writer(lake: RigLake, o: { beforeLakeCommit?: (a: { attempt: number; tag: string }) => void | Promise<void> } = {}): Writer {
+  function writer(lake: RigLake, o: { beforeLakeCommit?: (a: { attempt: number; tag: string }) => void | Promise<void> } = {}, port?: number): Writer {
     const root = testDir("fence");
     made.push(root);
     const stateDir = join(root, ".croft");
     mkdirSync(stateDir, { recursive: true });
     const password = encodeURIComponent(WRITER_LOGIN.password);
     const connection = {
-      ...rigConnection(rig, lake, { stateDir, extensionDir: ready.dir }),
+      ...rigConnection(rig, lake, { stateDir, extensionDir: ready.dir, ...(port ? { override: { port } } : {}) }),
       lease: () => ({
         stateDir, label: "the lake", writer: WRITER_LOGIN.user, readers: [READER_LOGIN.user], times: { ...LEASE_TIMES, pollMs: 100 },
         client: { urls: [`postgres://${WRITER_LOGIN.user}:${password}@127.0.0.1:${rig.pg.port}/${lake.db}?sslmode=disable`] },
@@ -628,6 +628,67 @@ describe("the fence at the commit", () => {
     expect(await values(b.w)).toEqual([]);
     await held!.release();
     await other!.release();
+  }, 120_000);
+
+  /** The writer's catalog through a proxy, and a write of one row into a table it has made. */
+  async function cutting(beforeLakeCommit: (a: { attempt: number }) => void | Promise<void>) {
+    const lake = await rig.lake();
+    const proxy = delayProxy(rig.pg.port);
+    let armed = false;
+    const a = writer(lake, { beforeLakeCommit: async (at) => { if (armed) await beforeLakeCommit(at); } }, proxy.port);
+    const lease = (await a.w.holdLease({ what: "a run by hand" }))!;
+    await a.w.write("make", (tx) => tx.exec("CREATE TABLE t (a INTEGER)"), { runId: "r_a" });
+    forgetLostLeases();
+    armed = true;
+    const load = (o: { loadsAgain?: boolean } = {}) => a.w.write("load", (tx) => tx.exec("INSERT INTO t VALUES (1)"), { runId: "r_a", asset: "t", ...o });
+    /** What the command's later errors are told it wrote. */
+    const told = () => writtenSoFar(a.stateDir);
+    const close = async () => {
+      armed = false;
+      await lease.release();
+      proxy.stop();
+      forgetLostLeases();
+    };
+    return { lake, proxy, lease, load, told, close, values: () => values(writer(lake).w) };
+  }
+
+  // The catalog can be at a commit long after its connection is gone: "not found" is not "did not land".
+  maybe("a commit croft did not find stays unknown: it lands after croft looked and tried again", async () => {
+    let held: { release(): void } | null = null;
+    const c = await cutting(async ({ attempt }) => {
+      if (attempt === 0) {
+        held = c.proxy.hold("COMMIT");
+        return;
+      }
+      const before = await snapshots(c.lake);
+      held!.release();
+      await until(async () => (await snapshots(c.lake)) > before, 30_000);
+      throw new Error("the second try failed");
+    });
+    await expect(c.load()).rejects.toThrow("the second try failed");
+    expect(await c.values()).toEqual([1]);
+    expect(c.told()).toEqual({ written: "unknown", writes: ["load"] });
+    await c.close();
+  }, 120_000);
+
+  maybe("a commit cut once, and made by the next try, is written", async () => {
+    const c = await cutting(({ attempt }) => { if (attempt === 0) c.proxy.cut("COMMIT"); });
+    await c.load({ loadsAgain: true });
+    expect(await c.values()).toEqual([1]);
+    expect(c.told()).toEqual({ written: "yes", writes: ["load"], loadsAgain: ["t"] });
+    await c.close();
+  }, 120_000);
+
+  maybe("every try's commit cut: it may have been written, and only a second load that cannot double is retried", async () => {
+    for (const loadsAgain of [false, true]) {
+      const c = await cutting(() => c.proxy.cut("COMMIT"));
+      const err = (await c.load({ loadsAgain }).catch((e: unknown) => e)) as { problem: Record<string, any> };
+      expect(err.problem).toMatchObject({ code: "LAKE_CONNECTION_LOST", retryable: !loadsAgain, details: { written: "unknown", writes: ["load"] } });
+      expect(err.problem.message).toStartWith("may have been written (load): look with croft status before running again.");
+      expect(err.problem.hint).not.toContain("nothing partial was written");
+      expect((err.problem.hint as string).includes("the next run of t loads its rows again"), err.problem.hint).toBe(loadsAgain as any);
+      await c.close();
+    }
   }, 120_000);
 
   maybe("a holder takes the lake with a commit of its own only after one that did not give the lease up", async () => {

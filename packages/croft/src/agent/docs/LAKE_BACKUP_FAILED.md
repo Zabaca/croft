@@ -10,9 +10,10 @@ The usual causes, and what the hint says for them:
   version or newer, and name that pg_dump in CROFT_PG_DUMP.
 - The read-only login cannot read every table of the catalog ("permission denied"). croft newer than 0.7.0 gives it
   the writer's catalog tables before the dump, and again if a run made one meanwhile, so a table of the lake's that is
-  still refused (`retryable: true`) is likely one another login owns: run croft backup again, and if it is refused
-  again, ask whoever runs the Postgres for the grant the hint names. A table that is not the lake's is refused too
-  (pg_dump dumps the whole database: give the lake one of its own). croft 0.7.0 needs the grants of croft docs lake.
+  still refused (`retryable: true`) is one a run made after the last of those, or one another login owns: run croft
+  backup again when no run is going, and if it is refused again, ask whoever runs the Postgres for the grant the hint
+  names. A table that is not the lake's is refused too (pg_dump dumps the whole database: give the lake one of its
+  own). croft 0.7.0 needs the grants of croft docs lake.
 - The store refused the read-only key, or could not be reached (the message names the HTTP status and the store's
   error code, or says that the connection failed): the key must list and read the lake's folder.
 - The store answered with a redirect, which croft does not follow: lake.bucket.endpoint or lake.bucket.region is not
