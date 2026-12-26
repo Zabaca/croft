@@ -108,9 +108,12 @@ croft docs lake: a writer and a read-only login, a writer and a read-only key). 
 Two things a restored lake does that the old one did not:
 - For up to 2 minutes it can refuse a maintenance pass ("a backup of the lake is copying its bucket"): the backup's own
   mark is in the dump. It runs out by itself.
-- It waits 7 days again before it removes anything by the 30 days, since the wait it holds was of the old folder:
-  croft status says what will go and from when (croft docs TRASH_RETENTION_CHANGE). In a backup more than 30 days old
-  that can be every undo copy, so restore what is wanted from the trash within those days.
+- It waits 7 days again before it removes anything by the 30 days, since the wait it holds was of the old folder. The
+  wait starts at its first maintenance pass (croft maintain, or the one a run makes), and from then croft status says
+  what will go and from when (croft docs TRASH_RETENTION_CHANGE). In a backup more than 30 days old that can be every
+  undo copy, so restore what is wanted from the trash within those days. The folder is recorded without the store's
+  address: a backup put back under the same bucket and folder names at another store gets no new wait, so restore into a
+  folder of another name.
 
 A backup test does exactly these steps into a fresh catalog and bucket and compares every table and every bookkeeping
 row.
