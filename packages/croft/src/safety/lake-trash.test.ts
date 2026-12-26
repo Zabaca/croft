@@ -222,9 +222,17 @@ describe("the trash of a lake", () => {
 
   maybe("a confirmed shrink and a rebuild keep the table they replaced, and a restore keeps the one it replaces [slow]", async () => {
     const big = (n: number) => `id,v\n${Array.from({ length: n }, (_, i) => `${i},${i}`).join("\n")}\n`;
+    const labels = (v: string) => `import { transform } from "@zabaca/croft";
+export default transform({
+  inputs: ["orders"], key: "id", incremental: true,
+  async *rows({ newRows }) {
+    for await (const o of newRows<{ id: number }>("orders")) yield { id: o.id, label: "${v}" };
+  },
+});
+`;
     const l = await lakeProject("postgres", {
-      extensionDir: ready.dir, rig, lake: await rig.lake(), build: ["orders", "big"],
-      files: { "files/big.csv": big(100), "assets/big.ts": `import { ingest } from "@zabaca/croft";\nexport default ingest({ file: "files/big.csv", key: "id" });\n` },
+      extensionDir: ready.dir, rig, lake: await rig.lake(), build: ["orders", "big", "labels"],
+      files: { "files/big.csv": big(100), "assets/big.ts": `import { ingest } from "@zabaca/croft";\nexport default ingest({ file: "files/big.csv", key: "id" });\n`, "assets/labels.ts": labels("v1") },
     });
     writeFileSync(join(l.p.root, "files/big.csv"), big(3));
     await agreed(l, ["run", "big", "--allow-shrink", "--foreground"]);
@@ -237,6 +245,13 @@ describe("the trash of a lake", () => {
     const listed = (await exec(l, ["restore"])).json.data.versions as { asset: string; rows: number }[];
     // The shrink kept the 100, the restore the 3 it replaced, the rebuild the 100 it started over from.
     expect(listed.map((v) => `${v.asset} ${v.rows}`).sort()).toEqual(["big 100", "big 100", "big 3"]);
+    // A TypeScript transform's rebuild goes another way (nothing is fetched first): its table is kept too, and comes back.
+    writeFileSync(join(l.p.root, "assets/labels.ts"), labels("v2"));
+    await agreed(l, ["run", "labels", "--rebuild", "--foreground"]);
+    expect(await rows(l, "SELECT DISTINCT label FROM main.labels")).toEqual(["v2"]);
+    expect((await exec(l, ["restore"])).json.data.versions).toContainEqual(expect.objectContaining({ asset: "labels", rows: 20 }));
+    await agreed(l, ["restore", "labels"]);
+    expect(await rows(l, "SELECT DISTINCT label FROM main.labels")).toEqual(["v1"]);
     expect(localFiles(l)).toEqual([]);
   }, 240_000);
 

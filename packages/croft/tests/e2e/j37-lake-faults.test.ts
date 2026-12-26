@@ -142,7 +142,7 @@ for (const kind of TESTED_KINDS) {
       expect(killedRestore.code).not.toBe(0);
       const ask2 = await run(p, ["restore", "orders"]);
       expect((await run(p, ["confirm", ask2.json.confirmation.token])).code).toBe(0);
-      expect(await view(p)).toMatchObject({ rows: 4, recorded: 4 });
+      expect(await view(p)).toMatchObject({ rows: 4, recorded: 4, cursor: at(4) });
       expect(await versions(p)).toBe(1); // the one delete that happened
     }, 300_000);
 

@@ -101,6 +101,11 @@ for (const kind of TESTED_KINDS) {
     }, 120_000);
 
     test("c. delete, then restore, round-trips the table exactly from the trash (acceptance 9) [slow]", async () => {
+      // Rows deleted mark the table replaced, so what reads it is stale; then they go back.
+      await confirmed(p, ["delete", "example_sales", "--where", "region = 'West'"]);
+      const reader = (await run(p, ["status"])).json.data.assets.find((a: { asset: string }) => a.asset === "region_summary");
+      expect(reader).toMatchObject({ stale: true, staleReasons: ["input_replaced"] });
+      await confirmed(p, ["restore", "example_sales"]);
       const before = (await run(p, ["query", "select * from example_sales order by order_id", "--limit", "1000"])).json.data.rows;
       await confirmed(p, ["delete", "example_sales"]);
       const gone = await run(p, ["query", "select count(*) from example_sales"]);
