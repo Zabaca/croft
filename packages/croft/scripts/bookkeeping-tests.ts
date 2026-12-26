@@ -2,7 +2,7 @@
 // suite on the log in the full set (DESIGN.md D226) and nothing of it on a pull request; this is for running it by hand on a change to the
 // bookkeeping: `CROFT_BOOKKEEPING=log bun test --timeout 60000 $(bun scripts/bookkeeping-tests.ts)`. Nothing lists them by hand: a
 // test file is chosen when its own text names the bookkeeping, so a new test that reads or writes the state tables is in the run the day it
-// is written. Two kinds are not chosen, because the switch changes nothing for them: the end-to-end journeys (a pull request already runs
+// is written. Two kinds are not chosen, because the switch changes nothing for them: the end-to-end journeys (the full set runs
 // them on a log, in a lake, in the lake jobs) and the files named `lake-*` (a lake's bookkeeping is always a log).
 //
 //   bun scripts/bookkeeping-tests.ts            the paths, relative to packages/croft and starting with ./, sorted

@@ -17,7 +17,8 @@ on:
   # The full set, always.
   workflow_dispatch:
 concurrency:
-  group: ci-${{ github.event_name }}-${{ github.ref }}
+  # A run by hand is in a group of its own: a release may be waiting for it, and a second one must not cancel it.
+  group: ci-${{ github.event_name }}-${{ github.ref }}${{ github.event_name == 'workflow_dispatch' && format('-{0}', github.run_id) || '' }}
   cancel-in-progress: true
 # At most 8 machines at a time for one run (DESIGN.md D223): GitHub gives the whole organization 20 at once, over all its repositories, and
 # everyone else's short jobs wait behind croft's. `max-parallel` and `needs` make the lines:
@@ -63,9 +64,10 @@ jobs:
           croft=true full=false platforms=false changed=""
           if [ "$EVENT" = schedule ] || [ "$EVENT" = workflow_dispatch ]; then full=true platforms=true; fi
           if [ "$EVENT" = schedule ]; then
-            # A daily or manual run that passed at this commit was full, or said that an earlier one was. No answer: run.
+            # A daily or manual run that passed at this commit was full, or said that an earlier one was. No answer: run. An error's text is on
+            # stdout too, so what gh printed counts only when it succeeded.
             passed=$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/ci.yml/runs?head_sha=$GITHUB_SHA&status=success&per_page=100" \
-              --jq '[.workflow_runs[] | select(.event == "schedule" or .event == "workflow_dispatch")] | length' || echo 0)
+              --jq '[.workflow_runs[] | select(.event == "schedule" or .event == "workflow_dispatch")] | length') || passed=0
             if [ "$passed" != 0 ]; then croft=false full=false platforms=false; echo "a full run has passed on this commit"; fi
           fi
           base=""
@@ -635,6 +637,8 @@ jobs:
   # (scripts/release-gate.ts).
   complete:
     name: all of CI
+    permissions:
+      issues: write
     needs: [changes, test, smoke, test-bun, test-log, test-lake-local, test-lake-postgres, test-two-machines, alpine, windows, site]
     if: ${{ always() }}
     runs-on: ubuntu-24.04
@@ -654,3 +658,15 @@ jobs:
                   or (($full | not) and (.key | IN("test-bun", "test-log", "test-lake-local", "test-lake-postgres", "test-two-machines")))
                   or (($platforms | not) and (.key | IN("alpine", "windows")))) | not)))
             | if length == 0 then true else (map("\(.key): \(.value.result)") | join(", ") | halt_error(1)) end' <<<"$NEEDS"
+      # Nobody watches the daily run, and it alone runs the slow tests, so a red one says so in an issue: one, however many days it is red.
+      # A step and not a job: a job skipped on a green day would make the release gate refuse the run.
+      - name: say that the daily run is red
+        if: failure() && github.event_name == 'schedule'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TITLE: The daily full test run is red
+          BODY: "${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }} failed on ${{ github.sha }}."
+        run: |
+          open=$(gh issue list --state open --limit 200 --json number,title --jq 'map(select(.title == env.TITLE)) | .[0].number // empty')
+          if [ -n "$open" ]; then gh issue comment "$open" --body "$BODY"; else gh issue create --title "$TITLE" --body "$BODY"; fi

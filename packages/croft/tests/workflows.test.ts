@@ -115,6 +115,7 @@ describe("which workflows can publish", () => {
     expect(doc.on.schedule, "a daily run").toHaveLength(1);
     expect(doc.on.schedule[0].cron).toMatch(/^\d+ \d+ \* \* \*$/);
     expect(doc.concurrency.group, "a push to main and the daily run share main's ref and must not cancel each other").toContain("github.event_name");
+    expect(doc.concurrency.group, "a second run by hand must not cancel one a release waits for").toContain("github.event_name == 'workflow_dispatch' && format('-{0}', github.run_id)");
     expect(Object.keys(doc.jobs).filter((n) => !inRun(doc.jobs[n], "platforms"))).toEqual(FULL_ONLY);
     // No macOS job (DESIGN.md D190): GitHub's hosted Mac runners were dropping jobs unstarted.
     for (const [name, j] of Object.entries<any>(doc.jobs)) expect(JSON.stringify([j["runs-on"], j.strategy?.matrix]), name).not.toMatch(/macos/i);
@@ -279,6 +280,23 @@ describe("which workflows can publish", () => {
     expect(passes("quick", { croft: null, jobs: { changes: "failure", test: "skipped" } }), "the change detector failed").toBe(false);
   });
 
+  test("a red daily run says so in an issue: a step of the last job, since the gate refuses a run with a skipped job (D226)", () => {
+    const { complete } = load("ci.yml").doc.jobs;
+    const step = complete.steps.at(-1);
+    expect(step.if).toBe("failure() && github.event_name == 'schedule'");
+    expect(complete.permissions).toEqual({ issues: "write" });
+    const root = realpathSync(testDir("ci-red-day"));
+    const said = (open: string) => {
+      writeFileSync(join(root, "gh"), `#!/bin/sh\n[ "$2" = list ] && { echo "${open}"; exit 0; }\necho "$2 $3" >> "$SAID"\n`, { mode: 0o755 });
+      const file = join(root, `said-${open}`);
+      const r = Bun.spawnSync(["bash", "-e", "-c", step.run], { env: { PATH: `${root}:${process.env.PATH}`, SAID: file, TITLE: "t", BODY: "b" } });
+      expect(r.exitCode, r.stderr.toString()).toBe(0);
+      return readFileSync(file, "utf8").trim();
+    };
+    expect(said(""), "none open").toBe("create --title");
+    expect(said("7"), "one open already").toBe("comment 7");
+  });
+
   // The script of `what changed`, run on a repository of two commits.
   test("`what changed` says which set a run is, whether the platforms' smokes are worth it, and which test files a pull request changed (D226)", () => {
     const step = load("ci.yml").doc.jobs.changes.steps.find((st: any) => st.id === "diff");
@@ -306,7 +324,7 @@ describe("which workflows can publish", () => {
         const head = commit(files);
         const bin = join(root, ".bin");
         mkdirSync(bin, { recursive: true });
-        writeFileSync(join(bin, "gh"), `#!/bin/sh\n[ "${passed}" = down ] && exit 1\necho ${passed}\n`, { mode: 0o755 });
+        writeFileSync(join(bin, "gh"), `#!/bin/sh\n[ "${passed}" = down ] && { echo '{"message":"Bad credentials","status":"401"}'; exit 1; }\necho ${passed}\n`, { mode: 0o755 });
         const out = join(root, ".out");
         writeFileSync(out, "");
         const r = Bun.spawnSync(["bash", "-e", "-c", step.run], { cwd: root, env: {
