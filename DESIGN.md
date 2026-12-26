@@ -4697,6 +4697,13 @@ The flush of rows deleted from a file is recorded by DuckLake as a delete from t
 - Not done: a table whose file is lost cannot be rebuilt or dropped without it (`run`, `run --rebuild`, `delete` and `restore` read it, and fail with `LAKE_FILE_MISSING`); after 0.7.0.
 - Reason: everything else unprotected for a month is worse than one table with a hole in it that says so.
 
+**D221. croft gives the lake's reader login what it lacks to read the catalog. (new, 2026-12-25; refines D215)**
+- Problem: a reader granted SELECT by hand, with no default privileges, could not read what a writer made later: `croft backup` failed after the upgrade to 0.7.0 and after a delete, and reads failed as LAKE_CONNECTION_LOST though Postgres had said permission denied.
+- Options: say it in the setup and print statements for whoever runs the Postgres (0.7.0); croft grants with the writer's login, which owns the tables.
+- Choice: the lease's keeper, as it takes a lease (a backup's row too), asks in one statement what the lake block's reader lacks and grants only that: SELECT on `croft_lease` and on the `ducklake_` tables the writer owns, and default privileges in `public`. A refused grant (no such role, a table of another login) fails no command. A permission the catalog refuses is LAKE_ATTACH_FAILED with `details.denied`, the login and the statement, never a lost connection. The lease's error for a writer that may not create in `public` is then its one `GRANT CREATE`.
+- Costs: no round trip more where nothing is lacking (the question replaced the one about the lease's table). A SELECT revoked from the reader by hand comes back at the next write: a reader is shut out by its login. The default privileges cover every table the writer makes in `public`, so the database is croft's own, as the setup has it.
+- Not done: any other login (an analyst's), a table another login owns, USAGE on the schema, CONNECT on the database.
+
 ## Open questions for the user
 
 Decided on 2026-09-22:

@@ -8,8 +8,9 @@ partial backup is left, and nothing in the lake was changed.
 The usual causes, and what the hint says for them:
 - pg_dump is older than the catalog's server ("server version mismatch"): install the client tools of the server's
   version or newer, and name that pg_dump in CROFT_PG_DUMP.
-- The read-only login cannot read every table of the catalog ("permission denied"): the setup in croft docs lake grants
-  it SELECT on all tables, now and later; ask whoever runs the Postgres.
+- The read-only login cannot read every table of the catalog ("permission denied"). croft newer than 0.7.0 gives it
+  the writer's catalog tables before the dump, so what is left is likely a table another login owns; croft 0.7.0 needs
+  the grants of croft docs lake. Ask whoever runs the Postgres.
 - The store refused the read-only key, or could not be reached (the message names the HTTP status and the store's
   error code, or says that the connection failed): the key must list and read the lake's folder.
 - The store answered with a redirect, which croft does not follow: lake.bucket.endpoint or lake.bucket.region is not

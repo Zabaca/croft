@@ -25,7 +25,7 @@ export interface KeeperStart extends CatalogClient {
   statementMs: number;
   ttlMs: number;
   renewMs: number;
-  /** Logins that only read the catalog: they need SELECT on the table, or pg_dump (croft backup) refuses the database. */
+  /** Logins that only read the catalog: what they lack to read it, the writer grants as it takes the lease (D221). */
   readers: string[];
   /** Once the lease is lost, kill the croft that started this if it still runs after this long (db/lease-lost.ts). */
   killParentAfterMs?: number;
@@ -80,6 +80,18 @@ export const LEASE_UPGRADE = `ALTER TABLE ${LEASE_TABLE} ADD COLUMN IF NOT EXIST
 
 /** The database's time, asked along with what takes the lease, so that nothing asks the catalog for it on its own. */
 const NOW_MS = "(extract(epoch FROM clock_timestamp()) * 1000)::bigint::text AS now";
+
+/** What the reader login `$1` lacks of what reading the lake takes, of the things the writer may give: SELECT on the
+ *  lease's table and on DuckLake's tables the writer owns, and default privileges for the tables it makes from now on
+ *  (its own, in public or everywhere, to the login, to a role it takes its rights from or to everyone). */
+const WRITER_OID = "(SELECT oid FROM pg_roles WHERE rolname = current_user)";
+const READER_LACKS = `SELECT has_table_privilege($1, '${LEASE_TABLE}', 'SELECT')::text AS lease,
+  EXISTS (SELECT 1 FROM pg_default_acl d, aclexplode(d.defaclacl) a
+    WHERE d.defaclrole = ${WRITER_OID} AND d.defaclobjtype = 'r' AND d.defaclnamespace IN (0, 'public'::regnamespace)
+      AND a.privilege_type = 'SELECT' AND CASE WHEN a.grantee = 0 THEN true ELSE pg_has_role($1, a.grantee, 'USAGE') END)::text AS later,
+  (SELECT string_agg('public.' || quote_ident(relname), ', ') FROM pg_class
+    WHERE relnamespace = 'public'::regnamespace AND relkind = 'r' AND starts_with(relname, 'ducklake_')
+      AND relowner = ${WRITER_OID} AND NOT has_table_privilege($1, oid, 'SELECT')) AS unread`;
 
 const EXPIRES = (param: number) => `clock_timestamp() + $${param}::float8 * interval '1 millisecond'`;
 
@@ -169,14 +181,28 @@ class Keeper {
         if (!["23505", "42P07", "42710"].includes(sqlState(e))) throw e;
       }
     }
-    for (const reader of this.start.readers) {
-      try {
-        const [may] = await this.query(`SELECT has_table_privilege($1, '${LEASE_TABLE}', 'SELECT')::text AS may`, [reader]);
-        if (may?.may !== "true") await this.query(`GRANT SELECT ON ${LEASE_TABLE} TO "${reader.replaceAll('"', '""')}"`);
-      } catch (e) {
-        // No such role, or a table another login owns: croft backup says so when it cannot dump.
-        if ((e as { code?: unknown } | null)?.code !== "ERR_POSTGRES_SERVER_ERROR") throw e;
-      }
+    for (const reader of this.start.readers) await this.letRead(reader);
+  }
+
+  /** Give a reader login what it lacks to read the lake: without it, pg_dump (croft backup) and the reader's own
+   *  commands are refused the tables a writer makes, where no one set default privileges. One question when nothing is
+   *  lacking. A login that is not there, or a table another login owns, fails no command: who reads says it. */
+  private async letRead(reader: string): Promise<void> {
+    const to = `"${reader.replaceAll('"', '""')}"`;
+    const [lacks] = await this.ifAllowed(READER_LACKS, [reader]);
+    if (!lacks) return;
+    if (lacks.lease !== "true") await this.ifAllowed(`GRANT SELECT ON ${LEASE_TABLE} TO ${to}`);
+    if (lacks.later !== "true") await this.ifAllowed(`ALTER DEFAULT PRIVILEGES IN SCHEMA public GRANT SELECT ON TABLES TO ${to}`);
+    if (lacks.unread) await this.ifAllowed(`GRANT SELECT ON ${lacks.unread} TO ${to}`);
+  }
+
+  /** A statement whose refusal by the server is no failure: it then has no rows. */
+  private async ifAllowed(text: string, params: unknown[] = []): Promise<Record<string, string | null>[]> {
+    try {
+      return await this.query(text, params);
+    } catch (e) {
+      if ((e as { code?: unknown } | null)?.code !== "ERR_POSTGRES_SERVER_ERROR") throw e;
+      return [];
     }
   }
 

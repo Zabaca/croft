@@ -233,21 +233,22 @@ globalThis.Date = class extends Real { constructor(...a: any[]) { if (a.length) 
   }
 
   for (const defaults of [true, false]) {
-    maybe(`a writer that may not create in public, a lake of 0.6 and a reader ${defaults ? "with" : "without"} default privileges: the statements it is told are all it takes`, async () => {
+    maybe(`a writer that may not create in public, a lake of 0.6 and a reader ${defaults ? "with" : "without"} default privileges: the statement it is told is all it takes`, async () => {
       const lake = await rig.lake();
       api.feed("gauge", { total: 2 });
       const a = machine(lake, "a", ["gauge"]);
       expect((await run(a).done).code).toBe(0);
       await asLeftBy06(lake, "a");
       if (!defaults) await rig.pg.sql(`ALTER DEFAULT PRIVILEGES FOR ROLE "${WRITER_LOGIN.user}" IN SCHEMA public REVOKE SELECT ON TABLES FROM "${READER_LOGIN.user}"`, lake.db);
-      // In a database that is someone else's.
-      await rig.pg.sql(`ALTER DATABASE ${lake.db} OWNER TO postgres`);
+      // In a database that is someone else's, who is no superuser.
+      await rig.pg.sql("DO $$ BEGIN IF NOT EXISTS (SELECT FROM pg_roles WHERE rolname = 'owner_of_it') THEN CREATE ROLE owner_of_it; END IF; END $$");
+      await rig.pg.sql(`ALTER DATABASE ${lake.db} OWNER TO owner_of_it`);
       await rig.pg.sql(`REVOKE CREATE ON SCHEMA public FROM PUBLIC, pg_database_owner, "${WRITER_LOGIN.user}"`, lake.db);
       const refused = await run(a).done;
       expect(refused.code, refused.stdout).not.toBe(0);
       const statement = /run, once: (.*) \(croft docs lake\)$/.exec(refused.json!.problems[0].hint as string)?.[1];
-      expect(statement, refused.stdout).toStartWith(`GRANT CREATE ON SCHEMA public TO "${WRITER_LOGIN.user}";`);
-      await rig.pg.sql(statement!, lake.db);
+      expect(statement, refused.stdout).toBe(`GRANT CREATE ON SCHEMA public TO "${WRITER_LOGIN.user}";`);
+      await rig.pg.sql(`SET ROLE owner_of_it; ${statement}`, lake.db);
       const again = await run(a).done;
       expect(again.code, again.stdout).toBe(0);
       expect(codes(again)).not.toContain("LAKE_HISTORY_UNSENT");
@@ -267,6 +268,81 @@ globalThis.Date = class extends Real { constructor(...a: any[]) { if (a.length) 
       expect(backup.code, backup.stdout).toBe(0);
     }, 180_000);
   }
+
+  /** The reader's login as a setup by hand can leave it: no default privileges, and SELECT only where `keeps` says. */
+  async function leftUnread(lake: RigLake, keeps: string): Promise<void> {
+    await rig.pg.sql(`ALTER DEFAULT PRIVILEGES FOR ROLE "${WRITER_LOGIN.user}" IN SCHEMA public REVOKE SELECT ON TABLES FROM "${READER_LOGIN.user}"`, lake.db);
+    const lacking = await rig.pg.sql(`SELECT string_agg(format('public.%I', relname), ', ') FROM pg_class WHERE relnamespace = 'public'::regnamespace AND relkind = 'r' AND NOT (${keeps})`, lake.db);
+    await rig.pg.sql(`REVOKE SELECT ON ${lacking} FROM "${READER_LOGIN.user}"`, lake.db);
+  }
+  const unread = (lake: RigLake) => rig.pg.sql(`SELECT string_agg(relname, ', ' ORDER BY relname) FROM pg_class WHERE relnamespace = 'public'::regnamespace AND relkind = 'r' AND NOT has_table_privilege('${READER_LOGIN.user}', oid, 'SELECT')`, lake.db);
+
+  maybe("a reader that lacks SELECT is given it by the next writing command, croft backup included, with default privileges for later (D221)", async () => {
+    const lake = await rig.lake();
+    api.feed("tide", { total: 2 });
+    const a = machine(lake, "a", ["tide"]);
+    expect((await run(a).done).code).toBe(0);
+    // As after an upgrade to 0.7.0: it reads what was there at setup, and none of what was made since.
+    await leftUnread(lake, "relname NOT LIKE 'ducklake_inlined%' AND relname <> 'croft_lease'");
+    expect(await unread(lake)).toContain("ducklake_inlined_data");
+    const backup = await croft(a, "backup");
+    expect(backup.code, backup.stdout).toBe(0);
+    expect(await unread(lake)).toBe("");
+    // And what is made from now on, by an asset the lake has not had.
+    api.feed("neap", { total: 2 });
+    cpSync(join(machine(lake, "b", ["neap"]).root, "assets/neap.ts"), join(a.root, "assets/neap.ts"));
+    expect((await run(a).done).code).toBe(0);
+    expect(await unread(lake)).toBe("");
+    expect(await rig.pg.sql("SELECT count(*) FROM pg_default_acl", lake.db)).toBe("1");
+
+    // A table another login owns cannot be given, and a reader that is no role is none: no run fails for either.
+    await rig.pg.sql("CREATE TABLE public.ducklake_not_the_writers (x int)", lake.db);
+    expect((await run(a).done).code).toBe(0);
+    const dump = await croft(a, "backup");
+    expect(dump.code, dump.stdout).toBe(1);
+    expect(dump.json!.problems[0]).toMatchObject({ code: "LAKE_BACKUP_FAILED", retryable: false });
+    expect(dump.json!.problems[0].hint).toContain(`the read-only login ${READER_LOGIN.user} may not read the table ducklake_not_the_writers.`);
+    expect(dump.json!.problems[0].hint).toContain(`GRANT SELECT ON ALL TABLES IN SCHEMA public TO "${READER_LOGIN.user}";`);
+    const config = JSON.parse(readFileSync(join(a.root, "croft.json"), "utf8"));
+    config.lake.catalog.reader.user = "nobody_by_this_name";
+    writeFileSync(join(a.root, "croft.json"), JSON.stringify(config));
+    const still = await run(a).done;
+    expect(still.code, still.stdout).toBe(0);
+  }, 180_000);
+
+  maybe("a catalog that refuses a login is said as that, with the login, the table and the fix, not as a lost connection", async () => {
+    const lake = await rig.lake();
+    api.feed("surge", { total: 2 });
+    const a = machine(lake, "a", ["surge"]);
+    expect((await run(a).done).code).toBe(0);
+    const refusal = (denied: string, login: string) => ({ code: "LAKE_ATTACH_FAILED", retryable: false, details: { refused: true, login, denied } });
+
+    // Refused while the lake is read (a table that is asked for after the attach), and at the attach.
+    for (const [keeps, denied] of [["relname <> 'ducklake_table_stats'", "table ducklake_table_stats"], ["false", "table ducklake_metadata"]] as const) {
+      await leftUnread(lake, keeps);
+      const read = await croft(a, "query", "select count(*) from surge");
+      expect(read.code, read.stdout).toBe(2);
+      expect(read.json!.problems[0]).toMatchObject(refusal(denied, READER_LOGIN.user));
+      expect(read.json!.problems[0].message).toContain(`refused the login ${READER_LOGIN.user} the ${denied}: permission denied`);
+      expect(read.json!.problems[0].hint).toContain(`GRANT SELECT ON ALL TABLES IN SCHEMA public TO "${READER_LOGIN.user}";`);
+      expect(codes(read)).not.toContain("LAKE_CONNECTION_LOST");
+    }
+    // The writing machine's next run gives it back.
+    expect((await run(a).done).code).toBe(0);
+    expect((await croft(a, "query", "select count(*) from surge")).code).toBe(0);
+
+    // And a write that is refused: a writer that may no longer create, at the asset the lake has no table for.
+    await rig.pg.sql(`ALTER DATABASE ${lake.db} OWNER TO postgres`);
+    await rig.pg.sql(`REVOKE CREATE ON SCHEMA public FROM PUBLIC, pg_database_owner, "${WRITER_LOGIN.user}"`, lake.db);
+    api.feed("ripple", { total: 2 });
+    cpSync(join(machine(lake, "b", ["ripple"]).root, "assets/ripple.ts"), join(a.root, "assets/ripple.ts"));
+    const wrote = await run(a).done;
+    expect(wrote.code, wrote.stdout).not.toBe(0);
+    const problem = wrote.json!.problems.find((p: { code: string }) => p.code === "LAKE_ATTACH_FAILED");
+    expect(problem, wrote.stdout).toMatchObject(refusal("schema public", WRITER_LOGIN.user));
+    expect(problem!.hint).toContain(`GRANT CREATE ON SCHEMA public TO "${WRITER_LOGIN.user}";`);
+    expect(codes(wrote)).not.toContain("LAKE_CONNECTION_LOST");
+  }, 180_000);
 
   maybe("a lease table made before it listed dead holders gets the column, and one croft may not change is said with the statement", async () => {
     const lake = await rig.lake();

@@ -4,7 +4,7 @@
 // hook removes the temp folders the file made (src/core/temp-testkit.ts).
 import { afterAll } from "bun:test";
 import { relative } from "node:path";
-import { removeTestDirs } from "../src/core/temp-testkit.ts";
+import { noteLeft, removeTestDirs } from "../src/core/temp-testkit.ts";
 import { assertNoLeaks, PACKAGE_ROOT, pidsNow } from "./leak-guard.ts";
 
 const hex = new URL(import.meta.url).searchParams.get("f");
@@ -19,5 +19,6 @@ afterAll(async () => {
     await assertNoLeaks(file, before);
   } finally {
     removeTestDirs();
+    noteLeft(file);
   }
 });
