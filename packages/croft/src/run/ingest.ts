@@ -687,7 +687,7 @@ export async function runIngest(i: IngestInput): Promise<IngestOutcome> {
     } finally {
       runs.clearLockHolder();
     }
-  }, { runId, asset, signal }).then((out) => {
+  }, { runId, asset, signal, loadsAgain: step.write === "append" && step.incremental.kind === "none" }).then((out) => {
     // The old table went with this commit: from now on the step (and a retry) goes on from what it saved.
     if (swap) {
       swap = false;

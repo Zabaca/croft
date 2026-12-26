@@ -748,7 +748,7 @@ async function commitChunk(i: StepInput, c: CommitInput): Promise<{ res: WriteRe
       } finally {
         runs.clearLockHolder();
       }
-    }, { runId, asset, signal });
+    }, { runId, asset, signal, loadsAgain: step.write === "append" && step.incremental.kind === "none" });
     fault("after_commit_before_sqlite", i.fault);
     putCatalog(runs, out.catalog, i.preview ? "preview" : "run");
     return out;

@@ -152,9 +152,12 @@ export async function notifyScheduledFailure(root: string, failure: ScheduledFai
     const project = basename(failure.project || root) || basename(root);
     const scheduled = !unattended && failure.scheduled !== false;
 
+    const again = redact.data(loadsAgainWords(failure));
+    // First: a desktop notification shows little of a long body.
+    const led = (m: { title: string; body: string }) => (again ? { title: m.title, body: `${again} ${m.body}` } : m);
     if (notify.desktop && scheduled) {
       try {
-        showDesktop(desktopMessage(project, failure.failed, redact, failure.runId ?? "", { scheduled }), dry, o, processEnv, out);
+        showDesktop(led(desktopMessage(project, failure.failed, redact, failure.runId ?? "", { scheduled })), dry, o, processEnv, out);
       } catch (e) {
         out.log(`desktop: ${errorText(e)}`);
       }
@@ -169,8 +172,8 @@ export async function notifyScheduledFailure(root: string, failure: ScheduledFai
       return { status: "failed", why: target.why };
     }
     const summary = failure.summary ?? (failure.runId === null ? null : storedSummary(stateDir, failure.runId)) ?? builtSummary(failure);
-    const message = unattended ? unattendedMessage(project, failure, summary, redact)
-      : desktopMessage(project, failure.failed, redact, failure.runId ?? "", { scheduled });
+    const message = led(unattended ? unattendedMessage(project, failure, summary, redact)
+      : desktopMessage(project, failure.failed, redact, failure.runId ?? "", { scheduled }));
     const text = unattended ? `${message.title}: ${message.body}` : `${message.title} \u2014 ${message.body}`;
     const body = notify.webhookFormat === "text"
       ? { body: redact.text(`${message.title}\n${message.body}`), contentType: "text/plain; charset=utf-8" }
@@ -334,7 +337,18 @@ function unattendedMessage(project: string, f: ScheduledFailure, summary: Pick<R
   const first = summary.problems.find((p) => p.severity === "error") ?? summary.problems[0];
   const text = first ? cut(oneLine(redact.text(first.message)), MESSAGE_CHARS) : "";
   const what = first ? `: ${first.code}: ${/[.!?…]$/.test(text) ? text : `${text}.`}` : ".";
-  return { title, body: `An unattended run failed${what}${f.runId ? ` See it with: croft logs ${redact.data(f.runId)}` : " It did not start."}` };
+  // A run that lost the lake in a step that never returned was ended with no result: it did start, and may have written.
+  // By its code, since another problem's runId can be the run that was in the way.
+  const id = f.runId ?? (first?.code === "LAKE_LEASE_LOST" ? first.runId : undefined);
+  return { title, body: `An unattended run failed${what}${id ? ` See it with: croft logs ${redact.data(id)}` : " It did not start."}` };
+}
+
+/** For each asset a failure names in details.loadsAgain (an append with no saved position, db/warehouse.ts): that its next
+ *  run loads its rows again. Empty where there is none. */
+function loadsAgainWords(failure: ScheduledFailure): string {
+  const errors = [...failure.failed.map((f) => f.error), ...(failure.problems ?? [])];
+  const assets = [...new Set(errors.flatMap((e) => (Array.isArray(e?.details?.loadsAgain) ? (e.details.loadsAgain as string[]) : [])))];
+  return assets.map((a) => `${a} loads its rows again at its next run, whether or not this load is there.`).join(" ");
 }
 
 function oneLine(s: string): string {
