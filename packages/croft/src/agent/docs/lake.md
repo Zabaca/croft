@@ -241,8 +241,9 @@ again). What is left is LAKE_CONNECTION_LOST or LAKE_COMMIT_UNCERTAIN.
 dumps them with it. A command that writes the lake or backs it up gives that login what it lacks of this, with the
 writer's: SELECT on the lease's table and on DuckLake's tables that the writer owns. So a setup that granted SELECT by
 hand needs nothing more. DuckLake makes tables as a lake grows (a new table, a new column), so croft grants as it takes
-its hold on the lake, every 20 s while it holds it, and as it gives it up: during a run, a table the run has just made
-or changed can be refused to the reader for a moment; try again. croft sets no default privileges and grants no other
+its hold on the lake, after a write that made or changed a table, every 20 s while it holds it, and as it gives it up.
+A table DuckLake makes for another reason (at a table's first delete) can be refused to the reader for up to 20 s during
+a run: try again. `croft backup` grants again and dumps again when a run makes a table under it. croft sets no default privileges and grants no other
 table, so an app's tables in the same database stay closed to the reader (`croft backup` dumps the whole database,
 though, so give the lake one of its own).
 

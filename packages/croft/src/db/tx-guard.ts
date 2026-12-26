@@ -157,6 +157,14 @@ function statementName(sql: string, type: StatementType): Named | null {
   }
 }
 
+/** Whether a statement makes a table or changes one (not a temporary one): in a lake, DuckLake then makes a table of its own in the
+ *  catalog, which the reader login has to be given (D221). */
+export function makesTable(type: StatementType, sql: string): boolean {
+  if (type !== StatementType.CREATE && type !== StatementType.ALTER) return false;
+  const named = statementName(sql, type);
+  return named !== null && !named.temp;
+}
+
 interface Scope { catalogs: ReadonlySet<string>; temps: ReadonlySet<string> }
 const NO_SCOPE: Scope = { catalogs: new Set(), temps: new Set() };
 

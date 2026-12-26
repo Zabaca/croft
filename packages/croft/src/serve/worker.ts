@@ -62,7 +62,7 @@ import { CroftError } from "../core/errors.ts";
 import type { Problem, Sql } from "../core/types.ts";
 import { connect, lockConflict, newerStorage, openInstance, openMemoryInstance, type SandboxSpec } from "../db/connect.ts";
 import { isConnectionError } from "../db/lake.ts";
-import { LAKE_ALIAS, type LakeLocalMode, type LakeMode, catalogDenied, lakeReadersMode, modeSecrets, READ_COPY_ALIAS, READERS_VIEWS_DB, scrubThrown } from "../db/modes.ts";
+import { LAKE_ALIAS, type LakeLocalMode, type LakeMode, catalogDenied, deniedTheLake, lakeReadersMode, modeSecrets, READ_COPY_ALIAS, READERS_VIEWS_DB, scrubThrown } from "../db/modes.ts";
 import { checkFormat } from "../db/state.ts";
 import { type ColumnInfo, renderRows, renderValueRows, resultShape, typeName } from "../db/values.ts";
 import { mapQueryError, toDuck, wireSafe } from "../read/select.ts";
@@ -559,8 +559,9 @@ class Host {
   private clean(e: unknown): unknown {
     const m = this.spec?.mode;
     if (!this.lake || !m) return e;
-    // A table of the catalog the read-only login may not read is said as that (db/modes.ts catalogDenied).
-    const denied = m.kind === "lake" || m.kind === "lake-readers" ? catalogDenied(e, m.lake.catalog, "read") : null;
+    // A table of the lake's catalog the read-only login may not read is said as that (db/modes.ts catalogDenied); a query's own
+    // "permission denied" stays its own error.
+    const denied = (m.kind === "lake" || m.kind === "lake-readers") && deniedTheLake(e) ? catalogDenied(e, m.lake.catalog, "read") : null;
     return scrubThrown(denied ?? e, modeSecrets(m));
   }
 

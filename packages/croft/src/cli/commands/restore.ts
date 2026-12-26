@@ -340,7 +340,7 @@ async function restoreOne(ctx: Ctx, asset: string, at: string | undefined): Prom
       }),
     });
     wrote = true;
-    await refreshCatalog(s, asset, runId, prev);
+    await refreshCatalog(s, asset, runId, prev, ctx.processEnv);
     // A version croft delete trashed carries the code the scheduler was allowed to run: the table is back, so the
     // scheduler may go on from where it was, unless a person has run the asset since (their approval stands).
     const approved = r.kind === "table" ? versionNote(version.path, "approvedCodeHash") : undefined;
