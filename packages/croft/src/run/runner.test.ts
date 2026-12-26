@@ -1506,7 +1506,7 @@ describe("a lock wait and Ctrl-C", () => {
     }
   }, 60_000);
 
-  test("croft run prints the holder on stderr while it waits, detached or not; with --events as the waiting event", async () => {
+  test("croft run prints the holder on stderr while it waits, detached or not; with --events as the waiting event [slow]", async () => {
     const { releaseHolder, spawnHolder, cleanup } = await import("../read/testkit.ts");
     api.state.zones = [{ zone: 1 }];
     const root = makeProject({ "assets/zones.ts": simpleGet(api.url, "/zones") });

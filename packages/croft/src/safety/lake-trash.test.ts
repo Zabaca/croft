@@ -102,7 +102,7 @@ const localFiles = (l: LakeProject) => {
 };
 
 describe("the trash of a lake", () => {
-  maybe("a deleted table has no file on the machine, stays restorable past a maintenance pass, and comes back whole", async () => {
+  maybe("a deleted table has no file on the machine, stays restorable past a maintenance pass, and comes back whole [kept]", async () => {
     const l = await lakeProject("local", { extensionDir: ready.dir });
     const before = await rows(l);
     const state = await rows(l, "SELECT name, row_count, key_columns FROM _croft.assets");
@@ -123,7 +123,7 @@ describe("the trash of a lake", () => {
     expect(await rows(l)).toEqual(before);
   }, 240_000);
 
-  maybe("the rows of a delete --where come back, and only they, after later writes and a pass", async () => {
+  maybe("the rows of a delete --where come back, and only they, after later writes and a pass [kept]", async () => {
     const l = await lakeProject("local", { extensionDir: ready.dir });
     const before = await rows(l);
     await agreed(l, ["delete", "orders", "--where", "k = 3"]);
@@ -146,7 +146,7 @@ describe("the trash of a lake", () => {
     expect(await stamp()).toEqual(["croft format 4"]);
   }, 240_000);
 
-  maybe("a writer without the lease that began before the change and commits after it is refused: nothing goes quietly into the table set aside", async () => {
+  maybe("a writer without the lease that began before the change and commits after it is refused: nothing goes quietly into the table set aside [slow]", async () => {
     for (const theirs of ["INSERT INTO other.main.orders (id, k, note) VALUES (100, 0, 'late')", "DELETE FROM other.main.orders WHERE id < 3"]) {
       const l = await lakeProject("postgres", { extensionDir: ready.dir, rig, lake: await rig.lake() });
       const other = await unleased(l);
@@ -220,7 +220,7 @@ describe("the trash of a lake", () => {
     expect(after.json.problems.map((p: { code: string }) => p.code)).not.toContain("TRASH_RETENTION_CHANGE");
   }, 240_000);
 
-  maybe("a confirmed shrink and a rebuild keep the table they replaced, and a restore keeps the one it replaces", async () => {
+  maybe("a confirmed shrink and a rebuild keep the table they replaced, and a restore keeps the one it replaces [slow]", async () => {
     const big = (n: number) => `id,v\n${Array.from({ length: n }, (_, i) => `${i},${i}`).join("\n")}\n`;
     const l = await lakeProject("postgres", {
       extensionDir: ready.dir, rig, lake: await rig.lake(), build: ["orders", "big"],
@@ -255,7 +255,7 @@ describe("the trash of a lake", () => {
     expect(await rows(l, "SELECT count(*) FROM duckdb_tables() WHERE database_name = current_database() AND schema_name = '_croft' AND table_name = 'trash'")).toEqual(["0"]);
   }, 240_000);
 
-  maybe("what one machine deleted, another lists and restores", async () => {
+  maybe("what one machine deleted, another lists and restores [slow]", async () => {
     const shared = await rig.lake();
     const a = await lakeProject("postgres", { extensionDir: ready.dir, rig, lake: shared });
     const b = await lakeProject("postgres", { extensionDir: ready.dir, rig, lake: shared, build: [] });
@@ -277,7 +277,7 @@ describe("the trash of a lake", () => {
     expect(expiredRows([row("old-import", "a", 90, 2)], now)).toEqual([]);
   });
 
-  maybe("a pin that changes stored values keeps the table as it was, types and all", async () => {
+  maybe("a pin that changes stored values keeps the table as it was, types and all [slow]", async () => {
     const asset = (pin: string, yielded: string) => `import { ingest } from "@zabaca/croft";
 export default ingest({ key: "id", incremental: "id",${pin} async *rows() { yield [${yielded}]; } });
 `;
@@ -293,7 +293,7 @@ export default ingest({ key: "id", incremental: "id",${pin} async *rows() { yiel
     expect(await rows(l, "SELECT id, v FROM main.n ORDER BY id")).toEqual(["1|007", "2|010"]);
   }, 240_000);
 
-  maybe("a machine's old trash files go into the lake with the next pass, once, and are removed only when the lake has them", async () => {
+  maybe("a machine's old trash files go into the lake with the next pass, once, and are removed only when the lake has them [slow]", async () => {
     // A trash file as a file warehouse writes it.
     const file = makeProject({ files: { "assets/orders.sql": ORDERS_SQL } });
     const inFile = { p: file, env: {} } as unknown as LakeProject;
@@ -353,7 +353,7 @@ export default ingest({ key: "id", incremental: "id",${pin} async *rows() { yiel
     expect(await rows(l, "SELECT name FROM _croft.assets")).toEqual(["sales"]);
   }, 240_000);
 
-  maybe("a deleted asset's rename, killed after its commit and run again, leaves the versions under the new name", async () => {
+  maybe("a deleted asset's rename, killed after its commit and run again, leaves the versions under the new name [slow]", async () => {
     const l = await lakeProject("postgres", { extensionDir: ready.dir, rig });
     await agreed(l, ["delete", "orders"]);
     const killed = await spawnCli(l.p.root, ["rename", "orders", "sales", "--json"], cliEnv({ ...l.env, CROFT_FAULT: "rename_after_commit" }));
@@ -366,7 +366,7 @@ export default ingest({ key: "id", incremental: "id",${pin} async *rows() { yiel
     expect(listed.map((v) => v.asset)).toEqual(["sales"]);
   }, 240_000);
 
-  maybe("a deleted table's versions are kept apart from those of a table renamed onto its name", async () => {
+  maybe("a deleted table's versions are kept apart from those of a table renamed onto its name [slow]", async () => {
     const l = await lakeProject("local", { extensionDir: ready.dir, build: ["orders", "old"], files: { "assets/old.sql": "-- description: old\n-- key: id\nSELECT 1 AS id\n" } });
     await agreed(l, ["delete", "old"]);
     rmSync(join(l.p.root, "assets/old.sql"));
@@ -383,7 +383,7 @@ export default ingest({ key: "id", incremental: "id",${pin} async *rows() { yiel
 describe("croft delete --no-undo on a lake", () => {
   const listed = async (l: LakeProject) => (await exec(l, ["restore"])).json.data.versions as { asset: string }[];
 
-  maybe("keeps no copy of the table, removes the versions kept of it, and leaves other assets' versions", async () => {
+  maybe("keeps no copy of the table, removes the versions kept of it, and leaves other assets' versions [slow]", async () => {
     const l = await lakeProject("local", { extensionDir: ready.dir, files: { "assets/tally.sql": "-- description: tally\nSELECT 1 AS n\n" }, build: ["orders", "tally"] });
     await agreed(l, ["delete", "orders", "--where", "k = 3"]);
     await agreed(l, ["delete", "tally"]);
@@ -415,7 +415,7 @@ describe("croft delete --no-undo on a lake", () => {
 });
 
 describe("what a lake's trash holds", () => {
-  maybe("maintain says how many versions there are, their rows and the files they hold", async () => {
+  maybe("maintain says how many versions there are, their rows and the files they hold [slow]", async () => {
     const l = await lakeProject("local", { extensionDir: ready.dir });
     // Enough rows to be written to files rather than into the catalog.
     await lake(l, (sql) => sql.exec("CREATE OR REPLACE TABLE main.orders AS SELECT range AS id, range % 7 AS k, 'o' || range AS note FROM range(5000)"));
@@ -447,7 +447,7 @@ describe("an undo copy of a few rows", () => {
     return { inline, files: Number(files!.n) };
   });
 
-  for (const kind of ["local", "postgres"] as const) maybe(`is in the catalog until a maintenance pass moves it to a file, and restores the same from there (${kind} lake)`, async () => {
+  for (const kind of ["local", "postgres"] as const) maybe(`is in the catalog until a maintenance pass moves it to a file, and restores the same from there (${kind} lake) ${kind === "local" ? "[kept]" : "[slow]"}`, async () => {
     const l = await lakeProject(kind, { extensionDir: ready.dir, ...(kind === "postgres" ? { rig } : {}) });
     const before = await rows(l);
     await agreed(l, ["delete", "orders", "--where", "k = 3"]);
@@ -570,7 +570,7 @@ describe("a pass that was cut off", () => {
     expect(await trashTables(l)).toEqual([...named, "_croft_trash|kept_by_hand", "_croft_trash|mine"].sort());
   }, 240_000);
 
-  maybe("one asset's version goes without the tables of an asset whose name starts with its table's", async () => {
+  maybe("one asset's version goes without the tables of an asset whose name starts with its table's [slow]", async () => {
     const l = await lakeProject("local", {
       extensionDir: ready.dir, files: { "assets/t.sql": "-- description: t\nSELECT 1 AS n\n", "assets/t__1__x.sql": "-- description: x\nSELECT 2 AS n\n" }, build: ["t", "t__1__x"],
     });
@@ -585,7 +585,7 @@ describe("a pass that was cut off", () => {
 });
 
 describe("the word before the first removal (D224)", () => {
-  maybe("another machine of the lake says it in status, run and doctor", async () => {
+  maybe("another machine of the lake says it in status, run and doctor [slow]", async () => {
     const shared = await rig.lake();
     const a = await lakeProject("postgres", { extensionDir: ready.dir, rig, lake: shared, files: TALLY, build: ["orders", "tally"] });
     const b = await lakeProject("postgres", { extensionDir: ready.dir, rig, lake: shared, files: TALLY, build: [] });
@@ -598,7 +598,7 @@ describe("the word before the first removal (D224)", () => {
     }
   }, 240_000);
 
-  for (const kind of ["file", "lake"] as const) maybe(`a plain croft run says it, with --json and without (${kind})`, async () => {
+  for (const kind of ["file", "lake"] as const) maybe(`a plain croft run says it, with --json and without (${kind}) [slow]`, async () => {
     let p: { root: string; stateDir: string };
     let env: Record<string, string> = {};
     if (kind === "lake") {
@@ -667,7 +667,7 @@ describe("a lake restored into another folder", () => {
 });
 
 describe("a damaged retention.from row", () => {
-  maybe("starts a new wait: nothing is removed, and no command fails", async () => {
+  maybe("starts a new wait: nothing is removed, and no command fails [slow]", async () => {
     const l = await lakeProject("local", { extensionDir: ready.dir });
     await agreed(l, ["delete", "orders"]);
     await longAgo(l);

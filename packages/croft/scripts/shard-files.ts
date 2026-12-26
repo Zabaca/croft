@@ -1,4 +1,4 @@
-// CI: the test files of one shard of the pull request's run of the whole suite, one path per line (.github/workflows/ci.yml, DESIGN.md D196).
+// CI: the test files of one shard of the full set's run of the whole suite, one path per line (.github/workflows/ci.yml, DESIGN.md D196).
 // Bun's own `--shard=K/N` deals the sorted files out in turn and knows nothing of how long a file takes, so one shard got the heavy journeys
 // (11 minutes against 2 to 7 for the others). This deals them by the seconds each took in a recent run (tests/shard-times.json, made by
 // scripts/shard-timings.ts from the logs of a run): longest first, each to the shard with the least so far. It is a partition by construction,

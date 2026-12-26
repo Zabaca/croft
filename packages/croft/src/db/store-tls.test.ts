@@ -111,7 +111,7 @@ describe("a lake whose store is served over HTTPS", () => {
     }
   }, 180_000);
 
-  maybe("without the CA, every command that meets the store says LAKE_STORE_TLS and the fix, and none says INTERNAL_ERROR, QUERY_FAILED or LAKE_MAINTENANCE_FAILED", async () => {
+  maybe("without the CA, every command that meets the store says LAKE_STORE_TLS and the fix, and none says INTERNAL_ERROR, QUERY_FAILED or LAKE_MAINTENANCE_FAILED [slow]", async () => {
     // The CA the check uses does not vouch for the store: a bundle $SSL_CERT_FILE names, a file the project names, or (nothing named) this machine's own
     // bundle, which does not know the store's authority; on a machine with no bundle at all the refusal is the same code, kind no-ca-file.
     const cases: { label: string; cert?: string; env: Record<string, string> }[] = [

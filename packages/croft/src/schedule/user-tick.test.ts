@@ -387,7 +387,7 @@ describe("the lock protocol (review R31-03)", () => {
     expect(existsSync(registryLockPath(home))).toBe(false);
   });
 
-  test("a tick pruning while croft writers race over a lock file left by a dead pid: no writer's entry is lost", async () => {
+  test("a tick pruning while croft writers race over a lock file left by a dead pid: no writer's entry is lost [slow]", async () => {
     const TRIALS = 5;
     const N = 12;
     const writer = join(tmp, "writer.ts");

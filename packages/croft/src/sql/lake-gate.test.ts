@@ -91,7 +91,7 @@ maybe("a lake project's gate", () => {
   }, 240_000);
 
   for (const kind of KINDS) {
-    test.concurrent(`(${kind} lake) every attack is refused by croft query, an SQL asset, a check and croft serve, and nothing it printed holds a credential`, async () => {
+    test.concurrent(`(${kind} lake) every attack is refused by croft query, an SQL asset, a check and croft serve, and nothing it printed holds a credential [slow]`, async () => {
       const run = paths(lakes[kind]);
       const all = lakeAttacks(lakes[kind].bucket).flatMap(variants);
       expect(all.length).toBeGreaterThan(100);

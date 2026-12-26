@@ -467,7 +467,7 @@ describe("a warehouse that is a lake", () => {
     expect(await count(w, "a = 7")).toBe(1);
   }, 60_000);
 
-  maybe("a commit whose outcome cannot be found out is LAKE_COMMIT_UNCERTAIN, and a lake that stays down is LAKE_CONNECTION_LOST", async () => {
+  maybe("a commit whose outcome cannot be found out is LAKE_COMMIT_UNCERTAIN, and a lake that stays down is LAKE_CONNECTION_LOST [slow]", async () => {
     const { w } = await fresh();
     await w.write("make t", (tx) => tx.exec("CREATE TABLE t (a INTEGER)"), { runId: "r1" });
     // The catalog goes away for good in the middle of a write: both its tries lose the connection.
@@ -494,7 +494,7 @@ describe("a warehouse that is a lake", () => {
     expect(await count(r)).toBe(4);
   }, 120_000);
 
-  maybe("a catalog that is gone as a write begins, before its body, is LAKE_CONNECTION_LOST and no bug of croft's", async () => {
+  maybe("a catalog that is gone as a write begins, before its body, is LAKE_CONNECTION_LOST and no bug of croft's [slow]", async () => {
     const { w } = await fresh();
     await w.write("make t", (tx) => tx.exec("CREATE TABLE t (a INTEGER)"), { runId: "r1" });
     // Not awaited: restart() returns once Postgres is back, and the write is to meet it gone.
@@ -615,7 +615,10 @@ describe("a warehouse that is a lake", () => {
     lose = false;
     expect(err).toBeInstanceOf(CroftError);
     expect((err as CroftError).code).toBe("LAKE_COMMIT_UNCERTAIN");
-    expect((err as CroftError).problem.details).toMatchObject({ landed: true });
+    expect((err as CroftError).problem.details).toMatchObject({ landed: true, written: "yes" });
+    // This write would add nothing twice, so it is still tried again; an append with no saved position says loadsAgain.
+    expect((err as CroftError).problem.retryable).toBe(true);
+    expect((err as CroftError).problem.message).toStartWith("already written (");
     expect(await a.r.read(async (db) => Number((await db.all<{ n: number | bigint }>("SELECT count(*) AS n FROM t WHERE a = 8"))[0]!.n), { purpose: "test" })).toBe(1);
   }, 120_000);
 

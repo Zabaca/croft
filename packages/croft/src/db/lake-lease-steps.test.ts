@@ -88,7 +88,9 @@ function refused(r: CliResult): void {
 
 const STEPS = ["taken", "trash", "trashed"] as const;
 
-describe("frozen at each step while another machine loads, then woken", () => {
+// The sweep is slow (tests/quick-set.test.ts says what that means): one case of it, a run frozen at its commit, is in every
+// pull request's run; the rest runs in the full set.
+describe("frozen at each step while another machine loads, then woken [slow]", () => {
   describe("croft delete", () => {
     for (const point of [...STEPS, "commit:delete entries"]) {
       maybe(point, async () => {
@@ -140,7 +142,7 @@ describe("frozen at each step while another machine loads, then woken", () => {
   describe("croft run", () => {
     // While it reads, and at its write: exit 4 both ways, never "interrupted".
     for (const point of ["taken", "commit:ingest readings"]) {
-      maybe(point, async () => {
+      maybe(point === "taken" ? point : `${point} [kept]`, async () => {
         const { a, b } = await pair("readings");
         api.feed("readings", { total: 6 });
         const r = await frozenAt(a, point, ["run", "--foreground"], loads(b, "readings", 9));
@@ -248,7 +250,9 @@ export default ingest({
       // 3 s to end by itself once the lease is lost; the keeper kills it after twice that.
       const a = makeMachine({ api, extensionDir: ready.dir, times: `${TIMES},3000` }, through, "a", [feed]);
       a.env.CROFT_TEST_WOKEN_MS = "0";
-      return { proxy, a };
+      // The same lake without the proxy: what another machine reads there.
+      const beside = () => makeMachine({ api, extensionDir: ready.dir, times: TIMES }, lake, "b", [feed]);
+      return { proxy, a, beside };
     }
 
     maybe("it says it lost the lake and exits 4, though the step never returns", async () => {
@@ -261,7 +265,62 @@ export default ingest({
       const r = await cmd.done;
       expect(r.code, r.stdout + r.stderr).toBe(4);
       expect(codes(r)).toContain("LAKE_LEASE_LOST");
+      // The commit was on its way: that nothing was written cannot be claimed.
+      const [problem] = r.json!.problems;
+      expect(problem).toMatchObject({ retryable: false, details: { written: "unknown", writes: ["ingest meters"] } });
+      expect(problem!.message).toStartWith("may have been written (ingest meters): look with croft status before running again.");
+      expect(problem!.hint).toContain("an append with no saved position loads its rows again");
       proxy.stop();
+    }, 180_000);
+
+    // A person or an agent told that nothing was written runs it again, and an append with no saved position is then in twice.
+    maybe("a catalog gone silent after the commit was answered: the command says what was written", async () => {
+      const { proxy, a, beside } = await behind("tallies");
+      const marker = join(a.root, "paused");
+      const cmd = start({ ...a, env: { ...a.env, CROFT_TEST_PAUSE: "landed:ingest tallies", CROFT_TEST_PAUSED: marker } }, "run", "--foreground");
+      await until(() => existsSync(marker), 60_000);
+      proxy.drop();
+      for (const p of tree(cmd.pid)) signal(p, "SIGCONT");
+      const r = await cmd.done;
+      expect(r.code, r.stdout + r.stderr).toBe(4);
+      const problem = r.json!.problems.find((p: { code: string }) => p.code === "LAKE_LEASE_LOST");
+      expect(problem, r.stdout).toMatchObject({ retryable: false, details: { written: "yes", writes: ["ingest tallies"] } });
+      expect(problem!.details, "a saved position: a second run adds nothing twice").not.toHaveProperty("loadsAgain");
+      expect(problem!.message).toStartWith("already written (ingest tallies): look with croft status before running again.");
+      expect(r.stdout).not.toContain("nothing was written");
+      expect(await rows(beside(), "tallies")).toEqual([4, 4]);
+      proxy.stop();
+    }, 180_000);
+
+    // An append with no saved position is the one a second run doubles: its error and its alert name it.
+    maybe("an unattended append like that, ended after it landed: the alert says its next run loads it again", async () => {
+      const { proxy, a, beside } = await behind("snapshots");
+      const posts: string[] = [];
+      const hook = Bun.serve({ port: 0, hostname: "127.0.0.1", fetch: async (req) => (posts.push(await req.text()), new Response("ok")) });
+      try {
+        writeFileSync(join(a.root, "assets/snapshots.ts"), `import { ingest } from "@zabaca/croft";
+export default ingest({ write: "append", async *rows({ http }) {
+  yield (await http.get("${api.url}/snapshots", { query: { since: 0 } })).json<{ rows: { seq: number }[] }>().rows;
+} });
+`);
+        const config = JSON.parse(readFileSync(join(a.root, "croft.json"), "utf8")) as Record<string, unknown>;
+        writeFileSync(join(a.root, "croft.json"), JSON.stringify({ ...config, notify: { webhook: `http://127.0.0.1:${hook.port}/x`, webhookFormat: "text" } }));
+        const marker = join(a.root, "paused");
+        const cmd = start({ ...a, env: { ...a.env, CROFT_TEST_PAUSE: "landed:ingest snapshots", CROFT_TEST_PAUSED: marker } }, "run", "--unattended", "snapshots");
+        await until(() => existsSync(marker), 60_000);
+        proxy.drop();
+        for (const p of tree(cmd.pid)) signal(p, "SIGCONT");
+        const r = await cmd.done;
+        const problem = r.json!.problems.find((p: { code: string }) => p.code === "LAKE_LEASE_LOST");
+        expect(problem, r.stdout).toMatchObject({ details: { written: "yes", loadsAgain: ["snapshots"] } });
+        expect(problem!.hint).toStartWith("the next run of snapshots loads its rows again");
+        await until(() => posts.length > 0, 60_000);
+        expect(posts[0]).toContain("\nsnapshots loads its rows again at its next run, whether or not this load is there. ");
+        expect(await rows(beside(), "snapshots")).toEqual([4, 4]);
+      } finally {
+        hook.stop(true);
+        proxy.stop();
+      }
     }, 180_000);
 
     // The statement that never returns holds DuckDB's lock: ending must not wait on closing what it holds.
