@@ -25,6 +25,21 @@ The global `croft` is only a launcher. Every project pins its own croft version 
 - After a `git clone`, the first command that can change data runs `bun install` for you.
 - If `~/.bun/bin` is not on your `PATH`, `bunx croft` inside a project runs the same pinned copy.
 
+## Upgrading from 0.7 to 0.8
+
+Read this before you change the version a project pins. Coming from 0.6, read the next section too.
+
+- **Upgrade every machine of a lake at the same time**, and stop `croft serve` before and start it after. A 0.7 or 0.6 machine goes on using the lake, but it neither lists nor restores the lake's undo copies, and its `croft serve` answers reads, with the app token, of the tables that 0.8 set aside: the ones that were deleted or replaced.
+- Versions of the trash, and a lake's history, are now kept 30 days, however few there are: 0.7 also kept each table's 5 newest. Before croft first removes something it waits 7 days, and `croft status` says what goes and from when (`croft docs TRASH_RETENTION_CHANGE`). Restore what is wanted before that day, or copy it into a table of its own.
+- A lake's trash is now in the lake, so any machine restores what another deleted. The copies a machine made before go into the lake with its next maintenance pass.
+- croft now gives the lake's reader login what it lacks to read the catalog, so nothing has to be granted by hand. A lake login named `public` is refused.
+
+```sh
+bun add @zabaca/croft@0.8.0
+```
+
+Then `croft status`, and `croft run` once. The state folder and the lake keep their formats, so going back is pinning 0.7.0 again; 0.7 cannot restore the undo copies in a lake, so restore what you need first.
+
 ## Upgrading from 0.6 to 0.7
 
 Read this before you change the version a project pins.
