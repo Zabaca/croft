@@ -231,8 +231,8 @@ own lease.
 
 A lost connection is mended by croft: a read whose catalog connection dropped is tried again, and a write is tried again
 as a whole after croft checks by the tag its commit carries whether the commit landed (a landed commit is never run
-again). An append with no saved position is not tried again after a commit the lake does not show, which may still land.
-What is left is LAKE_CONNECTION_LOST or LAKE_COMMIT_UNCERTAIN.
+again). An append with no saved position is not tried again after an unanswered commit that the lake does not show,
+because it may still land. What is left is LAKE_CONNECTION_LOST or LAKE_COMMIT_UNCERTAIN.
 
 ## What the reader login may read
 

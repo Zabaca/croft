@@ -583,6 +583,29 @@ describe("a warehouse that is a lake", () => {
     expect(await a.r.read(async (db) => Number((await db.all<{ n: number | bigint }>("SELECT count(*) AS n FROM t"))[0]!.n), { purpose: "test" })).toBe(1);
   }, 120_000);
 
+  maybe("a commit answered with a conflict landed nothing: it is tried again, also where a second load would add its rows twice", async () => {
+    const lake = await rig.lake();
+    const attempts: number[] = [];
+    let other: (() => Promise<void>) | undefined;
+    const a = await fresh({
+      lake,
+      beforeLakeCommit: async ({ attempt }) => {
+        if (!other) return;
+        attempts.push(attempt);
+        if (attempt === 0) await other();
+      },
+    });
+    const b = await fresh({ lake });
+    await a.w.write("make t", async (tx) => {
+      await ensureState(tx, { bookkeeping: "log" });
+      await tx.exec("CREATE TABLE t (a INTEGER)");
+    }, { runId: "r0" });
+    other = () => b.w.write("another machine", (tx) => tx.exec("INSERT INTO t VALUES (2)"), { runId: "r1" }).then(() => {});
+    await a.w.write("load", (tx) => tx.exec("INSERT INTO t VALUES (1)"), { runId: "r2", asset: "t", loadsAgain: true });
+    expect(attempts).toEqual([0, 1]);
+    expect(await a.r.read(async (db) => (await db.all<{ a: number }>("SELECT a FROM t ORDER BY a")).map((r) => r.a), { purpose: "test" })).toEqual([1, 2]);
+  }, 120_000);
+
   maybe("a write that runs its own transaction (delete, restore) is tagged and records its machine like any other; one that landed without its answer is said, not run again", async () => {
     let lose = false;
     const a = await fresh({

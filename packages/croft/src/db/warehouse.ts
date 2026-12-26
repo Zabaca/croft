@@ -873,9 +873,9 @@ export class DuckWarehouse implements Warehouse {
             await conn.run("ROLLBACK");
           } catch {} // already rolled back by a failed COMMIT, or by the body
           const lostConnection = isConnectionError(e);
-          // A commit the server refused for a right the login lacks did not land.
-          const unsure = ran && !DENIED.test(e instanceof Error ? e.message : String(e)) && (isCommitFailure(e) || lostConnection);
           const conflict = isConflict(e) && !lostConnection;
+          // A conflict is an answer, and a commit the server refused for a right the login lacks is one too: neither landed.
+          const unsure = ran && !conflict && !DENIED.test(e instanceof Error ? e.message : String(e)) && (isCommitFailure(e) || lostConnection);
           // A commit that was answered with a failure did not land.
           if (mine && !unsure) commitRefused(this.stateDir, mine);
           if (!lostConnection && !unsure && !conflict) throw e;
@@ -901,7 +901,7 @@ export class DuckWarehouse implements Warehouse {
             // It may still land after that look, and a second try would then add the rows twice.
             if (again !== null) throw this.lost(e, true);
           }
-          if (attempt + 1 >= (conflict ? LAKE_RETRY.conflict : LAKE_RETRY.connection)) throw lostConnection || unsure || maybe.length ? this.lost(e) : e;
+          if (attempt + 1 >= (conflict ? LAKE_RETRY.conflict : LAKE_RETRY.connection)) throw lostConnection || maybe.length || (ran && isCommitFailure(e)) ? this.lost(e) : e;
           await sleep(lakeBackoffMs(attempt));
           if (o?.signal?.aborted) throw waitAborted(o.signal);
         } finally {
