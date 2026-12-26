@@ -359,7 +359,7 @@ export async function refreshCatalog(s: Session, asset: string, runId: string, p
 }
 
 /** How long a delete or a restore that has committed waits for the lake to tell it about the table. */
-const CATALOG_READ_MS = 60_000;
+const CATALOG_READ_MS = 30_000;
 
 /** The read copy (readCopy: true) after a write, as the runner refreshes it; never fails the command. */
 export async function afterWrite(project: Project): Promise<void> {

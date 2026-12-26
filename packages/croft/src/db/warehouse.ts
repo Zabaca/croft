@@ -36,7 +36,7 @@ import { bookkeepingOf, seqResetSql } from "./bookkeeping.ts";
 import * as intents from "./intent.ts";
 import { FENCE_KEY, holdLease, type Lease } from "./lake-lease.ts";
 import { hasSourcesToShare, SOURCE_KEY, sourcesToShare } from "../project/source-hash.ts";
-import { leftBehind, lostLeases } from "./lease-lost.ts";
+import { commits, leftBehind, lostLeases, RUN_AGAIN, writtenSoFar, writtenWords } from "./lease-lost.ts";
 import { testPause } from "./test-pause.ts";
 import {
   isCommitFailure, isConflict, isConnectionError, LAKE_RETRY, type LakeConnection, lakeBackoffMs, landedTag, LakeWriteLock, newCommitTag, TX_VARIABLE, WRITER_PREFIX, writerKey, writerRecord, type Crossing,
@@ -141,8 +141,10 @@ const abortedWaits = new WeakSet<object>();
 /** What an aborted wait throws: the signal's reason when it is a CroftError, else INTERRUPTED. */
 export function waitAborted(signal: AbortSignal, what = "waiting for the warehouse"): CroftError {
   const r = signal.reason as { name?: unknown; problem?: unknown } | undefined;
+  const wrote = writtenSoFar();
   const err = r instanceof CroftError ? r : r && r.name === "CroftError" && r.problem ? (r as CroftError)
-    : new CroftError("INTERRUPTED", { message: `interrupted while ${what}`, hint: "nothing was written; run it again" });
+    : wrote.written === "no" ? new CroftError("INTERRUPTED", { message: `interrupted while ${what}`, hint: "nothing was written; run it again" })
+    : new CroftError("INTERRUPTED", { message: `${writtenWords(wrote)}. Interrupted while ${what}`, hint: RUN_AGAIN, details: { ...wrote } });
   abortedWaits.add(err);
   return err;
 }
@@ -787,12 +789,22 @@ export class DuckWarehouse implements Warehouse {
       };
       /** The attempts whose commit may yet land, with what their body returned. */
       const maybe: { tag: string; result: T | undefined }[] = [];
-      const uncertain = (message: string, extra: Record<string, unknown> = {}) => new CroftError("LAKE_COMMIT_UNCERTAIN", {
-        message,
-        hint: "check the lake before running again: croft status shows what the last run wrote; a run that did not land is safe to run again",
-        retryable: true,
-        details: { database: this.lake!.label, step: label, ...extra },
-      });
+      // Not retryable by itself: a step run again after a commit that did land loads an append without a saved position twice.
+      const uncertain = (message: string, extra: Record<string, unknown> = {}) => {
+        const written = extra.landed ? "yes" as const : "unknown" as const;
+        return new CroftError("LAKE_COMMIT_UNCERTAIN", {
+          message: `${writtenWords({ written, writes: [label] })}. ${message[0]!.toUpperCase()}${message.slice(1)}`,
+          hint: RUN_AGAIN,
+          retryable: false,
+          details: { database: this.lake!.label, step: label, written, ...extra },
+        });
+      };
+      /** Whether this write is one a person reads about: not a record croft keeps for itself. */
+      const counted = !o?.unrecorded && o?.touchesLake !== false;
+      const landedNow = () => {
+        if (!counted || !commits.pending.delete(label)) return;
+        commits.landed.add(label);
+      };
       for (let attempt = 0; ; attempt++) {
         if (!own) this.uninterruptible.delete(conn);
         const tag = o?.commitTag ?? newCommitTag();
@@ -812,8 +824,10 @@ export class DuckWarehouse implements Warehouse {
           if (o?.signal && this.gaveUp.has(o.signal)) throw waitAborted(o.signal);
           if (!sent) this.committing++;
           sent = true;
+          if (counted) commits.pending.add(label);
         };
-        if (own) tx.hooks = { begin: () => reset(tag), commit: beforeCommit };
+        // A body that goes on to another transaction has had the last one's commit answered.
+        if (own) tx.hooks = { begin: async () => { if (sent) landedNow(); await reset(tag); }, commit: beforeCommit };
         try {
           if (!own) {
             await conn.run("BEGIN TRANSACTION");
@@ -832,6 +846,8 @@ export class DuckWarehouse implements Warehouse {
             await beforeCommit();
             await conn.run("COMMIT");
           }
+          landedNow();
+          await testPause(`landed:${label}`);
           if (lease) lease.stamped = true;
           // What this commit made is the reader's from now on, not from the next renewal (D221). One that made nothing asks nothing.
           if (tx.madeTable) await lease?.letRead();
@@ -846,6 +862,8 @@ export class DuckWarehouse implements Warehouse {
           // A commit the server refused for a right the login lacks did not land.
           const unsure = ran && !DENIED.test(e instanceof Error ? e.message : String(e)) && (isCommitFailure(e) || lostConnection);
           const conflict = isConflict(e) && !lostConnection;
+          // A commit that was answered with a failure did not land.
+          if (sent && !unsure) commits.pending.delete(label);
           if (!lostConnection && !unsure && !conflict) throw e;
           if (unsure) {
             maybe.push({ tag, result });
@@ -858,7 +876,10 @@ export class DuckWarehouse implements Warehouse {
             } catch (check) {
               throw uncertain(`write "${label}" was committing when croft lost its connection to the lake, and croft could not find out whether it landed: ${(check instanceof Error ? check.message : String(check)).split("\n")[0]!.slice(0, 200)}`);
             }
+            // Asked and not found: it did not land, and the step is made again.
+            if (!landed) commits.pending.delete(label);
             if (landed) {
+              landedNow();
               if (lease) lease.stamped = true;
               if (tx.madeTable) await lease?.letRead();
               if (!own) return maybe.find((m) => m.tag === landed)!.result as T;

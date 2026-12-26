@@ -9,10 +9,31 @@ export const lostLeases = new Map<string, Error>();
  *  waited for is left running, and only the process's end ends it. */
 export const leftBehind = { lake: false };
 
+/** The writes of this command that the lake has (`landed`), and those whose commit was sent and not answered (`pending`), by
+ *  their names ("ingest orders"). From either on, nothing croft says may claim that nothing was written (db/warehouse.ts). */
+export const commits = { landed: new Set<string>(), pending: new Set<string>() };
+
+/** `unknown` where a commit was not answered. A record of a run or of the lease is not a write of the command's. */
+export function writtenSoFar(): { written: "no" | "yes" | "unknown"; writes: string[] } {
+  const writes = [...new Set([...commits.landed, ...commits.pending])];
+  return { written: commits.pending.size ? "unknown" : commits.landed.size ? "yes" : "no", writes };
+}
+
+/** What a command that wrote, or may have, says first: an alert cuts its message short. */
+export function writtenWords({ written, writes }: ReturnType<typeof writtenSoFar>): string {
+  const named = writes.length > 3 ? `${writes.slice(0, 2).join(", ")} and ${writes.length - 2} more` : writes.join(", ");
+  return `${written === "unknown" ? "may have been written" : "already written"} (${named}): look with croft status before running again`;
+}
+
+/** Why running again is not always right after a write: what a load remembers is committed with its rows. */
+export const RUN_AGAIN = "croft status shows what each asset holds. Running again adds nothing twice to an asset with a saved position (incremental) or a key, to a replace or to a SQL transform; an append with neither loads its rows again, so run it only if its load is not there";
+
 /** A process that runs one command after another (croft's tests) forgets them as the next one starts. */
 export const forgetLostLeases = (): void => {
   lostLeases.clear();
   leftBehind.lake = false;
+  commits.landed.clear();
+  commits.pending.clear();
 };
 
 /**

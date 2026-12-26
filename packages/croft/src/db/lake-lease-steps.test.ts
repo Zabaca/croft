@@ -248,7 +248,9 @@ export default ingest({
       // 3 s to end by itself once the lease is lost; the keeper kills it after twice that.
       const a = makeMachine({ api, extensionDir: ready.dir, times: `${TIMES},3000` }, through, "a", [feed]);
       a.env.CROFT_TEST_WOKEN_MS = "0";
-      return { proxy, a };
+      // The same lake without the proxy: what another machine reads there.
+      const beside = () => makeMachine({ api, extensionDir: ready.dir, times: TIMES }, lake, "b", [feed]);
+      return { proxy, a, beside };
     }
 
     maybe("it says it lost the lake and exits 4, though the step never returns", async () => {
@@ -261,6 +263,29 @@ export default ingest({
       const r = await cmd.done;
       expect(r.code, r.stdout + r.stderr).toBe(4);
       expect(codes(r)).toContain("LAKE_LEASE_LOST");
+      // The commit was on its way: that nothing was written cannot be claimed.
+      const [problem] = r.json!.problems;
+      expect(problem).toMatchObject({ retryable: false, details: { written: "unknown", writes: ["ingest meters"] } });
+      expect(problem!.message).toStartWith("may have been written (ingest meters): look with croft status before running again.");
+      expect(problem!.hint).toContain("an append with neither loads its rows again");
+      proxy.stop();
+    }, 180_000);
+
+    // A person or an agent told that nothing was written runs it again, and an append with no saved position is then in twice.
+    maybe("a catalog gone silent after the commit was answered: the command says what was written", async () => {
+      const { proxy, a, beside } = await behind("tallies");
+      const marker = join(a.root, "paused");
+      const cmd = start({ ...a, env: { ...a.env, CROFT_TEST_PAUSE: "landed:ingest tallies", CROFT_TEST_PAUSED: marker } }, "run", "--foreground");
+      await until(() => existsSync(marker), 60_000);
+      proxy.drop();
+      for (const p of tree(cmd.pid)) signal(p, "SIGCONT");
+      const r = await cmd.done;
+      expect(r.code, r.stdout + r.stderr).toBe(4);
+      const problem = r.json!.problems.find((p: { code: string }) => p.code === "LAKE_LEASE_LOST");
+      expect(problem, r.stdout).toMatchObject({ retryable: false, details: { written: "yes", writes: ["ingest tallies"] } });
+      expect(problem!.message).toStartWith("already written (ingest tallies): look with croft status before running again.");
+      expect(r.stdout).not.toContain("nothing was written");
+      expect(await rows(beside(), "tallies")).toEqual([4, 4]);
       proxy.stop();
     }, 180_000);
 

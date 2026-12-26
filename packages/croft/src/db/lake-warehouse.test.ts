@@ -615,7 +615,10 @@ describe("a warehouse that is a lake", () => {
     lose = false;
     expect(err).toBeInstanceOf(CroftError);
     expect((err as CroftError).code).toBe("LAKE_COMMIT_UNCERTAIN");
-    expect((err as CroftError).problem.details).toMatchObject({ landed: true });
+    expect((err as CroftError).problem.details).toMatchObject({ landed: true, written: "yes" });
+    // A run that tried the step again by itself would load an append without a saved position twice.
+    expect((err as CroftError).problem.retryable).toBe(false);
+    expect((err as CroftError).problem.message).toStartWith("already written (");
     expect(await a.r.read(async (db) => Number((await db.all<{ n: number | bigint }>("SELECT count(*) AS n FROM t WHERE a = 8"))[0]!.n), { purpose: "test" })).toBe(1);
   }, 120_000);
 

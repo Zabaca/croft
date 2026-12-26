@@ -12,7 +12,7 @@
 // variable does); stdout one line per answer or event. When stdin ends, the croft that started this is gone: the
 // process exits and leaves the row to expire, since that croft may have had a write on its way.
 import { problem } from "../core/errors.ts";
-import { LAKE_LOST_RECORD, writeRunRecord } from "../history/logs.ts";
+import { LAKE_LOST_RECORD, readRunRecord, writeRunRecord } from "../history/logs.ts";
 import { FORCE_AFTER_MS } from "../run/stop.ts";
 import type { CatalogClient } from "./catalog-client.ts";
 
@@ -112,6 +112,9 @@ const TAKE = `INSERT INTO ${LEASE_TABLE} AS l (name, holder, fence, run_id, what
 /** A renewal asks only that the row still be this holder's, with its number: one whose time ran out and that nobody
  *  took (a machine that slept) is still held, since taking it is what changes the number. */
 const MINE = "WHERE name = $1 AND holder = $2 AND fence = $3::bigint";
+/** How long giving the lease up waits for the reader's grant: a catalog that answered the release and nothing since would
+ *  otherwise add the whole statement limit to a command that is done. The next command grants what this one did not. */
+const RELEASE_GRANT_MS = 3_000;
 const RENEW = `UPDATE ${LEASE_TABLE} SET expires_at = ${EXPIRES(4)} ${MINE} RETURNING fence::text AS fence, ${NOW_MS}`;
 
 const HOLDER = `SELECT holder, fence::text AS fence, run_id, what, host, floor(extract(epoch FROM taken_at))::text AS taken,
@@ -262,11 +265,13 @@ class Keeper {
     const { stateDir } = this.start;
     if (!stateDir || !this.runId) return;
     try {
+      // What the command itself recorded as it lost the lake says what it had written; this process cannot know.
+      if (readRunRecord(stateDir, this.runId, LAKE_LOST_RECORD)) return;
       writeRunRecord(stateDir, this.runId, LAKE_LOST_RECORD, {
         ...problem("LAKE_LEASE_LOST", {
-          message: `run ${this.runId} lost its hold on the lake and could not end by itself, so croft ended it`,
-          hint: "nothing partial was written: check croft status, then run the command again when no other machine is writing",
-          retryable: true,
+          message: `run ${this.runId} may have written: look with croft status before running again. It lost its hold on the lake and could not end by itself, so croft ended it`,
+          hint: "croft status shows what each asset holds: an append with no saved position and no key would load its rows again. Run it when no other machine is writing",
+          details: { written: "unknown" },
         }),
         runId: this.runId,
       });
@@ -364,9 +369,13 @@ class Keeper {
     // once and not clean, so the next holder puts its number into the lake before it reads it.
     await this.query(mine.name.startsWith(BACKUP_PREFIX) ? `DELETE FROM ${LEASE_TABLE} ${MINE}`
       : `UPDATE ${LEASE_TABLE} SET expires_at = ${command.clean ? "'-infinity'" : "clock_timestamp()"} ${MINE}`, key);
-    // What this command made is readable when it ends. Only once the row is given up: a silent catalog has thrown above,
-    // and no command waits for it twice.
-    if (!mine.name.startsWith(BACKUP_PREFIX)) await this.letRead().catch(() => {});
+    // What this command made is readable when it ends. Only once the row is given up, and not for long: the parent kills
+    // this process when it has the answer, so a question still out is dropped.
+    if (!mine.name.startsWith(BACKUP_PREFIX)) {
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      await Promise.race([this.letRead().catch(() => {}), new Promise<void>((done) => { timer = setTimeout(done, RELEASE_GRANT_MS); })]);
+      clearTimeout(timer);
+    }
     return { ok: true };
   }
 }

@@ -63,8 +63,9 @@ sends it. A stopped run starts no maintenance.
 
 One stop outlasts the 30 s: one that arrives while a commit is on its way to a catalog that does not answer. croft waits
 for that answer, since whether the commit landed is not to be guessed, and ends after about 3 minutes (161 s measured)
-with exit 4 and LAKE_LEASE_LOST. Under a 30 s grace it is killed first, and no alert is sent. The rows are right either
-way: the next run reads what landed.
+with exit 4 and LAKE_LEASE_LOST, whose message begins "may have been written". Under a 30 s grace it is killed first,
+and no alert is sent. The next run starts from what landed, which is right for an asset with a saved position
+(incremental) or a key; an append with neither loads its rows again if that commit had landed.
 
 A run killed while its after command runs (SIGKILL, that second Ctrl-C, the machine going down) stays "succeeded": only
 the missing ping tells at once. croft status and croft logs <runId> then say that the command never finished, once

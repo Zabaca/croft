@@ -29,7 +29,7 @@ import type { Project } from "../project/root.ts";
 import { catalogClient, type CatalogClient, UNREACHED_CODES } from "./catalog-client.ts";
 import { BACKUP_PREFIX, type Command, type DeadHolder, type KeeperEvent, type KeeperStart, LEASE_TABLE, LEASE_UPGRADE, type LeaseHolder, type Reply } from "./lake-lease-keeper.ts";
 import { LakeWriteLock, machineId } from "./lake.ts";
-import { armedEnder, lostLeases } from "./lease-lost.ts";
+import { armedEnder, lostLeases, RUN_AGAIN, writtenSoFar, writtenWords } from "./lease-lost.ts";
 
 export type { DeadHolder, LeaseHolder } from "./lake-lease-keeper.ts";
 
@@ -105,10 +105,17 @@ export function leaseLost(label: string, why: { holder: LeaseHolder | null } | {
   const what = "unreachedS" in why ? `croft could not renew its hold on it for ${why.unreachedS} s, the lake's Postgres not answering, so another machine may take it`
     : "gone" in why ? "the process that keeps the hold ended"
     : why.holder ? `${leaseHolderWords(why.holder)} took it` : "another writer took it";
-  return new CroftError("LAKE_LEASE_LOST", {
+  // What the command had written, or sent to commit, by the time it lost the lake: run again blindly, it may be written twice.
+  const wrote = writtenSoFar();
+  const details = { database: label, ...wrote, ..."holder" in why && why.holder ? { lease: { ...why.holder } } : {} };
+  return new CroftError("LAKE_LEASE_LOST", wrote.written === "no" ? {
     message: `this command no longer holds ${label}: ${what}; it committed nothing after that`,
-    hint: "nothing partial was written: check croft status, then run the command again when no other machine is writing",
-    details: { database: label, ..."holder" in why && why.holder ? { lease: { ...why.holder } } : {} },
+    hint: "nothing was written: check croft status, then run the command again when no other machine is writing",
+    retryable: false, details,
+  } : {
+    message: `${writtenWords(wrote)}. This command no longer holds ${label}: ${what}; it commits nothing more`,
+    hint: `${RUN_AGAIN}. Run it when no other machine is writing`,
+    retryable: false, details,
   });
 }
 
@@ -318,6 +325,8 @@ class Held {
   lose(why: Parameters<typeof leaseLost>[1]): CroftError {
     if (this.signal.aborted) return this.signal.reason as CroftError;
     const error = leaseLost(this.spec.label, why);
+    // For whoever reads it where the run did not end by itself: its alert names the run.
+    if (this.runId) error.problem.runId = this.runId;
     lostLeases.set(this.spec.stateDir, error);
     // Read only if the run ends without a result of its own (history/logs.ts).
     if (this.runId) {

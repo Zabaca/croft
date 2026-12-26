@@ -334,7 +334,10 @@ function unattendedMessage(project: string, f: ScheduledFailure, summary: Pick<R
   const first = summary.problems.find((p) => p.severity === "error") ?? summary.problems[0];
   const text = first ? cut(oneLine(redact.text(first.message)), MESSAGE_CHARS) : "";
   const what = first ? `: ${first.code}: ${/[.!?…]$/.test(text) ? text : `${text}.`}` : ".";
-  return { title, body: `An unattended run failed${what}${f.runId ? ` See it with: croft logs ${redact.data(f.runId)}` : " It did not start."}` };
+  // A run that lost the lake in a step that never returned was ended with no result: it did start, and may have written.
+  // By its code, since another problem's runId can be the run that was in the way.
+  const id = f.runId ?? (first?.code === "LAKE_LEASE_LOST" ? first.runId : undefined);
+  return { title, body: `An unattended run failed${what}${id ? ` See it with: croft logs ${redact.data(id)}` : " It did not start."}` };
 }
 
 function oneLine(s: string): string {

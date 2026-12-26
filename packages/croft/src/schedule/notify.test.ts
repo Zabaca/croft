@@ -587,6 +587,20 @@ describe("sendWebhook", () => {
   });
 });
 
+describe("an unattended run that lost the lake and left no result", () => {
+  test("says what may be written first, and names the run instead of saying it did not start", async () => {
+    const hook = mockHook([ok()]);
+    project({ webhook: hook.url(), webhookFormat: "text" });
+    const lost = problem("LAKE_LEASE_LOST", {
+      message: "may have been written (ingest orders): look with croft status before running again. This command no longer holds the lake",
+      hint: "croft status shows what each asset holds", runId: "r_0924_0900_cd34",
+    });
+    await notifyScheduledFailure(root, failure({ runId: null, failed: [], unattended: { job: null }, problems: [lost], exit: 4 }), { processEnv: DRY });
+    expect(hook.hits[0]!.body).toContain("LAKE_LEASE_LOST: may have been written (ingest orders): look with croft status before running again.");
+    expect(hook.hits[0]!.body).toContain("See it with: croft logs r_0924_0900_cd34");
+  });
+});
+
 describe("never throws", () => {
   const cases: [string, () => void, NotifyOptions?][] = [
     ["no croft.json", () => {}],
