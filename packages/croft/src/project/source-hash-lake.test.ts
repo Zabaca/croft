@@ -34,7 +34,7 @@ const OTHER = "printed-by-another-bun";
 const settle = () => Bun.sleep(30);
 
 describe.skipIf(!ready.ready)("a lake project", () => {
-  test("a comment edited twice on two Buns does not set them rebuilding by turns", async () => {
+  test("a comment edited twice on two Buns does not set them rebuilding by turns [slow]", async () => {
     const counting = `import { appendFileSync } from "node:fs";
 ${DOUBLED.replace("async *rows({ rows }) {", 'async *rows({ rows }) { appendFileSync("ran.log", "x");')}`;
     const twice = (comment: string) => `export const twice = (n: number) => n * 2; // ${comment}\n`;

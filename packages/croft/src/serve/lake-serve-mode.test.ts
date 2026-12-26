@@ -230,7 +230,7 @@ for (const kind of ["local", "postgres"] as LakeKind[]) {
       expect(s.engine.status().serverMode).toMatchObject({ swaps: 0, restarts: 0, copy: null });
     }, 120_000);
 
-    test("a shared table a run makes appears for a key on its next query, and one a run drops is gone; a new column is read at once", async () => {
+    test("a shared table a run makes appears for a key on its next query, and one a run drops is gone; a new column is read at once [slow]", async () => {
       const second = await startLakeServe(kind, { extensionDir: ready.dir, lakeRig, rigs, shared: [...SHARED, "extras"] });
       const key = second.rig.key("alice");
       expect((await second.rig.call(key, "SELECT * FROM extras")).status).toBe(400); // shared, and not built yet: a table that is not there
@@ -291,7 +291,7 @@ for (const kind of ["local", "postgres"] as LakeKind[]) {
 
 for (const kind of ["local", "postgres"] as LakeKind[]) {
   maybe(`the readers' process over a ${kind} lake: a write, the deadline and a stop (option 06, slice 2 over a lake)`, () => {
-    test("100 HTTP queries, the token's and a key's, during a 10 s write step all answer from the last snapshot at once: no step-aside, no 503", async () => {
+    test("100 HTTP queries, the token's and a key's, during a 10 s write step all answer from the last snapshot at once: no step-aside, no 503 [slow]", async () => {
       const s = await startLakeServe(kind, { extensionDir: ready.dir, lakeRig, rigs });
       const alice = s.rig.key("alice");
       const lake = lakeConnection(s.l.project, s.env(), { extensionDir: ready.dir })!;
@@ -329,7 +329,7 @@ for (const kind of ["local", "postgres"] as LakeKind[]) {
       await closeAllWarehouses();
     }, 120_000);
 
-    test("a query past the deadline ends with the readers' process; a replacement serves the next query; a write in progress completes untouched", async () => {
+    test("a query past the deadline ends with the readers' process; a replacement serves the next query; a write in progress completes untouched [slow]", async () => {
       const exits: number[] = [];
       const s = await startLakeServe(kind, { extensionDir: ready.dir, lakeRig, rigs, engine: { queryTimeoutMs: 300, killAfterMs: 200, hooks: { exited: (x) => exits.push(x.pid) } } });
       const alice = s.rig.key("alice");

@@ -134,7 +134,7 @@ let tzDryRun: Envelope | undefined;
 // ---------------------------------------------------------------------------------------------------------
 // The journey
 
-test.concurrent("journey 16: raw → clean → report with checks; check failures, staleness, rebuilds that keep _loaded_at, time zones", async () => {
+test.concurrent("journey 16: raw → clean → report with checks; check failures, staleness, rebuilds that keep _loaded_at, time zones [slow]", async () => {
   const p = await shopProject();
 
   // ---- First build: a bare run takes everything, in dependency order.
@@ -352,7 +352,7 @@ test.concurrent("journey 16: raw → clean → report with checks; check failure
   expect(statusOf(settled.json)).toEqual({ raw_orders: "unchanged", clean_orders: "skipped", daily_revenue: "skipped" });
 }, 180_000);
 
-test.concurrent("journey 16b: a failed ingest skips everything downstream of it, transitively, and every table keeps its rows", async () => {
+test.concurrent("journey 16b: a failed ingest skips everything downstream of it, transitively, and every table keeps its rows [slow]", async () => {
   const p = await shopProject();
   const first = await p.json(["run"]);
   expect(first.code, show(first)).toBe(0);
@@ -387,7 +387,7 @@ test.concurrent("journey 16b: a failed ingest skips everything downstream of it,
   expect((await p.rows("select count(*) n from clean_orders"))[0]!.n).toBe(4);
 }, 120_000);
 
-test.concurrent("journey 16c: a transform left stale by `--only` upstream of it is updated by the next bare run", async () => {
+test.concurrent("journey 16c: a transform left stale by `--only` upstream of it is updated by the next bare run [slow]", async () => {
   const p = await shopProject();
   const first = await p.json(["run"]);
   expect(first.code, show(first)).toBe(0);
@@ -441,7 +441,7 @@ test.concurrent("journey 16d: `run <asset> --upstream` builds, or at least names
 // with ::DATE and with `croft query`. CHECK_FAILED's details.sample (and StepResult.checks[].sample, and the
 // rendered sample line) show a TIMESTAMPTZ as UTC with microseconds ("2026-03-01T18:00:00.000000Z"), while
 // `croft query` shows the same value as "2026-03-01T10:00:00-08:00".
-test("journey 16e: CHECK_FAILED samples render timestamps with the project offset, as croft query does", () => {
+test("journey 16e: CHECK_FAILED samples render timestamps with the project offset, as croft query does [slow]", () => {
   expect(checkFailedRun).toBeDefined();
   const bad = stepOf(checkFailedRun!, "clean_orders");
   const sample = bad.error.details.sample[0];
@@ -453,7 +453,7 @@ test("journey 16e: CHECK_FAILED samples render timestamps with the project offse
 // Fixed (was a reported bug): the same convention for StepResult.inputs (§4.3 `inputs?: [{input, seenBefore, seenAfter,
 // rows}]`): seenBefore/seenAfter are UTC ("2026-09-24T15:28:38.925000Z"), while describe's inputsSeen shows
 // the same positions with the project offset.
-test("journey 16f: a transform step's inputs[].seenBefore/seenAfter carry the project offset", () => {
+test("journey 16f: a transform step's inputs[].seenBefore/seenAfter carry the project offset [slow]", () => {
   expect(rebuildRun).toBeDefined();
   const inputs = stepOf(rebuildRun!, "clean_orders").inputs as Step[];
   expect(inputs.length).toBe(1);
@@ -466,7 +466,7 @@ test("journey 16f: a transform step's inputs[].seenBefore/seenAfter carry the pr
 // ("edited since its last run") for every asset, though no asset file was edited. An agent reading it looks for
 // an edit that does not exist; the reason names the time zone now (§8: "Changing timezone in croft.json
 // rebuilds every transform").
-test("journey 16g: a time zone change is the reason given, not an SQL change", () => {
+test("journey 16g: a time zone change is the reason given, not an SQL change [slow]", () => {
   expect(tzDryRun).toBeDefined();
   const clean = stepOf(tzDryRun!, "clean_orders");
   expect(clean.reason, JSON.stringify(clean)).toMatch(/time ?zone/i);

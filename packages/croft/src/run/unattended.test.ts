@@ -145,7 +145,7 @@ describe("a good run", () => {
     expect(alerts().map((a) => a.type)).toEqual(["text/plain; charset=utf-8"]);
   });
 
-  test("an allowed source down: the run is good, after is told which source is old, and the webhook hears it once", async () => {
+  test("an allowed source down: the run is good, after is told which source is old, and the webhook hears it once [slow]", async () => {
     const root = project({}, { "assets/items.ts": items("\n  allowFailure: true,") });
     expect((await unattended(root)).code).toBe(0);
     posts.length = 0;
@@ -224,7 +224,7 @@ export default transform({
     expect(alert().text).toContain(built ? `with old data: transform enriched since ${old[0]!.loadedAt!.slice(0, 10)} ` : "with old data: transform enriched (no whole build on record). ");
   });
 
-  test("the notice in plain text opens with the words an alert does not have", async () => {
+  test("the notice in plain text opens with the words an alert does not have [slow]", async () => {
     const root = project({ notify: { ...NOTIFY, webhookFormat: "text" }, jobs: { nightly: {} } }, { "assets/items.ts": items("\n  allowFailure: true,") });
     expect((await unattended(root)).code).toBe(0);
     posts.length = 0;

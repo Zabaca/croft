@@ -154,7 +154,7 @@ test("journey 18c: an ingest previews from its saved position, stops at --rows, 
   expect(run.json.data.steps[0].cursor.after).toBe(at(20));
 }, 120_000);
 
-test("journey 18d: an incremental LLM transform previews only pending rows, at most --rows calls; --rebuild shows drift", async () => {
+test("journey 18d: an incremental LLM transform previews only pending rows, at most --rows calls; --rebuild shows drift [slow]", async () => {
   const state = [issue(1, 1, { title: "Crash on start" }), issue(2, 2), issue(3, 3)];
   const p = await project(state);
   p.write("assets/issue_triage.ts", triage("res.json<{ label: string }>().label"));

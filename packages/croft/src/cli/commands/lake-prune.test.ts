@@ -27,7 +27,7 @@ afterAll(async () => {
 const TABLES = ["assets", "columns", "inputs", "files", "writes"] as const;
 
 for (const kind of ["local", "postgres"] as const) {
-  (ready.ready ? test : test.skip)(`on a ${kind} lake: the log is one row per live key afterwards, the views read the same, and the bookkeeping goes on from the right numbers`, async () => {
+  (ready.ready ? test : test.skip)(`on a ${kind} lake: the log is one row per live key afterwards, the views read the same, and the bookkeeping goes on from the right numbers [slow]`, async () => {
     const l: LakeProject = await lakeProject(kind, { extensionDir: ready.dir, ...(kind === "postgres" ? { rig } : {}), files: { "assets/summary.sql": "-- description: orders by k\n-- key: k\nSELECT k, count(*) AS n FROM orders GROUP BY k\n" } });
     const run = async (args: string[]) => {
       const r = await cli([...args, "--json"], { cwd: l.p.root, env: l.env });

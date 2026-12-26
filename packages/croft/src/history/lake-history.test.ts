@@ -246,7 +246,7 @@ describe("a lake's history on a second machine", () => {
     }
   }, 180_000);
 
-  maybe("asking to delete does not wait out another machine's run, and the next write sends what was asked", async () => {
+  maybe("asking to delete does not wait out another machine's run, and the next write sends what was asked [slow]", async () => {
     const lake = await rig.lake();
     const a = machine(lake, "machine-a");
     await run(a);
@@ -286,7 +286,7 @@ export default ingest({ key: "id", async *rows({ http }) { yield await (await ht
     }
   }, 180_000);
 
-  maybe("budgets, tokens and the maintenance clock go by the lake's clock, not by a machine whose own is days behind", async () => {
+  maybe("budgets, tokens and the maintenance clock go by the lake's clock, not by a machine whose own is days behind [slow]", async () => {
     let hits = 0;
     const api = Bun.serve({ port: 0, hostname: "127.0.0.1", fetch: () => (hits++, Response.json([{ id: hits }])) });
     try {
@@ -330,7 +330,7 @@ export default ingest({ key: "id", async *rows({ http }) { yield await (await ht
     expect([done.exit, done.json.data?.outcome], done.stdout).toEqual([0, "used"]);
   }, 180_000);
 
-  maybe("a machine whose clock is 400 days ahead expires no snapshot that the lake's clock keeps", async () => {
+  maybe("a machine whose clock is 400 days ahead expires no snapshot that the lake's clock keeps [slow]", async () => {
     let hits = 0;
     const api = Bun.serve({ port: 0, hostname: "127.0.0.1", fetch: () => Response.json([{ id: 1, n: ++hits }]) });
     try {
@@ -352,7 +352,7 @@ export default ingest({ key: "id", async *rows({ http }) { yield await (await ht
     }
   }, 180_000);
 
-  maybe("a machine that starts empty makes a maintenance pass when the lake is due for one, and not before", async () => {
+  maybe("a machine that starts empty makes a maintenance pass when the lake is due for one, and not before [slow]", async () => {
     const lake = await rig.lake();
     const a = machine(lake, "machine-a");
     const view = async (m: Machine, hours: number) => (await at(m, hours, ["status"])).json.data.lake.maintenance;
@@ -436,7 +436,7 @@ export default ingest({ key: "id", async *rows({ http }) { yield await (await ht
     expect(await statuses(b)).toEqual(["succeeded"]);
   }, 180_000);
 
-  maybe("an after command that failed while another machine held the lake is recorded once the lake is free", async () => {
+  maybe("an after command that failed while another machine held the lake is recorded once the lake is free [slow]", async () => {
     const lake = await rig.lake();
     const { a, end } = await inAfter(lake);
     await rig.pg.sql(`UPDATE public.croft_lease SET holder = 'other', run_id = NULL, what = 'a scheduled run', host = 'elsewhere', clean = false,
@@ -465,7 +465,7 @@ export default ingest({ key: "id", async *rows({ http }) { yield await (await ht
   }, 180_000);
 
   // The machine that records it writes the record itself, and reads the lake's history only where something is new to it.
-  maybe("the run of a holder that died is in the history of the machine that records it", async () => {
+  maybe("the run of a holder that died is in the history of the machine that records it [slow]", async () => {
     const lake = await rig.lake();
     const env = { CROFT_TEST_HARNESS: "1", CROFT_TEST_LEASE: "3000,400,80" };
     const a = machine(lake, "machine-a", { files: { "assets/slow.ts": `import { ingest } from "@zabaca/croft";
@@ -609,7 +609,7 @@ export default ingest({ key: "id", async *rows() {
     expect([restored.exit, restored.json.data.outcome], restored.stdout).toEqual([0, "used"]);
   }, 180_000);
 
-  maybe("a catalog that takes the connection and answers nothing is given up on, not waited for for good", async () => {
+  maybe("a catalog that takes the connection and answers nothing is given up on, not waited for for good [slow]", async () => {
     const lake = await rig.lake();
     const a = machine(lake, "machine-a");
     await run(a);

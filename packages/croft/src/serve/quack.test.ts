@@ -247,7 +247,7 @@ describe("the listener", () => {
 });
 
 describe("the cap on running Quack queries (D130)", () => {
-  withExt("past serverMode.quackMaxConcurrent a query is refused with a retryable answer while another runs; HTTP readers are not crowded out, and the cap lifts when it ends", async () => {
+  withExt("past serverMode.quackMaxConcurrent a query is refused with a retryable answer while another runs; HTTP readers are not crowded out, and the cap lifts when it ends [slow]", async () => {
     const port = freePort();
     // The first query is far longer than the test needs (a cross join of 400 rows with 50 million), so it holds the only slot
     // until the engine's own time limit ends it: the slot is taken for exactly as long as the test needs, whatever the machine's speed.

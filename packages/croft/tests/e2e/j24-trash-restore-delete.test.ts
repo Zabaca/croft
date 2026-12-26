@@ -96,7 +96,7 @@ function needsConfirmation(r: { code: number | null; json: Envelope }, command: 
 }
 
 describe("journey 24: the trash, delete and restore", () => {
-  test("a. delete --where → confirm → the rows are in the trash, downstream rebuilds → restore puts them back", async () => {
+  test("a. delete --where → confirm → the rows are in the trash, downstream rebuilds → restore puts them back [kept]", async () => {
     const orders = [1, 2, 3, 4, 5, 6].map((id) => order(id, id === 2 || id === 5 ? { customer: "test", status: "test", amount: 0 } : {}));
     const { p } = await shop("/a", orders);
     expect(await count(p)).toBe(6);

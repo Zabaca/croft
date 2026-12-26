@@ -66,7 +66,7 @@ async function running(p: Project, runId: string): Promise<Record<string, any> |
 }
 
 describe("runs and readers (slow: real processes)", () => {
-  test("a run plus a query: an extraction holds no lock; a write step holds it and the query waits, naming the run", async () => {
+  test("a run plus a query: an extraction holds no lock; a write step holds it and the query waits, naming the run [slow]", async () => {
     const p = await built();
     const gate = new Gate().closed();
     gated(p, "feed", "c1/feed", gate);

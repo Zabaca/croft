@@ -777,7 +777,7 @@ export default ingest({ secrets: [KEY], async *rows() { yield [{ id: 1 }]; } });
 
   // What the spec may take `secrets` from without the asset naming them: the top level of the asset's file has run
   // by the time the list is known, so the word has to be seen wherever it is.
-  test("a module spread into the spec, or an object filled in: each way of naming secrets hides the real one", async () => {
+  test("a module spread into the spec, or an object filled in: each way of naming secrets hides the real one [slow]", async () => {
     await withReal("CROFT_KIT_FORMS", async () => {
       const key = `const KEY = "CROFT_KIT_FORMS";`;
       const spread = (from: string) => `import { ingest } from "@zabaca/croft";

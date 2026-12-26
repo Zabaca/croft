@@ -5,10 +5,10 @@
 # accepts that only from GitHub-hosted runners, with npm >= 11.5.1, and adds provenance because the repository
 # is public (it then requires package.json's repository.url to name this repository, which it does).
 #
-# Two jobs, so what is published is byte for byte what was packed: `pack` checks the tag, refuses unless main's CI ran the whole suite and passed on the tagged
-# commit, and packs it, and `publish` uploads that tarball. The suite is not run again here (DESIGN.md D196): the commit was tested by
-# ci.yml on its push to main, and scripts/release-gate.ts asks GitHub for that run's result and waits, within a limit, for one still
-# running. It is packed with `npm pack`, as 0.1.0 to 0.2.1 were by hand: it runs `prepack` (the read client's build,
+# Two jobs, so what is published is byte for byte what was packed: `pack` checks the tag, refuses unless ci.yml's full set ran and passed on
+# main at the tagged commit, and packs it, and `publish` uploads that tarball. The suite is not run again here (DESIGN.md D196, D226): the
+# full set is the daily run, or one started by hand with `gh workflow run ci.yml --ref main` (a push to main runs the quick set, which does
+# not count), and scripts/release-gate.ts asks GitHub for that run's result and waits, within a limit, for one still running. It is packed with `npm pack`, as 0.1.0 to 0.2.1 were by hand: it runs `prepack` (the read client's build,
 # scripts/build-read.ts) and writes bin/croft.mjs with mode 755, where `bun pm pack` copies the checkout's 777.
 #
 # A run publishes only from a tag. The manual run (workflow_dispatch) is for running a release again, from the tag's ref
@@ -24,7 +24,7 @@ jobs:
   pack:
     if: github.ref_type == 'tag'
     runs-on: ubuntu-24.04
-    # Up to 90 minutes of that is the wait for main's CI (scripts/release-gate.ts), which is usually done before a tag is pushed.
+    # Up to 90 minutes of that is the wait for the full run (scripts/release-gate.ts), which is usually done before a tag is pushed.
     timeout-minutes: 105
     permissions:
       contents: read
@@ -59,9 +59,9 @@ jobs:
           else
             echo "publish=yes" >> "$GITHUB_OUTPUT"
           fi
-      # What is packed is what main's CI tested (DESIGN.md D196): the push to main at this commit, ci.yml's whole run, passed. Read-only
+      # What is packed is what the full set tested (DESIGN.md D196, D226): a full run of ci.yml on main at this commit, passed. Read-only
       # (`actions: read`); nothing here can change a run.
-      - name: main's CI passed on this commit
+      - name: a full run passed on this commit
         if: steps.state.outputs.publish == 'yes'
         working-directory: packages/croft
         env:

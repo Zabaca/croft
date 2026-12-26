@@ -27,7 +27,7 @@ const DAY = 86_400_000;
 const at = (ms: number) => new Date(ms).toISOString();
 
 describe("croft doctor on a lake", () => {
-  maybe("says where the lake is and who wrote it; warns when another machine has written since this machine's last write, also after this machine wrote over it, for 7 days", async () => {
+  maybe("says where the lake is and who wrote it; warns when another machine has written since this machine's last write, also after this machine wrote over it, for 7 days [slow]", async () => {
     const l = await lakeProject("local", { extensionDir: ready.dir });
     type Check = { id: string; status: string; text: string; details: Record<string, unknown>; code?: string };
     const T0 = Date.now();
