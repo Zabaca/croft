@@ -5,7 +5,7 @@
 import { afterAll, beforeAll, expect, test } from "bun:test";
 import { readdirSync, readFileSync } from "node:fs";
 import { join } from "node:path";
-import { cleanupAll, findProblem, initProject, json, type MockApi, mockApi, type Project, show } from "./harness.ts";
+import { LAKE, trashOf, trashVersions, cleanupAll, findProblem, initProject, json, type MockApi, mockApi, type Project, show } from "./harness.ts";
 
 let api: MockApi;
 let spent: { p: Project; token: string } | undefined;
@@ -73,12 +73,14 @@ test("journey 4: SHRINK_GUARD → --allow-shrink gives a token (exit 5) → crof
   const step = done.json.data.result.steps[0];
   expect(step).toMatchObject({ asset: "taxi_zones", status: "ok", trashed: { rows: 6 }, rows: { total: 0, deleted: 6 } });
   expect((await p.rows("select count(*) n from taxi_zones"))[0]!.n).toBe(0);
-  const trash = readdirSync(join(p.stateDir, "trash", "taxi_zones")).filter((f) => f.endsWith(".duckdb"));
-  expect(trash).toHaveLength(1);
-  expect(String(step.trashed.path)).toContain(join("trash", "taxi_zones"));
-  const sidecar = readdirSync(join(p.stateDir, "trash", "taxi_zones")).find((f) => f.endsWith(".json"));
-  expect(sidecar).toBeDefined();
-  expect(JSON.parse(readFileSync(join(p.stateDir, "trash", "taxi_zones", sidecar!), "utf8"))).toMatchObject({ rows: 6 });
+  expect(await trashVersions(p, "taxi_zones")).toHaveLength(1);
+  expect(String(step.trashed.path)).toContain(trashOf("taxi_zones"));
+  // A file warehouse writes a sidecar beside its file.
+  if (!LAKE) {
+    const sidecar = readdirSync(join(p.stateDir, "trash", "taxi_zones")).find((f) => f.endsWith(".json"));
+    expect(sidecar).toBeDefined();
+    expect(JSON.parse(readFileSync(join(p.stateDir, "trash", "taxi_zones", sidecar!), "utf8"))).toMatchObject({ rows: 6 });
+  }
 
   spent = { p, token: c.token };
 

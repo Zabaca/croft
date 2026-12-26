@@ -46,6 +46,7 @@ import {
   args, asciiLower, type AstNode, charIndex, collect, constant, finiteJson, foreignQueryNode, literal, location, looksLikePath, positional, stringOf, TABLE_ARGUMENT_FUNCTIONS, tableArguments,
   type Use, walk,
 } from "./ast.ts";
+import { ASIDE_PREFIX } from "../safety/aside.ts";
 import { pivotWithoutValuesIn } from "./lex.ts";
 
 export interface GateOptions {
@@ -196,6 +197,8 @@ export interface CatalogSnapshot {
   views: ReadonlySet<string>;
   others: ReadonlySet<string>;
   builtin: ReadonlySet<string>;
+  /** main holds a table a lake's trash set aside (D222): a listing then leaves such tables out. */
+  setAside?: true;
 }
 
 /** One row of duckdb_tables() or duckdb_views(), as loadCatalog (sql/gate.ts) reads it. */
@@ -217,16 +220,23 @@ export function catalogOf(rows: readonly CatalogRow[], current: string): Catalog
   const views = new Set<string>();
   const others = new Set<string>();
   const builtin = new Set<string>();
+  let setAside = false;
   for (const r of rows) {
     const name = asciiLower(r.name);
     if ((r.database === "system" || r.database === "temp") && (r.schema === "main" || r.schema === "pg_catalog")) builtin.add(name);
     const mine = r.schema === "main" && r.database === r.current && !r.temporary;
+    // A table of croft's own in main (a lake's trash sets tables aside there, D222) is none of the project's: the serve
+    // profile refuses it. No asset's name starts with an underscore.
+    if (r.kind === "table" && mine && name.startsWith("_croft_")) {
+      setAside ||= name.startsWith(ASIDE_PREFIX);
+      continue;
+    }
     if (r.kind === "table" && mine) userTables.add(name);
     else if (r.kind === "view" && mine && !r.internal) views.add(name);
     if (r.kind === "table" && mine) continue;
     if (r.schema === "main" || r.schema === "pg_catalog") others.add(name); // reachable unqualified
   }
-  return { current: asciiLower(current), userTables, views, others, builtin };
+  return { current: asciiLower(current), userTables, views, others, builtin, ...(setAside ? { setAside } : {}) };
 }
 
 /**
@@ -344,7 +354,24 @@ export function decide(i: GateInputs): GateVerdict {
   }
   const checker = new Checker(sql, o, i);
   checker.check(stmt);
-  return { ast: stmt, sql: checker.rewrite ?? sql, tables: [...checker.read] };
+  // Only where there can be such a table: a lake's query, or a catalog that has one.
+  const listed = (o.profile === "query" && o.lake) || (o.profile === "serve" && i.catalog?.setAside) ? withoutSetAside(stmt) : null;
+  return { ast: stmt, sql: checker.rewrite ?? listed ?? sql, tables: [...checker.read] };
+}
+
+/** A listing of tables asked for on its own (SHOW TABLES, SHOW ALL TABLES, a bare DESCRIBE), as the same listing without
+ *  the tables a lake's trash has set aside (D222) and what it keeps about them; null for any other query, which may name
+ *  one. */
+function withoutSetAside(stmt: SelectAst): string | null {
+  if (!bareShow(stmt, ["SHOW_SPECIAL", "SHOW_FROM"])) return null;
+  const shows = collect(stmt).uses.flatMap((u) => (u.kind === "show" ? [lower(u.name)] : []));
+  const expanded = shows.includes("__show_tables_expanded");
+  if (!expanded && !shows.includes("tables") && !shows.includes("__show_from")) return null;
+  // Written again from what was parsed: a `;` or a comment after the statement would end the query around it.
+  const from = (stmt.node as { from_table?: { show_type?: string; catalog_name?: string; schema_name?: string } }).from_table;
+  const of = [from?.catalog_name, from?.schema_name].filter((n): n is string => !!n).map((n) => `"${n.replaceAll('"', '""')}"`);
+  const shown = expanded ? "SHOW ALL TABLES" : from?.show_type === "SHOW_FROM" ? `SHOW TABLES FROM ${of.join(".")}` : "SHOW TABLES";
+  return `SELECT * FROM (${shown}) WHERE NOT starts_with(name, '${ASIDE_PREFIX}')${expanded ? ` AND "schema" <> '_croft_trash'` : ""}`;
 }
 
 // ---- AST helpers (the walk is sql/ast.ts) -----------------------------------------------------------------
@@ -426,11 +453,11 @@ function listSize(name: string, list: Node[]): number | null | "unknown" {
 
 /** Whether the statement is `SHOW TABLES` and nothing more: a select of everything from that one SHOW, with no clause,
  *  modifier or CTE around it. */
-function bareShowTables(stmt: SelectAst): boolean {
+function bareShow(stmt: SelectAst, types: readonly string[]): boolean {
   const node = stmt.node as { type?: unknown; from_table?: AstNode; where_clause?: unknown; modifiers?: unknown[]; select_list?: AstNode[]; cte_map?: { map?: unknown[] };
     group_expressions?: unknown[]; group_sets?: unknown[]; having?: unknown; qualify?: unknown; sample?: unknown };
   const from = node.from_table;
-  return node.type === "SELECT_NODE" && from?.type === "SHOW_REF" && from.show_type === "SHOW_SPECIAL" && from.query == null
+  return node.type === "SELECT_NODE" && from?.type === "SHOW_REF" && types.includes(String(from.show_type)) && from.query == null
     && node.select_list?.length === 1 && node.select_list[0]!.class === "STAR" && !node.where_clause && !node.having && !node.qualify && !node.sample
     && !(node.modifiers?.length) && !(node.cte_map?.map?.length) && !(node.group_expressions?.length) && !(node.group_sets?.length);
 }
@@ -474,7 +501,7 @@ class Checker {
     }
     if (this.serve) this.lists(stmt);
     if (this.key && this.sawShowTables) {
-      if (!bareShowTables(stmt)) {
+      if (!bareShow(stmt, ["SHOW_SPECIAL"])) {
         throw this.serveDenied("SHOW TABLES inside a larger query", undefined, "is not available to a key; run SHOW TABLES on its own",
           "SHOW TABLES on its own lists the tables shared with this key");
       }

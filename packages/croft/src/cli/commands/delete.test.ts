@@ -5,7 +5,7 @@ import { closeAllWarehouses } from "../../db/warehouse.ts";
 import { type CatalogAsset, getCatalog, putCatalog } from "../../history/catalog.ts";
 import { listLeases, tryAcquire } from "../../history/leases.ts";
 import { cliEnv, cli as spawnCli } from "../../run/testkit.ts";
-import { deletedByCroft, listTrash, versionNote } from "../../safety/trash.ts";
+import { deletedByCroft, listTrash, trashDir, versionNote } from "../../safety/trash.ts";
 import { deleteCommand, MAINTAIN_WAITS, prompter } from "./delete.ts";
 import { cleanup, cli, DEAD, makeProject, runsDb, seed, STATE, type TestProject, writeFiles } from "./inspect-testkit.ts";
 
@@ -96,7 +96,7 @@ describe("croft delete <asset>", () => {
     const db = runsDb(p.stateDir);
     try {
       expect(getCatalog(db, "orders")).toBeNull();
-      expect(versionNote(v!.path, "catalog")).toMatchObject({ asset: "orders", behavior: "updates rows by id" });
+      expect(versionNote(p.stateDir, v!.path, "catalog")).toMatchObject({ asset: "orders", behavior: "updates rows by id" });
       const run = db.getRun(r.json.data.result.runId)!;
       expect(run).toMatchObject({ trigger: "confirm", human: true, argv: ["delete", "orders"], status: "succeeded" });
       const step = db.latestStep("orders")!;
@@ -268,7 +268,7 @@ describe("croft delete: the scheduler, readers and tokens (R41-06, R41-11)", () 
       db.finishStep(run.id, "orders", 0, { status: "skipped", reason: "held" });
       expect(deletedByCroft(db, "orders")).toBe(true);
       const [v] = listTrash(p.stateDir, "orders");
-      expect(versionNote(v!.path, "approvedCodeHash")).toBe("hash-1");
+      expect(versionNote(p.stateDir, v!.path, "approvedCodeHash")).toBe("hash-1");
     } finally {
       db.close();
     }
@@ -407,4 +407,86 @@ describe("croft delete: names and leases", () => {
       db.close();
     }
   }, 30_000);
+});
+
+describe("croft delete --no-undo", () => {
+  /** A delete that keeps a version, confirmed: what --no-undo then removes too. */
+  async function agreed(p: TestProject, args: string[]) {
+    const asked = await cli([...args, "--json"], { cwd: p.root, env });
+    expect(asked.exit, asked.stdout).toBe(5);
+    const done = await cli(["confirm", asked.json.confirmation.token, "--json"], { cwd: p.root, env });
+    expect(done.exit, done.stdout).toBe(0);
+    return { asked, done };
+  }
+
+  test("says first that nothing brings the rows back, then deletes without a copy and removes the copies kept before", async () => {
+    const p = await project();
+    await agreed(p, ["delete", "orders", "--where", "id = 0"]);
+    expect(listTrash(p.stateDir, "orders")).toHaveLength(1);
+    const asked = await cli(["delete", "orders", "--no-undo"], { cwd: p.root, env });
+    expect(asked.exit).toBe(5);
+    const token = /croft confirm (c_[0-9a-f]{6})/.exec(asked.stdout)![1]!;
+    expect(asked.stdout).toContain([
+      "needs confirmation: delete orders, the whole table: 4 rows, keeping no copy",
+      "  then:  no copy is kept: croft restore cannot bring the rows back, and the 1 version of orders already in the trash is removed with them and cannot be restored either",
+      "         it is not erasure: backups made before still hold the rows",
+    ].join("\n"));
+    expect(asked.stdout).toContain("fix: then no copy is kept: croft restore cannot bring the rows back");
+    const done = await cli(["confirm", token], { cwd: p.root, env });
+    expect(done.exit, done.stdout).toBe(0);
+    expect(done.stdout).toContain("ok    orders   deleted the whole table (4 rows)");
+    expect(done.stdout).toContain("no copy was kept, and 1 version of orders was removed from the trash");
+    expect(done.stdout).not.toContain("in the trash:");
+    expect(await q(p.database, `SELECT table_name t FROM duckdb_tables() WHERE schema_name = 'main' ORDER BY 1`)).toEqual([{ t: "daily" }]);
+    expect(listTrash(p.stateDir, "orders")).toEqual([]);
+    expect(existsSync(trashDir(p.stateDir, "orders"))).toBe(false);
+    const db = runsDb(p.stateDir);
+    try {
+      expect(db.listRuns().at(0)!.argv).toEqual(["delete", "orders", "--no-undo"]);
+      expect(db.latestStep("orders")).toMatchObject({ reason: "deleted", status: "ok" });
+      expect(deletedByCroft(db, "orders")).toBe(true);
+    } finally {
+      db.close();
+    }
+    // Nothing is offered that cannot be done.
+    for (const args of [["query", "from orders"], ["status"], ["describe", "orders"]]) {
+      const r = await cli(args, { cwd: p.root, env });
+      expect(r.stdout + r.stderr, args.join(" ")).not.toContain("croft restore orders");
+      if (args[0] === "status") expect(r.stdout).toContain("deleted (no copy was kept)");
+    }
+    expect((await cli(["restore", "orders", "--json"], { cwd: p.root, env })).exit).not.toBe(0);
+  });
+
+  test("the token and the impact are of the delete without a copy; --json says what was removed", async () => {
+    const p = await project();
+    const { asked, done } = await agreed(p, ["delete", "orders", "--no-undo"]);
+    expect(asked.json.confirmation).toMatchObject({ command: "croft delete orders --no-undo", impact: { action: "delete the whole table, keeping no copy", rows: 5, versions: 0 } });
+    expect(asked.json.confirmation.impact.trashPath).toBeUndefined();
+    expect(done.json.data.result).toMatchObject({ status: "deleted", rows: 5, trashed: null, keptNoCopy: { versions: 0 } });
+    expect(listTrash(p.stateDir)).toEqual([]);
+  });
+
+  test("with --where: those rows go, no copy of them, and the versions kept before go too", async () => {
+    const p = await project();
+    await agreed(p, ["delete", "orders", "--where", "id = 0"]);
+    const { asked, done } = await agreed(p, ["delete", "orders", "--where", "amount >= 30", "--no-undo"]);
+    expect(asked.json.confirmation.command).toBe("croft delete orders --where 'amount >= 30' --no-undo");
+    expect(asked.json.confirmation.impact).toMatchObject({ action: "delete the rows where amount >= 30, keeping no copy", rows: 2, versions: 1 });
+    expect(done.json.data.result).toMatchObject({ rows: 2, rowsAfter: 2, trashed: null, keptNoCopy: { versions: 1 } });
+    expect(await ids(p)).toEqual([1, 2]);
+    expect(await q(p.database, `SELECT row_count::INT n FROM _croft.assets WHERE name = 'orders'`)).toEqual([{ n: 2 }]);
+    expect(listTrash(p.stateDir)).toEqual([]);
+  });
+
+  test("a table written since the impact was counted is not deleted, and its versions stay", async () => {
+    const p = await project();
+    await agreed(p, ["delete", "orders", "--where", "id = 0"]);
+    const token = (await cli(["delete", "orders", "--no-undo", "--json"], { cwd: p.root, env })).json.confirmation.token as string;
+    await closeAllWarehouses();
+    await seed(p.database, [`INSERT INTO orders VALUES (5, 50, now())`]);
+    const r = await cli(["confirm", token, "--json"], { cwd: p.root, env });
+    expect(r.json.problems[0].code).toBe("CONFIRMATION_STALE");
+    expect(await ids(p)).toEqual([1, 2, 3, 4, 5]);
+    expect(listTrash(p.stateDir, "orders")).toHaveLength(1);
+  });
 });

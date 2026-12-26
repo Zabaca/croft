@@ -181,8 +181,8 @@ export function shrinkCommand(asset: string): string {
 
 /** The impact of overriding the shrink guard: every current row goes to the trash first. Its hash covers the
  *  asset, the action and the rows at stake, so a table that changed since the token was made is stale. */
-export function shrinkImpact(stateDir: string, asset: string, rowsBefore: number): Impact {
-  return { asset, action: SHRINK_ACTION, rows: rowsBefore, trashPath: plannedTrashPath(stateDir, asset), downstream: [] };
+export function shrinkImpact(stateDir: string, asset: string, rowsBefore: number, lake = false): Impact {
+  return { asset, action: SHRINK_ACTION, rows: rowsBefore, trashPath: plannedTrashPath(stateDir, asset, { lake }), downstream: [] };
 }
 
 // ---------------------------------------------------------------------------------------------------------
@@ -787,7 +787,7 @@ export async function runIngest(i: IngestInput): Promise<IngestOutcome> {
       why = `allowShrink: true (${runId})`;
     } else {
       const decision = await i.confirm!({
-        asset, action: "allow_shrink", command: shrinkCommand(asset), impact: shrinkImpact(stateDir, asset, rowsBefore), problem: err.problem,
+        asset, action: "allow_shrink", command: shrinkCommand(asset), impact: shrinkImpact(stateDir, asset, rowsBefore, warehouse.isLake), problem: err.problem,
       });
       if (decision.kind === "declined") throw err;
       if (decision.kind === "pending") {

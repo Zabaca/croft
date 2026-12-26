@@ -326,6 +326,9 @@
         "files": {
           "type": "number"
         },
+        "versions": {
+          "type": "number"
+        },
         "asOf": {
           "type": "string"
         },
@@ -431,9 +434,6 @@
             "windowStart": {
               "type": "number"
             },
-            "versions": {
-              "type": "number"
-            },
             "pinned": {
               "type": "number"
             },
@@ -444,17 +444,13 @@
           "required": [
             "window",
             "windowStart",
-            "versions",
             "pinned",
             "latest"
           ],
           "additionalProperties": false
         },
-        "assets": {
-          "type": "object",
-          "additionalProperties": {
-            "type": "number"
-          }
+        "waitingUntil": {
+          "type": "string"
         },
         "pins": {
           "type": "array",
@@ -470,6 +466,9 @@
         },
         "supersededLogRows": {
           "type": "number"
+        },
+        "trash": {
+          "$ref": "#/$defs/TrashHeld"
         }
       },
       "required": [
@@ -478,10 +477,10 @@
         "total",
         "kept",
         "because",
-        "assets",
         "pins",
         "expiryOptions",
-        "supersededLogRows"
+        "supersededLogRows",
+        "trash"
       ],
       "additionalProperties": false
     },
@@ -622,6 +621,9 @@
         "after": {
           "$ref": "#/$defs/LakeStats"
         },
+        "trash": {
+          "$ref": "#/$defs/TrashHeld"
+        },
         "plan": {
           "type": "object",
           "properties": {
@@ -640,9 +642,6 @@
                 "windowStart": {
                   "type": "number"
                 },
-                "versions": {
-                  "type": "number"
-                },
                 "pinned": {
                   "type": "number"
                 },
@@ -653,17 +652,10 @@
               "required": [
                 "window",
                 "windowStart",
-                "versions",
                 "pinned",
                 "latest"
               ],
               "additionalProperties": false
-            },
-            "assets": {
-              "type": "object",
-              "additionalProperties": {
-                "type": "number"
-              }
             },
             "expired": {
               "type": "number"
@@ -673,10 +665,12 @@
             "kept",
             "total",
             "because",
-            "assets",
             "expired"
           ],
           "additionalProperties": false
+        },
+        "waitingUntil": {
+          "type": "string"
         }
       },
       "required": [
@@ -794,6 +788,26 @@
         "tookMs",
         "attempts",
         "did"
+      ],
+      "additionalProperties": false
+    },
+    "TrashHeld": {
+      "type": "object",
+      "properties": {
+        "versions": {
+          "type": "number"
+        },
+        "rows": {
+          "type": "number"
+        },
+        "bytes": {
+          "type": "number"
+        }
+      },
+      "required": [
+        "versions",
+        "rows",
+        "bytes"
       ],
       "additionalProperties": false
     }

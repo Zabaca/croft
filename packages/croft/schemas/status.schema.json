@@ -519,6 +519,9 @@
         "files": {
           "type": "number"
         },
+        "versions": {
+          "type": "number"
+        },
         "asOf": {
           "type": "string"
         },
@@ -1143,6 +1146,9 @@
           }
         },
         "deleted": {
+          "const": true
+        },
+        "keptNoCopy": {
           "const": true
         },
         "drift": {

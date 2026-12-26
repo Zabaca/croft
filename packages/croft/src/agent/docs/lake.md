@@ -124,8 +124,8 @@ start or within the hour. `croft serve` asks when `/status` is requested, at mos
 Each run is recorded in the lake as it ends, so every machine has it: `croft logs --runs`, `croft logs <asset>` and
 `croft wait` show another machine's runs, a failed step with its error and the last 200 lines of its log (64 KB, secrets
 redacted). That is all of a log that leaves its machine, and it is rows of the catalog, not files in the bucket. A
-confirmation asked for on one machine is confirmed on another, once. A `restore` is confirmed where the trash is: each
-machine keeps its own, the asking names the machine, and confirming elsewhere is refused with that name. Request budgets
+confirmation asked for on one machine is confirmed on another, once, a `restore` among them: the trash is in the lake
+(croft docs trash). Only a restore of a file this machine's trash still holds is confirmed on this machine. Request budgets
 (`croft docs HTTP_BUDGET_SPENT`) count what every machine sent, to the minute; a run that was killed leaves its count on
 its own machine. Maintenance has one clock. Those times, and the ages snapshots are expired by, are judged by the
 lake's Postgres clock: a machine whose own clock is wrong spends the same budget, ends the same tokens and expires no
@@ -156,9 +156,7 @@ The lake keeps 90 days of history and always the last 20 runs of each job; the m
 A job may say how long it can go without a good run, with `"jobs": {"nightly": {"overdueAfterHours": 26}}` in
 croft.json (`croft docs JOB_OVERDUE`).
 
-What stays on its machine: the whole logs, the scheduler's approvals and state, and the trash. The trash holds croft's
-undo copies, and they stay on the machine that made them: `croft restore` is run there, and a machine that is lost or
-wiped takes its copies with it (the lake's snapshots are the second way back, croft docs trash). A run made before this
+What stays on its machine: the whole logs, and the scheduler's approvals and state. A run made before this
 croft stays on the machine that ran it, so `croft status` shows a write no history has as `2 h ago, elsewhere`, with no
 run id.
 
@@ -271,11 +269,12 @@ lake's maintenance itself, one step at a time, in this order:
   rewrite   files that are mostly deleted rows are rewritten
   cleanup   the files nothing refers to are deleted at once (DuckLake waits 2 days by default)
 
-What a pass keeps is the trash's promise (croft docs trash), and it is not a setting: every snapshot of the last 30
-days (and an hour more, so that a clock a little off, croft's or the catalog's, does not move the edge), the newest snapshot before them (the state when the window began), each asset's 5 newest versions however old (a
-version is a snapshot in which the asset's table changed), and every snapshot the trash pins (the one a trashed version
-was taken from). Everything else is expired. Nothing the promise keeps is ever deleted: a kept version reads back
-exactly, and a version outside both limits is gone. A person reads one with `AT (TIMESTAMP => '2026-10-20 12:00')` in
+What a pass keeps is the trash's promise (croft docs trash), and it is not a setting: 30 days. Every snapshot of the
+last 30 days stays (and an hour more, so that a clock a little off, croft's or the catalog's, does not move the edge),
+the newest snapshot before them (the state when the window began), the newest of all, and any that a trash file of this
+machine still names. Everything else is expired, however few versions a table has left. The first pass that would
+expire something on a lake waits 7 days, and says so (TRASH_RETENTION_CHANGE). A kept version reads back exactly. A
+person reads one with `AT (TIMESTAMP => '2026-10-20 12:00')` in
 `croft query` (or their own DuckDB, where `FROM lake.snapshots()` lists the versions and `AT (VERSION => 41)` names one);
 a snapshot that was expired answers "No snapshot found".
 
@@ -300,7 +299,8 @@ own does, because croft cannot vouch for them: a pass never does it, and they ar
 croft never calls CHECKPOINT on a lake and never sets an option on one (a test holds both, and the warehouse refuses the
 statements). CHECKPOINT runs DuckLake's maintenance from the lake's stored options, so an age-based expiry set by anyone
 would expire a snapshot the trash pinned, and it deletes any file in the folder that is not the lake's. `croft doctor`
-warns with LAKE_EXPIRY_OPTION when an age-based expiry is set on the lake; croft's own pass ignores it.
+warns with LAKE_EXPIRY_OPTION when an age-based expiry is set on the lake; croft's own pass ignores it. A pass also
+moves the trash files this machine still has into the lake, and drops the versions older than 30 days.
 
 The prune step is croft's own housekeeping: every run appends a row for each asset's state to the bookkeeping log, and the
 views croft reads show only the newest row of each key, so the older rows are read by nothing and make every read and write
@@ -310,7 +310,7 @@ is one row for each live key; what the views show is the same before and after, 
 `croft doctor` and `croft status` show when maintenance last worked and what the lake holds: snapshots, files, the
 tables that keep small inserts inside the catalog, and files freed but not yet deleted. What it does to a lake of five
 assets run hourly: after a week the catalog held 842 snapshots, 839 files and 181 inlined tables; a pass takes about a
-second and leaves, once the week is older than 30 days, 28 snapshots, 26 files and 18 tables, and in a steady state
+second and leaves, once the week is older than 30 days, 3 snapshots, 7 files and 13 tables, and in a steady state
 (30 days of hourly runs kept) it takes 0.2 to 0.5 s. Those figures were measured when the flush took every schema; the
 fall in tables that keep rows inside the catalog now holds for the assets' schema (`main`) only. croft's own bookkeeping
 tables (`_croft`) stay inlined, so a count of such tables from `croft doctor` includes them and is that much higher than
@@ -370,7 +370,7 @@ USE lake;
   `postgres_scanner.duckdb_extension` and `httpfs.duckdb_extension`) in place of each INSTALL.
 
   They then query the tables, and `FROM lake.snapshots()` or `SELECT ... FROM t AT (VERSION => <n>)` show the lake as it
-  was, for every version the maintenance keeps (30 days, and each table's 5 newest versions). An attempt to write a table, or a file in the bucket, is refused (by the attach, by the store, by Postgres).
+  was, for every version the maintenance keeps (30 days). An attempt to write a table, or a file in the bucket, is refused (by the attach, by the store, by Postgres).
   Never give an analyst the writer's login or key, and never put a password in the ATTACH text: it shows in errors and
   in `duckdb_databases()`.
 
@@ -455,8 +455,8 @@ What the move does, in order, and what it proves:
 - Last, it sets `"enabled": true` in croft.json: one token replaced in your text, written whole by a rename.
 
 What moves: the tables and their rows, and croft's records of them, so `croft status` shows the same staleness and the
-next run does only what it would have done on the file. What stays where it is: the trash (local files; `croft restore`
-brings a version back into the lake), run history, schedules and approvals (runs.sqlite), asset files and .env. What does
+next run does only what it would have done on the file. What stays where it is: the trash (local files, which `croft
+restore` brings back into the lake, until the next maintenance pass moves them there), run history, schedules and approvals (runs.sqlite), asset files and .env. What does
 not come along: time travel (a file keeps none, so the lake's history starts with the move) and anything in the file that
 is not a table of `main` (views, macros, sequences, indexes, types, tables of other schemas), which the question names.
 

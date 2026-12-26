@@ -60,6 +60,13 @@ export default ingest({
 interface Shop { p: Project; state: { orders: Order[]; delayMs: number }; path: string }
 let routes = 0;
 
+/** The versions of `orders` in the trash, which croft restore lists. */
+async function versions(p: Project): Promise<number> {
+  const listed = await run(p, ["restore"]);
+  expect(listed.code, show(listed)).toBe(0);
+  return (listed.json.data.versions as { asset: string }[]).filter((v) => v.asset === "orders").length;
+}
+
 async function shop(kind: "local" | "postgres", orders: Order[]): Promise<Shop> {
   const state = { orders, delayMs: 0 };
   const path = `/lake${++routes}/orders`;
@@ -123,7 +130,7 @@ for (const kind of ["local", "postgres"] as const) {
       const killed = await p.croft(["confirm", asked.json.confirmation.token], { env: { ...EXT, CROFT_FAULT: "between_trash_and_drop" } });
       expect(killed.code).not.toBe(0);
       expect((await view(p)).rows).toBe(4);
-      expect(readdirSync(join(p.stateDir, "trash", "orders")).filter((f) => f.endsWith(".duckdb")).length).toBeGreaterThanOrEqual(1);
+      expect(await versions(p)).toBe(0); // the version is written by the delete's own transaction (D222): no delete, no version
       const again = await run(p, ["delete", "orders"]);
       expect(again.code, show(again)).toBe(5);
       expect((await run(p, ["confirm", again.json.confirmation.token])).code).toBe(0);
@@ -136,6 +143,7 @@ for (const kind of ["local", "postgres"] as const) {
       const ask2 = await run(p, ["restore", "orders"]);
       expect((await run(p, ["confirm", ask2.json.confirmation.token])).code).toBe(0);
       expect(await view(p)).toMatchObject({ rows: 4, recorded: 4 });
+      expect(await versions(p)).toBe(1); // the one delete that happened
     }, 300_000);
 
     test.concurrent("e. kill -9 between the trash and the reset of a rebuild: the table is whole, and a new confirmation finishes it", async () => {
@@ -146,13 +154,13 @@ for (const kind of ["local", "postgres"] as const) {
       expect(asked.code, show(asked)).toBe(5);
       const killed = await p.croft(["confirm", asked.json.confirmation.token], { env: { ...EXT, CROFT_FAULT: "between_trash_and_reset" } });
       expect(killed.code).not.toBe(0);
-      expect(readdirSync(join(p.stateDir, "trash", "orders")).filter((f) => f.endsWith(".duckdb")).length).toBe(1);
-      expect(await view(p)).toMatchObject({ rows: 3, recorded: 3, written: 3 }); // the trash committed, the table did not change
+      expect(await versions(p)).toBe(0); // no rebuild, no version
+      expect(await view(p)).toMatchObject({ rows: 3, recorded: 3, written: 3 }); // the table did not change
       const again = await run(p, ["run", "orders", "--rebuild"]);
       expect(again.code, show(again)).toBe(5);
       expect((await run(p, ["confirm", again.json.confirmation.token])).code).toBe(0);
       expect(await view(p)).toMatchObject({ rows: 4, recorded: 4 }); // refetched whole
-      expect(readdirSync(join(p.stateDir, "trash", "orders")).filter((f) => f.endsWith(".duckdb")).length).toBe(2);
+      expect(await versions(p)).toBe(1);
     }, 300_000);
   });
 

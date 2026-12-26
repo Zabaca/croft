@@ -10,7 +10,7 @@
 //   g. croft backup copies the lake (slice 3);
 //   f. the same fixtures in a file and in a lake give the same tables, row counts and bookkeeping counts (acceptance 2).
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
-import { existsSync, readdirSync } from "node:fs";
+import { existsSync } from "node:fs";
 import { join } from "node:path";
 import { lakeRigReady, type LakeRig, localLakeBlock, startLakeRig, useLake } from "../../src/db/lake-testkit.ts";
 import { cleanupAll, type Envelope, initProject, type Project, show } from "./harness.ts";
@@ -100,7 +100,7 @@ for (const kind of ["local", "postgres"] as const) {
       expect(total).toBe(120);
     }, 120_000);
 
-    test("c. delete, then restore, round-trips the table exactly from the local trash (acceptance 9)", async () => {
+    test("c. delete, then restore, round-trips the table exactly from the trash (acceptance 9)", async () => {
       const before = (await run(p, ["query", "select * from example_sales order by order_id", "--limit", "1000"])).json.data.rows;
       await confirmed(p, ["delete", "example_sales"]);
       const gone = await run(p, ["query", "select count(*) from example_sales"]);
@@ -108,7 +108,10 @@ for (const kind of ["local", "postgres"] as const) {
       await confirmed(p, ["restore", "example_sales"]);
       const after = (await run(p, ["query", "select * from example_sales order by order_id", "--limit", "1000"])).json.data.rows;
       expect(after).toEqual(before);
-      expect(readdirSync(join(p.stateDir, "trash", "example_sales")).some((f) => f.endsWith(".duckdb"))).toBe(true);
+      // The trash is in the lake (D222): no file on this machine.
+      expect(existsSync(join(p.stateDir, "trash", "example_sales"))).toBe(false);
+      const listed = (await run(p, ["restore"])).json.data.versions as { asset: string; path: string }[];
+      expect(listed.map((v) => v.asset)).toContain("example_sales");
     }, 180_000);
 
     test("d. rename moves the table and its bookkeeping", async () => {
@@ -186,7 +189,8 @@ maybe("journey 36 (equal): a file and a lake given the same fixtures hold the sa
     const { project: file } = await initProject("equal-file");
     const lake = await lakeProject("postgres");
     const counts = async (p: Project) => {
-      const tables = (await run(p, ["query", "select table_name from duckdb_tables() where schema_name = 'main' order by 1"])).json.data.rows;
+      // Not the tables a lake's trash has set aside (D222): a file keeps its trash outside the warehouse.
+      const tables = (await run(p, ["query", "select table_name from duckdb_tables() where schema_name = 'main' and not starts_with(table_name, '_croft_trash__') order by 1"])).json.data.rows;
       const rows = (await run(p, ["query", "select name, row_count::INT as row_count from _croft.assets order by name"])).json.data.rows;
       const writes = (await run(p, ["query", "select asset, mode, rows_in::INT as rows_in, added::INT as added, updated::INT as updated, unchanged::INT as unchanged, deleted::INT as deleted from _croft.writes order by loaded_at, asset"])).json.data.rows;
       const cols = (await run(p, ["query", "select asset, name, type from _croft.columns order by asset, name"])).json.data.rows;

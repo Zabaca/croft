@@ -13,7 +13,7 @@ import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { join } from "node:path";
 import {
   cleanupAll, codes, destructiveNext, type Envelope, findProblem, initProject, json, type MockApi, mockApi, type Project, show, stepOf,
-  trashVersions,
+  trashOf, trashVersions,
 } from "./harness.ts";
 
 let api: MockApi;
@@ -116,14 +116,14 @@ describe("journey 25: --rebuild", () => {
     const c = asked.json.confirmation;
     expect(c).toMatchObject({ command: "croft run issues --rebuild", impact: { asset: "issues", action: "ingest; --rebuild refetches from scratch", rows: 5 } });
     expect(c.impact.downstream).toEqual(["open_issues"]);
-    expect(String(c.impact.trashPath)).toContain(join(".croft", "trash", "issues"));
+    expect(String(c.impact.trashPath)).toContain(trashOf("issues"));
     const needs = findProblem(asked.json, "CONFIRMATION_REQUIRED");
     expect(needs?.fix).toMatchObject({ kind: "manual", requiresHuman: true });
     expect(needs?.hint ?? "").toContain(`croft confirm ${c.token}`);
     expect(stepOf(asked.json, "issues")).toMatchObject({ status: "skipped", reason: "needs confirmation" });
     expect(destructiveNext(asked.json)).toEqual([]);
     expect(api.requests(path).length).toBe(before);
-    expect(trashVersions(p, "issues")).toEqual([]);
+    expect(await trashVersions(p, "issues")).toEqual([]);
     expect(await p.rows("select count(*)::INT AS n from issues")).toEqual([{ n: 5 }]);
 
     // croft confirm: the old table goes to the trash, then everything is fetched again with no cursor.
@@ -140,7 +140,7 @@ describe("journey 25: --rebuild", () => {
     // Downstream rebuilt in the same run; the old table waits in the trash.
     expect(stepOf(done.json, "open_issues")).toMatchObject({ status: "ok" });
     expect(await p.rows("select id::INT AS id from open_issues order by id")).toEqual([{ id: 3 }, { id: 5 }]);
-    expect(trashVersions(p, "issues")).toHaveLength(1);
+    expect(await trashVersions(p, "issues")).toHaveLength(1);
     const list = await p.json(["restore"]);
     expect(list.json.data.versions).toEqual([expect.objectContaining({ asset: "issues", kind: "table", rows: 5 })]);
     expect(list.json.data.versions[0].reason).toContain("--rebuild");
@@ -153,7 +153,7 @@ describe("journey 25: --rebuild", () => {
     expect(sql.json.confirmation).toBeUndefined();
     expect(stepOf(sql.json, "open_issues")).toMatchObject({ status: "ok", reason: "requested; from scratch (--rebuild)" });
     expect(stepOf(sql.json, "open_issues").trashed).toBeUndefined();
-    expect(trashVersions(p, "open_issues")).toEqual([]);
+    expect(await trashVersions(p, "open_issues")).toEqual([]);
     expect(codes(sql.json)).not.toContain("CONFIRMATION_REQUIRED");
   }, 180_000);
 
@@ -207,7 +207,7 @@ describe("journey 25: --rebuild", () => {
     expect(calls.slice(7).map((x) => x.prompt)).toEqual(Array(7).fill("v2"));
     expect(calls.slice(7).map((x) => x.id).sort((a, b) => a - b)).toEqual([1, 2, 3, 4, 5, 6, 7]);
     expect(await p.rows("select distinct split_part(label, ':', 1) AS v from issue_labels")).toEqual([{ v: "v2" }]);
-    expect(trashVersions(p, "issue_labels")).toHaveLength(1);
+    expect(await trashVersions(p, "issue_labels")).toHaveLength(1);
     // Nothing is left to process, and nothing is left edited.
     const after = await p.json(["run", "issue_labels"]);
     expect(after.code, show(after)).toBe(0);

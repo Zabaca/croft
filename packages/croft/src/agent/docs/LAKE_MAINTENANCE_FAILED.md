@@ -28,4 +28,5 @@ What to do:
   bucket key (it needs to delete in the lake's folder) rather than changing croft's settings.
 - `croft maintain` runs a pass now, and shows each step. `croft maintain --dry-run` shows what a pass would expire
   without changing anything.
-- Never run CHECKPOINT on the lake or set an expiry option on it to "help": that can expire versions the trash promises.
+- Never run CHECKPOINT on the lake or set an expiry option on it to "help": that can expire history croft
+  promises to keep.

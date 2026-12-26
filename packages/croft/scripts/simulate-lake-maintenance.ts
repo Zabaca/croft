@@ -6,7 +6,7 @@
 //
 // - week: 168 hourly runs, then one pass with `now` the end of the week. Nothing is older than 30 days, so the pass flushes and merges and
 //   expires nothing: it shows what the snapshots cost while all of them are kept.
-// - week-aged: the same week, but ended 40 days ago when the pass is made, so only each asset's 5 newest versions, the state at the start of
+// - week-aged: the same week, but ended 40 days ago when the pass is made, so only the state at the start of
 //   the window and the newest snapshot stay (acceptance 1: the counts fall to what the kept versions need).
 // - month: 30 days of hourly runs (--days) with a pass every 24 hours (the default), the last at the end: what a pass costs while 30 days of
 //   snapshots are kept by the promise; with --days 45, the days after the 30th show the steady state, where each pass expires the oldest day.

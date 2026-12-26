@@ -74,6 +74,8 @@ export interface Impact { asset: string; action: string; rows: number; bytes?: n
   downstream: string[]; estimatedRequests?: number;
   /** For a command that deletes files and no rows (croft maintain --orphans): how many files; `rows` is then 0. */
   files?: number;
+  /** For croft delete --no-undo: the versions of the asset in the trash, which it removes without keeping another. */
+  versions?: number;
   /** The instant the impact was counted as of, when the count depends on one: the cutoff of the files croft maintain --orphans lists, which the
    *  confirmation carries so that the deletion is for the files that were shown. */
   asOf?: string;

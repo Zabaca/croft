@@ -55,6 +55,7 @@ import { lakeOption } from "../db/lake.ts";
 import type { DuckWarehouse, LeaseSql } from "../db/warehouse.ts";
 import type { Lease } from "../db/lake-lease.ts";
 import { renameHistory, syncHistory } from "../history/lake-history.ts";
+import { type RenamedTrash, readLakeTrash, renameLakeTrash } from "../safety/lake-trash.ts";
 import { fillMirror } from "../history/lake-mirror.ts";
 import type { CatalogAsset } from "../history/catalog.ts";
 import { newRunId, RUNS_DB_FILE, RunsDb } from "../history/runs-db.ts";
@@ -886,7 +887,7 @@ const HAS_STATE = `SELECT count(*)::INTEGER AS n FROM duckdb_tables() WHERE sche
  * renamed table, or null when the warehouse has none.
  */
 async function renameInWarehouse(w: DuckWarehouse, runs: RunsDb, plan: RenamePlan, runId: string, moveFile: () => void,
-  point: (at: RenamePoint) => void, signal?: AbortSignal): Promise<{ renamed: boolean; rows: number | null }> {
+  point: (at: RenamePoint) => void, signal?: AbortSignal): Promise<{ renamed: boolean; rows: number | null; trash: RenamedTrash }> {
   const { from, to } = plan;
   const resume = plan.mode === "resume";
   return w.write(`rename ${from} to ${to}`, async (tx) => {
@@ -911,6 +912,15 @@ async function renameInWarehouse(w: DuckWarehouse, runs: RunsDb, plan: RenamePla
         await renameLastGood(tx, from, to, clockNow().toISOString());
         await renameHistory(tx, from, to);
       }
+      // A lake's versions (D222) go by the new name in this transaction, with a table or without one (a deleted asset). A rename
+      // taken up again after it has nothing left under the old name: what is under the new one is then the renamed asset's own.
+      let trash: RenamedTrash = { versions: 0, earlier: null };
+      if (w.isLake && (fromRel === "table" || !resume || (await readLakeTrash(tx)).some((r) => r.asset === from))) {
+        trash = await renameLakeTrash(tx, from, to, {
+          ...(plan.earlier ? { earlier: plan.earlier.name } : {}),
+          taken: async (name) => (await relationOf(tx, db, name)) !== null,
+        });
+      }
       let rows: number | null = null;
       if (fromRel === "table" || toRel === "table") {
         const [c] = await tx.all<{ n: number | bigint }>(`SELECT count(*) AS n FROM ${quoteIdent(db)}.main.${quoteIdent(to)}`);
@@ -920,7 +930,7 @@ async function renameInWarehouse(w: DuckWarehouse, runs: RunsDb, plan: RenamePla
       // the COMMIT leaves only the file moved (the state findRenamed reports, which a second rename finishes).
       moveFile();
       point("rename_before_commit");
-      return { renamed: fromRel === "table", rows };
+      return { renamed: fromRel === "table", rows, trash };
     } finally {
       runs.clearLockHolder();
     }
@@ -1265,9 +1275,14 @@ export async function applyRename(root: string, plan: RenamePlan, o: ApplyRename
 
     // 1. The warehouse (and the file, inside its transaction).
     let table: RenameResult["table"] = { renamed: false, rows: null };
+    /** A lake's versions, which followed in the table's own transaction (D222). */
+    let inLake: RenamedTrash = { versions: 0, earlier: null };
     try {
-      if (warehouse) table = await renameInWarehouse(warehouse, runs, plan, runId, moveFile, point, lake?.signal);
-      else moveFile();
+      if (warehouse) {
+        const { trash, ...renamed } = await renameInWarehouse(warehouse, runs, plan, runId, moveFile, point, lake?.signal);
+        table = renamed;
+        inLake = trash;
+      } else moveFile();
     } catch (e) {
       undoFile();
       throw e;
@@ -1282,7 +1297,10 @@ export async function applyRename(root: string, plan: RenamePlan, o: ApplyRename
     // 3. The trash: an earlier asset's versions of `to` apart first, then the renamed asset's own.
     const kept = plan.earlier ? await moveEarlier(warehouse, stateDir, to, plan.earlier, runId, lake?.signal) : null;
     point("rename_after_earlier");
-    const trash = { ...await moveTrash(warehouse, stateDir, from, to, runId, new Set(plan.earlier?.versions ?? []), lake?.signal), earlier: kept };
+    const files = await moveTrash(warehouse, stateDir, from, to, runId, new Set(plan.earlier?.versions ?? []), lake?.signal);
+    const apart = kept && inLake.earlier ? { ...kept, versions: kept.versions + inLake.earlier.versions }
+      : kept ?? (inLake.earlier ? { ...inLake.earlier, left: [] } : null);
+    const trash = { ...files, versions: files.versions + inLake.versions, earlier: apart };
     point("rename_after_trash");
 
     // 4. The preview.
