@@ -166,7 +166,9 @@ for (const kind of TESTED_KINDS) {
 
   maybe(`journey 37 (${kind} lake): faults of a rename`, () => {
     endsItsGroup();
-    for (const point of ["rename_before_commit", "rename_after_commit", "rename_after_state", "rename_after_earlier", "rename_after_trash"]) {
+    // One point on each side of the commit: the steps after it are local, the same on a file, and killed one by one there
+    // (project/rename.test.ts, cli/commands/rename.test.ts).
+    for (const point of ["rename_before_commit", "rename_after_commit"]) {
       test.concurrent(`f. kill -9 at ${point} of a rename: nothing is lost, and the same rename finishes it [slow]`, async () => {
         const { p } = await shop(kind, [1, 2, 3].map(order));
         p.remove("assets/totals.sql");

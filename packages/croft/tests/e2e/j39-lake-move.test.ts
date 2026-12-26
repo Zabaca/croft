@@ -527,7 +527,9 @@ if (!LAKE) {
   });
 
   describe(`journey 39 (${LAKE} lake): a kill -9 at each point of the move`, () => {
-    for (const point of ["move_after_backup", "move_after_copy", "move_before_switch", "move_after_switch"] as const) {
+    // With the copy in the lake and the project still on the file, and after the switch (D227: nothing is written before the copy,
+    // and the proof between it and the switch writes nothing).
+    for (const point of ["move_after_copy", "move_after_switch"] as const) {
       test(`${point}: the project is on the file or in the lake, never between, and the next move finishes it without copying twice`, async () => {
         const q = await small(`kill-${point}`);
         const sha0 = sha(warehouse(q));
@@ -544,11 +546,10 @@ if (!LAKE) {
           return;
         }
         expect(enabled(q)).toBe(false);
-        // The next move: the lake holds nothing after the backup, and the whole copy after the copy.
+        // The next move finds the whole copy.
         const next = await q.json(["move-to-lake"]);
         expect(next.code, show(next)).toBe(5);
-        expect(next.json.data.mode).toBe(point === "move_after_backup" ? "copy" : "finish");
-        const tag = point === "move_after_backup" ? null : "present";
+        expect(next.json.data.mode).toBe("finish");
         const done = await q.json(["confirm", next.json.confirmation.token]);
         expect(done.code, show(done)).toBe(0);
         expect(done.json.data.result).toMatchObject({ status: "moved", mode: next.json.data.mode, switched: true });
@@ -558,7 +559,6 @@ if (!LAKE) {
         const markers = await q.rows("select key from _croft.meta where key = 'moved_into_lake'");
         expect(markers.length).toBe(1);
         expect((await q.rows("select count(*)::INT as n from _croft.assets_log"))[0]!.n).toBe((rowsBefore["_croft.assets"] as unknown[]).length);
-        void tag;
       }, 600_000);
     }
   });
