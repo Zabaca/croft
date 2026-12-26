@@ -8,7 +8,7 @@ import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { existsSync, readdirSync } from "node:fs";
 import { join } from "node:path";
 import { lakeProject } from "../cli/commands/lake-project-testkit.ts";
-import { type LakeRig, RIG_SECRETS, startLakeRig } from "../db/lake-testkit.ts";
+import { type LakeRig, RIG_SECRETS, startLakeRig, TESTED_KINDS } from "../db/lake-testkit.ts";
 import { ProjectEnv } from "../project/env.ts";
 import { Rigs } from "./key-rig-testkit.ts";
 import { hashKey, newKey } from "./keys.ts";
@@ -32,7 +32,7 @@ afterAll(async () => {
   await lakeRig?.stop();
 });
 
-for (const kind of ["local", "postgres"] as LakeKind[]) {
+for (const kind of TESTED_KINDS) {
   maybe(`the lake readers' lockdown on a ${kind} lake`, () => {
     let s: LakeServe;
     beforeAll(async () => {

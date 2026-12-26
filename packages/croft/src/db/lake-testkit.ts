@@ -200,6 +200,12 @@ export function postgresLakeClock(rig: Pick<LakeRig, "pg">, db: string): LakeClo
 }
 
 export type TestLakeKind = "local" | "postgres";
+/**
+ * The kinds of lake a test that runs once for each runs on (DESIGN.md D227): the one a person can have. A lake with a SQLite catalog is
+ * for croft's own tests (project/lake-config.ts), where it stands in for a lake that needs no Postgres; what is the same on both is
+ * tested once.
+ */
+export const TESTED_KINDS: readonly TestLakeKind[] = ["postgres"];
 
 /** A lake with a writing warehouse, a read-only one, and the clock of its snapshots, with no project around it. */
 export interface TestLake {

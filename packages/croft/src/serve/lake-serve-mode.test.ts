@@ -9,7 +9,7 @@ import { join } from "node:path";
 import { cli } from "../cli/commands/inspect-testkit.ts";
 import { CroftError } from "../core/errors.ts";
 import { lakeConnection } from "../db/lake.ts";
-import { type LakeRig, startLakeRig } from "../db/lake-testkit.ts";
+import { type LakeRig, startLakeRig, TESTED_KINDS } from "../db/lake-testkit.ts";
 import { closeAllWarehouses, openWarehouse } from "../db/warehouse.ts";
 import { STUCK_MS } from "../../tests/timing-gap.ts";
 import { absentFor, ALL_ATTACKS, ALLOWED, CTE_SHAPES, HIDDEN_NAMES, lakeAttacks, lakeReaderAttacks, SHARED, variants } from "../sql/attack-testkit.ts";
@@ -39,7 +39,7 @@ async function run(s: LakeServe, asset = "orders"): Promise<void> {
   expect(r.exit, r.stdout).toBe(0);
 }
 
-for (const kind of ["local", "postgres"] as LakeKind[]) {
+for (const kind of TESTED_KINDS) {
   maybe(`keys over HTTP on server mode over a ${kind} lake`, () => {
     let s: LakeServe;
     let alice: string;
@@ -202,7 +202,7 @@ for (const kind of ["local", "postgres"] as LakeKind[]) {
   });
 }
 
-for (const kind of ["local", "postgres"] as LakeKind[]) {
+for (const kind of TESTED_KINDS) {
   maybe(`what a commit does to server mode over a ${kind} lake (option 07, slice 5, acceptance 2 and 3)`, () => {
     let s: LakeServe;
     let alice: string;
@@ -289,7 +289,7 @@ for (const kind of ["local", "postgres"] as LakeKind[]) {
   });
 }
 
-for (const kind of ["local", "postgres"] as LakeKind[]) {
+for (const kind of TESTED_KINDS) {
   maybe(`the readers' process over a ${kind} lake: a write, the deadline and a stop (option 06, slice 2 over a lake)`, () => {
     test("100 HTTP queries, the token's and a key's, during a 10 s write step all answer from the last snapshot at once: no step-aside, no 503 [slow]", async () => {
       const s = await startLakeServe(kind, { extensionDir: ready.dir, lakeRig, rigs });

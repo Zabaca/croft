@@ -63,7 +63,7 @@ test("the tests that stay in the quick set though slow are these, a few that sta
     "src/db/lake-lease-steps.test.ts": 1, // a lost lease: a run frozen at its commit while another machine loads
     "src/safety/lake-trash.test.ts": 3, // an undo copy restored, a delete undone (the table, and rows of it)
     "tests/e2e/j24-trash-restore-delete.test.ts": 1, // the same of a warehouse file
-    "tests/e2e/j37-lake-faults.test.ts": 1, // a kill -9 before and after a commit, on the local lake
+    "tests/e2e/j37-lake-faults.test.ts": 1, // a kill -9 before and after a commit, on a lake
   });
 });
 

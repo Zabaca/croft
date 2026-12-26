@@ -9,7 +9,7 @@ import { lakeProject, type LakeProject } from "../cli/commands/lake-project-test
 import { CroftError } from "../core/errors.ts";
 import { connect, openMemoryInstance } from "../db/connect.ts";
 import { lakeConnection } from "../db/lake.ts";
-import { lakeRigReady, type LakeRig, startLakeRig } from "../db/lake-testkit.ts";
+import { lakeRigReady, type LakeRig, startLakeRig, TESTED_KINDS } from "../db/lake-testkit.ts";
 import { closeAllWarehouses, openWarehouse } from "../db/warehouse.ts";
 import { ProjectEnv } from "../project/env.ts";
 import { Rigs } from "./key-rig-testkit.ts";
@@ -32,7 +32,7 @@ afterAll(async () => {
 
 const TOKEN = "app-token-for-key-tests";
 
-for (const kind of ["local", "postgres"] as const) {
+for (const kind of TESTED_KINDS) {
   maybe(`croft serve over a ${kind} lake`, () => {
     let l: LakeProject;
     let serve: Awaited<ReturnType<Rigs["rig"]>>;

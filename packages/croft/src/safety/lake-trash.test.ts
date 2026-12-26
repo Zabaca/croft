@@ -9,7 +9,7 @@ import { DuckDBInstance } from "@duckdb/node-api";
 import { cli as spawnCli, cliEnv } from "../run/testkit.ts";
 import { extensionPath, hostPlatform } from "../db/extension-files.ts";
 import { METADATA_ALIAS } from "../db/lake-alias.ts";
-import { type LakeRig, lakeRigReady, sqliteLakeClock, startLakeRig, READER_LOGIN, WRITER_KEY, WRITER_LOGIN } from "../db/lake-testkit.ts";
+import { type LakeRig, lakeRigReady, sqliteLakeClock, startLakeRig, READER_LOGIN, WRITER_KEY, WRITER_LOGIN, TESTED_KINDS } from "../db/lake-testkit.ts";
 import { putLakeWait } from "../db/lake-maintenance.ts";
 import { deleteTable } from "./delete.ts";
 import { expiredRows, pruneLakeTrash, readLakeTrash } from "./lake-trash.ts";
@@ -447,7 +447,7 @@ describe("an undo copy of a few rows", () => {
     return { inline, files: Number(files!.n) };
   });
 
-  for (const kind of ["local", "postgres"] as const) maybe(`is in the catalog until a maintenance pass moves it to a file, and restores the same from there (${kind} lake) ${kind === "local" ? "[kept]" : "[slow]"}`, async () => {
+  for (const kind of TESTED_KINDS) maybe(`is in the catalog until a maintenance pass moves it to a file, and restores the same from there (${kind} lake) ${kind === "local" ? "[kept]" : "[slow]"}`, async () => {
     const l = await lakeProject(kind, { extensionDir: ready.dir, ...(kind === "postgres" ? { rig } : {}) });
     const before = await rows(l);
     await agreed(l, ["delete", "orders", "--where", "k = 3"]);

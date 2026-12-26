@@ -9,7 +9,7 @@ import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, utimesSync, writeFileSync } from "node:fs";
 import { join, relative } from "node:path";
 import { CroftError } from "../core/errors.ts";
-import { lakeRigReady, type LakeRig, openTestLake, startLakeRig, type TestLake, type TestLakeKind } from "./lake-testkit.ts";
+import { lakeRigReady, type LakeRig, openTestLake, startLakeRig, type TestLake, type TestLakeKind, TESTED_KINDS } from "./lake-testkit.ts";
 import { ageBasedExpiryOptions, deleteOrphans, FLUSH_TAG, listOrphans, orphanCutoff, type PassReport, runPass, type RetryPolicy } from "./lake-maintenance.ts";
 import { METADATA_ALIAS } from "./lake-alias.ts";
 import { MAINTENANCE_LOCK_LABEL } from "./lake.ts";
@@ -77,7 +77,7 @@ async function history(l: TestLake): Promise<{ orders: number[]; users: number[]
   return { orders, users, last };
 }
 
-for (const kind of ["local", "postgres"] as const) {
+for (const kind of TESTED_KINDS) {
   const maybe = ready.ready ? test : test.skip;
 
   describe(`a pass on a ${kind} lake`, () => {
@@ -199,7 +199,7 @@ function stray(l: TestLake, name: string, days: number): string {
   return file;
 }
 
-for (const kind of ["local", "postgres"] as const) {
+for (const kind of TESTED_KINDS) {
   const maybe = ready.ready ? test : test.skip;
 
   describe(`files that are not the lake's own, on a ${kind} lake`, () => {
@@ -290,7 +290,7 @@ for (const kind of ["local", "postgres"] as const) {
   });
 }
 
-for (const kind of ["local", "postgres"] as const) {
+for (const kind of TESTED_KINDS) {
   const maybe = ready.ready ? test : test.skip;
 
 }
