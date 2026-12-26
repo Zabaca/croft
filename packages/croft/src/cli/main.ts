@@ -137,6 +137,7 @@ export async function main(argv: readonly string[], io: MainIO = {}): Promise<nu
         if (emitted === undefined) {
           const lost = toFailure(error);
           if (stop) await alertStopped(ctx, argv, lost);
+          else if (name === "run" && argv.includes("--due")) await alertEndedScheduled(ctx, lost.problem);
           emitted = emit(ctx, render, name, cmd, undefined, lost);
         }
         process.exit(emitted);
@@ -216,6 +217,14 @@ async function alertStopped(ctx: CliContext, argv: readonly string[], failure: {
     // A line refused before it was parsed has set none of the context's arguments.
     if (ctx.argv.length === 0) ctx.argv = argv;
     await alertUnattendedStop(ctx, failure.problem, failure.exit);
+  } catch (e) {
+    ctx.render.progress(ctx.redactor()(`croft: the alert could not be sent: ${(e as Error).message}`));
+  }
+}
+
+async function alertEndedScheduled(ctx: CliContext, problem: Problem): Promise<void> {
+  try {
+    await (await import("../run/unattended.ts")).alertEndedScheduled(ctx, problem);
   } catch (e) {
     ctx.render.progress(ctx.redactor()(`croft: the alert could not be sent: ${(e as Error).message}`));
   }

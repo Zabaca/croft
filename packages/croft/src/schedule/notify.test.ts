@@ -599,6 +599,18 @@ describe("an unattended run that lost the lake and left no result", () => {
     expect(hook.hits[0]!.body).toContain("LAKE_LEASE_LOST: may have been written (ingest orders): look with croft status before running again.");
     expect(hook.hits[0]!.body).toContain("See it with: croft logs r_0924_0900_cd34");
   });
+
+  // Cron's next run is not croft's to know: it says that it comes, not when.
+  test("an append with no saved position: it says first that the next run loads it again", async () => {
+    const hook = mockHook([ok()]);
+    project({ webhook: hook.url(), webhookFormat: "text" });
+    const lost = problem("LAKE_LEASE_LOST", {
+      message: "may have been written (ingest events): look with croft status before running again", hint: "x",
+      details: { written: "unknown", writes: ["ingest events"], loadsAgain: ["events"] },
+    });
+    await notifyScheduledFailure(root, failure({ runId: null, failed: [], unattended: { job: null }, problems: [lost], exit: 4 }), { processEnv: DRY });
+    expect(hook.hits[0]!.body).toContain("\nevents loads its rows again at its next run, whether or not this load is there. ");
+  });
 });
 
 describe("never throws", () => {

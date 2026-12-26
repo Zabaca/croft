@@ -18,7 +18,9 @@ details.written says how far it got, and details.writes names the writes ("inges
 - "no": nothing was written.
 - "yes": those writes are in the lake. The message begins "already written".
 - "unknown": a commit was on its way and its answer never came, so it may be in the lake or not. The message begins
-  "may have been written".
+  "may have been written". A commit croft looked for and did not find is unknown too: the catalog may still be at it.
+
+details.loadsAgain names the assets among them that a second run loads again: appends with no saved position.
 
 A command waiting on a database step that never returns (packets dropped on the way) is ended by croft itself 60 s
 after it lost the lake, with this code; its run then shows as crashed in croft status, and croft wait <run id> says it
@@ -27,9 +29,9 @@ wait says why).
 
 What to do:
 - croft status shows what each asset holds. With details.written "no", run the command again. Otherwise look first.
-  Running it again starts from what was committed where an asset has a saved position (incremental) or a key, replaces
-  its table, or is a SQL transform. An append with neither loads its rows again, so run it only if its load is not
-  there.
+  Running it again starts from what was committed where an asset has a saved position (incremental), merges by key,
+  replaces its table, or is a SQL transform. An append with no saved position loads its rows again, so run it only if
+  its load is not there. A schedule runs it again by itself, and the alert says when.
   A delete, restore or other confirmed change shows its impact again: ask the user again, the tables may have changed.
 - If another machine holds the lake, wait for it to end, or stop it there.
 - A laptop that sleeps in the middle of long runs should not be the machine that writes: keep it awake, or run the

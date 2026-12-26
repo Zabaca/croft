@@ -106,8 +106,8 @@ Declare `columns` on an ingest: tests then type as production does, and validate
 - Lake (croft docs lake): LAKE_CONNECTION_LOST or LAKE_ATTACH_FAILED are about the catalog or the bucket, not the project: check
   `croft doctor`, tell the user, run again when they are reachable. LAKE_COMMIT_UNCERTAIN: look at `croft status` before running
   again. LAKE_LEASE_LOST: this run stopped because it no longer held the lake; run it again once no other machine is writing.
-  Where details.written is "yes" or "unknown", look at `croft status` first: an append with no saved position and no key
-  loads its rows again. LAKE_OTHER_WRITER:
+  Where details.written is "yes" or "unknown", look at `croft status` first: an append with no saved position (see
+  details.loadsAgain) loads its rows again. LAKE_OTHER_WRITER:
   tell the user that the named machine's croft takes no turns: it should be upgraded, or stop writing.
   LAKE_CATALOG_MISMATCH: the catalog database holds another lake (another format, or files in another folder); ask the user which
   database is croft's, and never migrate it or override its data path. LAKE_BOOKKEEPING_IN_FILES (doctor): `croft maintain` mends it.

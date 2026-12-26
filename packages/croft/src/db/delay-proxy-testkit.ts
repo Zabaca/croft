@@ -19,6 +19,11 @@ export interface DelayProxy {
   drop(): void;
   /** drop(), once the client has paid `trips` round trips since the last reset: a cut in the middle of a step, at the same place every time. */
   dropAfter(trips: number): void;
+  /** The next chunk from a client with `word` in it does not arrive: that client's connection is cut, and the server's
+   *  side of it stays open, its transaction with it, until `release()` delivers the chunk. A COMMIT on its way. */
+  hold(word: string): { release(): void };
+  /** hold() that never delivers: both sides are closed, and the server rolls back. */
+  cut(word: string): void;
   stop(): void;
 }
 
@@ -33,6 +38,8 @@ export function delayProxy(targetPort: number, oneWayMs = 0, listen = 0): DelayP
   let serverSpoke = false;
   let dropped = false;
   let cutAt = Number.POSITIVE_INFINITY;
+  /** What hold() or cut() is waiting for. */
+  let awaited: { word: string; take: (server: Side, chunk: Uint8Array) => void } | null = null;
   const later = (fn: () => void) => (oneWayMs > 0 ? void setTimeout(fn, oneWayMs) : fn());
   const send = (to: Side | undefined, d: Uint8Array) => {
     if (!to || dropped) return;
@@ -79,6 +86,13 @@ export function delayProxy(targetPort: number, oneWayMs = 0, listen = 0): DelayP
       data(client, d) {
         if (serverSpoke) { trips++; serverSpoke = false; }
         if (trips >= cutAt) dropped = true;
+        if (awaited && client.data.peer && Buffer.from(d).includes(awaited.word)) {
+          awaited.take(client.data.peer, d.slice());
+          awaited = null;
+          client.data.peer = undefined; // closing the client's side leaves the server's to take() alone
+          client.end();
+          return;
+        }
         if (/^(?:GET|HEAD|PUT|POST|DELETE) /.test(Buffer.from(d.subarray(0, 8)).toString("latin1"))) requests++;
         if (!client.data.peer) client.data.early.push(d.slice());
         else later(() => send(client.data.peer, d));
@@ -87,5 +101,12 @@ export function delayProxy(targetPort: number, oneWayMs = 0, listen = 0): DelayP
       close(client) { close(client.data.peer); },
     },
   });
-  return { port: server.port, trips: () => trips, requests: () => requests, reset: () => { trips = 0; requests = 0; serverSpoke = false; }, drop: () => { dropped = true; }, dropAfter: (n) => { cutAt = n; }, stop: () => server.stop(true) };
+  return { port: server.port, trips: () => trips, requests: () => requests, reset: () => { trips = 0; requests = 0; serverSpoke = false; }, drop: () => { dropped = true; }, dropAfter: (n) => { cutAt = n; },
+    hold(word) {
+      let held: { server: Side; chunk: Uint8Array } | null = null;
+      awaited = { word, take: (server, chunk) => { held = { server, chunk }; } };
+      return { release: () => { if (held) send(held.server, held.chunk); } };
+    },
+    cut(word) { awaited = { word, take: (server) => server.end() }; },
+    stop: () => server.stop(true) };
 }

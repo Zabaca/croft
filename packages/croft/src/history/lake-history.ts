@@ -283,7 +283,7 @@ interface Sending {
 /** A failure that says nothing of what was being written: the lake is away, held or lost, or the command was stopped. */
 function lakeGone(e: unknown): boolean {
   const err = ours(e);
-  return err !== null && (err.problem.retryable === true || err.code === "DB_BUSY" || err.code === "INTERRUPTED" || err.code === "LAKE_LEASE_LOST" || err.code === "LAKE_COMMIT_UNCERTAIN");
+  return err !== null && (err.problem.retryable === true || err.code === "DB_BUSY" || err.code === "INTERRUPTED" || err.code === "LAKE_LEASE_LOST");
 }
 
 /**

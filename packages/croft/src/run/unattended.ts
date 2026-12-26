@@ -315,6 +315,31 @@ function afterEnv(env: ProjectEnv, processEnv: Record<string, string | undefined
 }
 
 /**
+ * A scheduled run croft had to end (main.ts) has no result to alert from. Where it leaves an append that its next run
+ * loads again, it says so, as the run itself would have. Never throws.
+ */
+export async function alertEndedScheduled(ctx: Ctx, failure: Problem): Promise<void> {
+  const say = (text: string) => ctx.render.progress(`croft: ${text}`);
+  try {
+    const root = findRoot(ctx.cwd);
+    const assets = Array.isArray(failure.details?.loadsAgain) ? (failure.details.loadsAgain as string[]) : [];
+    if (root === null || !assets.length) return;
+    let env: ProjectEnv | undefined;
+    try {
+      if (ctx.findProject()) env = ctx.env;
+    } catch {
+      env = undefined;
+    }
+    const d = await notifyScheduledFailure(root, {
+      project: root, runId: failure.runId ?? null, failed: assets.map((asset) => ({ asset, error: failure })),
+    }, { ...(env ? { env } : {}), processEnv: ctx.processEnv, noResend: true });
+    said(d, "alert", say);
+  } catch (e) {
+    say(`the alert could not be sent: ${(e as Error).message}`);
+  }
+}
+
+/**
  * The alert of an unattended run that stopped with no result (main.ts): croft.json that does not validate, a missing
  * secret, a lake that cannot be reached, a lock that was not free in time, a command line croft refuses. Never throws.
  */

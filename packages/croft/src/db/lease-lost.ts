@@ -1,5 +1,6 @@
-// What a process does once it has lost a lake's lease (db/lake-lease.ts, DESIGN.md D215). No imports, so that cli/main.ts
-// can reach it without loading anything of the lake.
+// What a process does once it has lost a lake's lease (db/lake-lease.ts, DESIGN.md D215). Nothing of croft is imported, so
+// that cli/main.ts can reach it without loading anything of the lake.
+import { realpathSync } from "node:fs";
 
 /** The state folders whose lease this command lost. It does not take the lake again, whoever in it asks: what it has
  *  read, and what a person said yes to, are from before another machine could write. */
@@ -9,32 +10,78 @@ export const lostLeases = new Map<string, Error>();
  *  waited for is left running, and only the process's end ends it. */
 export const leftBehind = { lake: false };
 
-/** The writes of this command that the lake has (`landed`), and those whose commit was sent and not answered (`pending`), by
- *  their names ("ingest orders"). From either on, nothing croft says may claim that nothing was written (db/warehouse.ts). */
-const commits = new Map<string, { landed: Set<string>; pending: Set<string> }>();
+/** One commit of a write: its name ("ingest orders"), and the asset whose rows a second run would add again. */
+export interface Written { label: string; again: string | null }
 
-/** The record of one project's writes, by its state folder. */
-export function commitsOf(stateDir: string): { landed: Set<string>; pending: Set<string> } {
-  let of = commits.get(stateDir);
-  if (!of) commits.set(stateDir, of = { landed: new Set(), pending: new Set() });
+/**
+ * The commits of this command the lake has, and those sent and never confirmed, by project (the state folder). Once
+ * either holds anything, nothing croft says may claim that nothing was written. A commit not found is still not
+ * confirmed: the catalog may be working on it, so only an answer takes it out (db/warehouse.ts).
+ */
+const commits = new Map<string, { landed: Written[]; pending: Set<Written> }>();
+function commitsOf(stateDir: string): { landed: Written[]; pending: Set<Written> } {
+  // The warehouse names the folder by its real path, the lease as the project does: through a link they differ.
+  let key = stateDir;
+  try {
+    key = realpathSync.native(stateDir);
+  } catch {
+    // Not made yet: nothing was written from it.
+  }
+  let of = commits.get(key);
+  if (!of) commits.set(key, of = { landed: [], pending: new Set() });
   return of;
 }
 
-/** `unknown` where a commit was not answered. A record of a run or of the lease is not a write of the command's. */
-export function writtenSoFar(stateDir: string): { written: "no" | "yes" | "unknown"; writes: string[] } {
+export function commitSent(stateDir: string, label: string, again: string | null): Written {
+  const sent = { label, again };
+  commitsOf(stateDir).pending.add(sent);
+  return sent;
+}
+
+/** Answered with a refusal or a conflict: this one did not land. */
+export function commitRefused(stateDir: string, sent: Written): void {
+  commitsOf(stateDir).pending.delete(sent);
+}
+
+/** The write is in the lake: an earlier try of it that was never answered can no longer land beside it. */
+export function commitLanded(stateDir: string, write: Written): void {
+  const of = commitsOf(stateDir);
+  for (const p of of.pending) if (p.label === write.label) of.pending.delete(p);
+  of.landed.push({ label: write.label, again: write.again });
+}
+
+export interface WrittenSoFar {
+  /** `unknown` where a commit was sent and never confirmed. */
+  written: "no" | "yes" | "unknown";
+  writes: string[];
+  /** The assets among them that a second run loads again: appends with no saved position. */
+  loadsAgain?: string[];
+}
+
+export function writtenSoFar(stateDir: string): WrittenSoFar {
   const { landed, pending } = commitsOf(stateDir);
-  const writes = [...new Set([...landed, ...pending])];
-  return { written: pending.size ? "unknown" : landed.size ? "yes" : "no", writes };
+  const all = [...landed, ...pending];
+  const again = [...new Set(all.flatMap((w) => w.again ?? []))];
+  return {
+    written: pending.size ? "unknown" : landed.length ? "yes" : "no", writes: [...new Set(all.map((w) => w.label))],
+    ...(again.length ? { loadsAgain: again } : {}),
+  };
 }
 
 /** What a command that wrote, or may have, says first: an alert cuts its message short. */
-export function writtenWords({ written, writes }: ReturnType<typeof writtenSoFar>): string {
+export function writtenWords({ written, writes }: Pick<WrittenSoFar, "written" | "writes">): string {
   const named = writes.length > 3 ? `${writes.slice(0, 2).join(", ")} and ${writes.length - 2} more` : writes.join(", ");
   return `${written === "unknown" ? "may have been written" : "already written"} (${named}): look with croft status before running again`;
 }
 
 /** Why running again is not always right after a write: what a load remembers is committed with its rows. */
-export const RUN_AGAIN = "croft status shows what each asset holds. Running again adds nothing twice to an asset with a saved position (incremental) or a key, to a replace or to a SQL transform; an append with neither loads its rows again, so run it only if its load is not there";
+export const RUN_AGAIN = "croft status shows what each asset holds. Running again adds nothing twice where an asset has a saved position (incremental), merges by key, replaces its table or is a SQL transform; an append with no saved position loads its rows again, so run it only if its load is not there";
+
+/** The hint of an error that follows such a write: the assets a second run doubles first, by name. */
+export function runAgainHint(loadsAgain: readonly string[] | undefined): string {
+  if (!loadsAgain?.length) return RUN_AGAIN;
+  return `the next run of ${loadsAgain.join(", ")} loads its rows again (an append with no saved position). ${RUN_AGAIN}`;
+}
 
 /** A process that runs one command after another (croft's tests) forgets them as the next one starts. */
 export const forgetLostLeases = (): void => {

@@ -29,7 +29,7 @@ import type { Project } from "../project/root.ts";
 import { catalogClient, type CatalogClient, UNREACHED_CODES } from "./catalog-client.ts";
 import { BACKUP_PREFIX, type Command, type DeadHolder, type KeeperEvent, type KeeperStart, LEASE_TABLE, LEASE_UPGRADE, type LeaseHolder, type Reply } from "./lake-lease-keeper.ts";
 import { LakeWriteLock, machineId } from "./lake.ts";
-import { armedEnder, lostLeases, RUN_AGAIN, writtenSoFar, writtenWords } from "./lease-lost.ts";
+import { armedEnder, lostLeases, runAgainHint, writtenSoFar, writtenWords } from "./lease-lost.ts";
 
 export type { DeadHolder, LeaseHolder } from "./lake-lease-keeper.ts";
 
@@ -114,7 +114,7 @@ export function leaseLost(stateDir: string, label: string, why: { holder: LeaseH
     retryable: false, details,
   } : {
     message: `${writtenWords(wrote)}. This command no longer holds ${label}: ${what}; it commits nothing more`,
-    hint: `${RUN_AGAIN}. Run it when no other machine is writing`,
+    hint: `${runAgainHint(wrote.loadsAgain)}. Run it when no other machine is writing`,
     retryable: false, details,
   });
 }

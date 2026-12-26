@@ -36,7 +36,7 @@ import { bookkeepingOf, seqResetSql } from "./bookkeeping.ts";
 import * as intents from "./intent.ts";
 import { FENCE_KEY, holdLease, type Lease } from "./lake-lease.ts";
 import { hasSourcesToShare, SOURCE_KEY, sourcesToShare } from "../project/source-hash.ts";
-import { commitsOf, leftBehind, lostLeases, RUN_AGAIN, writtenWords } from "./lease-lost.ts";
+import { commitLanded, commitRefused, commitSent, leftBehind, lostLeases, runAgainHint, writtenSoFar, writtenWords, type Written } from "./lease-lost.ts";
 import { testPause } from "./test-pause.ts";
 import {
   isCommitFailure, isConflict, isConnectionError, LAKE_RETRY, type LakeConnection, lakeBackoffMs, landedTag, LakeWriteLock, newCommitTag, TX_VARIABLE, WRITER_PREFIX, writerKey, writerRecord, type Crossing,
@@ -107,6 +107,9 @@ export interface WriteOptions {
   /** A write that records no writer (which machine wrote the lake's data): the one by which a new holder of the lease puts its
    *  number there (holdLease), and records about runs (history/lake-history.ts). The lease is checked as for any write. */
   unrecorded?: true;
+  /** A second run of this write adds its rows again (an append with no saved position): after a commit that was sent and
+   *  never confirmed, it is not tried again by itself. */
+  loadsAgain?: boolean;
   /** Tests only: the tag the lake commit carries, in place of a fresh one. */
   commitTag?: string;
   /** Ends the wait for the file (and for this process's earlier writes) at once: the signal's CroftError
@@ -737,12 +740,21 @@ export class DuckWarehouse implements Warehouse {
   }
 
   /** The catalog or the store could not be reached, however it was tried. */
-  private lost(e: unknown): CroftError {
-    return new CroftError("LAKE_CONNECTION_LOST", {
-      message: `croft lost its connection to the lake (${this.lake!.label}) and could not get it back: ${(e instanceof Error ? e.message : String(e)).split("\n")[0]!.slice(0, 300)}`,
-      hint: "check that the catalog and the bucket are up and reachable from this machine, then run the command again; nothing partial was written",
+  /** `again`: this write's own commit was sent and never confirmed, and a second run of it would add its rows twice. */
+  private lost(e: unknown, again = false): CroftError {
+    const said = `croft lost its connection to the lake (${this.lake!.label}) and could not get it back: ${(e instanceof Error ? e.message : String(e)).split("\n")[0]!.slice(0, 300)}`;
+    const wrote = writtenSoFar(this.stateDir);
+    const check = "check that the catalog and the bucket are up and reachable from this machine";
+    return new CroftError("LAKE_CONNECTION_LOST", wrote.written === "no" ? {
+      message: said,
+      hint: `${check}, then run the command again; nothing partial was written`,
       retryable: true,
       details: { database: this.lake!.label },
+    } : {
+      message: `${writtenWords(wrote)}. ${said[0]!.toUpperCase()}${said.slice(1)}`,
+      hint: `${check}; ${runAgainHint(wrote.loadsAgain)}`,
+      retryable: !again,
+      details: { database: this.lake!.label, ...wrote },
     });
   }
 
@@ -787,23 +799,20 @@ export class DuckWarehouse implements Warehouse {
       };
       /** The attempts whose commit may yet land, with what their body returned. */
       const maybe: { tag: string; result: T | undefined }[] = [];
-      // Not retryable by itself: a step run again after a commit that did land loads an append without a saved position twice.
+      /** The asset a second run of this write would double, or null. */
+      const again = o?.loadsAgain ? o.asset ?? label : null;
       const uncertain = (message: string, extra: Record<string, unknown> = {}) => {
         const written = extra.landed ? "yes" as const : "unknown" as const;
+        const loadsAgain = again === null ? undefined : [again];
         return new CroftError("LAKE_COMMIT_UNCERTAIN", {
           message: `${writtenWords({ written, writes: [label] })}. ${message[0]!.toUpperCase()}${message.slice(1)}`,
-          hint: RUN_AGAIN,
-          retryable: false,
-          details: { database: this.lake!.label, step: label, written, ...extra },
+          hint: runAgainHint(loadsAgain),
+          retryable: again === null,
+          details: { database: this.lake!.label, step: label, written, ...(loadsAgain ? { loadsAgain } : {}), ...extra },
         });
       };
       /** Whether this write is one a person reads about: not a record croft keeps for itself. */
       const counted = !o?.unrecorded && o?.touchesLake !== false;
-      const commits = commitsOf(this.stateDir);
-      const landedNow = () => {
-        if (!counted || !commits.pending.delete(label)) return;
-        commits.landed.add(label);
-      };
       for (let attempt = 0; ; attempt++) {
         if (!own) this.uninterruptible.delete(conn);
         const tag = o?.commitTag ?? newCommitTag();
@@ -811,6 +820,12 @@ export class DuckWarehouse implements Warehouse {
         let result: T | undefined;
         let ran = false;
         let sent = false;
+        /** The commit on its way, until it is answered. */
+        let mine: Written | null = null;
+        const landedNow = () => {
+          if (mine) commitLanded(this.stateDir, mine);
+          mine = null;
+        };
         /** Just before the commit: this machine's record, the tag. */
         const beforeCommit = async () => {
           ran = true;
@@ -823,10 +838,10 @@ export class DuckWarehouse implements Warehouse {
           if (o?.signal && this.gaveUp.has(o.signal)) throw waitAborted(o.signal);
           if (!sent) this.committing++;
           sent = true;
-          if (counted) commits.pending.add(label);
+          if (counted) mine = commitSent(this.stateDir, label, again);
         };
         // A body that goes on to another transaction has had the last one's commit answered.
-        if (own) tx.hooks = { begin: async () => { if (sent) landedNow(); await reset(tag); }, commit: beforeCommit };
+        if (own) tx.hooks = { begin: async () => { landedNow(); await reset(tag); }, commit: beforeCommit };
         try {
           if (!own) {
             await conn.run("BEGIN TRANSACTION");
@@ -862,8 +877,12 @@ export class DuckWarehouse implements Warehouse {
           const unsure = ran && !DENIED.test(e instanceof Error ? e.message : String(e)) && (isCommitFailure(e) || lostConnection);
           const conflict = isConflict(e) && !lostConnection;
           // A commit that was answered with a failure did not land.
-          if (sent && !unsure) commits.pending.delete(label);
-          if (!lostConnection && !unsure && !conflict) throw e;
+          if (mine && !unsure) commitRefused(this.stateDir, mine);
+          if (!lostConnection && !unsure && !conflict) {
+            // An earlier try's commit is still unconfirmed: the step is not run again by itself over it.
+            if (again !== null && maybe.length && e instanceof CroftError) e.problem.retryable = false;
+            throw e;
+          }
           if (unsure) {
             maybe.push({ tag, result });
             lease?.unsettle();
@@ -875,17 +894,16 @@ export class DuckWarehouse implements Warehouse {
             } catch (check) {
               throw uncertain(`write "${label}" was committing when croft lost its connection to the lake, and croft could not find out whether it landed: ${(check instanceof Error ? check.message : String(check)).split("\n")[0]!.slice(0, 200)}`);
             }
-            // Asked and not found: it did not land, and the step is made again.
-            if (!landed) commits.pending.delete(label);
+            // Not found is not "did not land": the catalog may still be at it, so it stays unconfirmed (lease-lost.ts).
             if (landed) {
-              landedNow();
+              if (counted) commitLanded(this.stateDir, { label, again });
               if (lease) lease.stamped = true;
               if (tx.madeTable) await lease?.letRead();
               if (!own) return maybe.find((m) => m.tag === landed)!.result as T;
               throw uncertain(`write "${label}" landed (its commit was found in the lake by its tag), but croft lost the answer and cannot report what it did`, { landed: true });
             }
           }
-          if (attempt + 1 >= (conflict ? LAKE_RETRY.conflict : LAKE_RETRY.connection)) throw lostConnection || unsure ? this.lost(e) : e;
+          if (attempt + 1 >= (conflict ? LAKE_RETRY.conflict : LAKE_RETRY.connection)) throw lostConnection || unsure || maybe.length ? this.lost(e, again !== null && maybe.length > 0) : e;
           await sleep(lakeBackoffMs(attempt));
           if (o?.signal?.aborted) throw waitAborted(o.signal);
         } finally {

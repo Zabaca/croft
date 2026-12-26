@@ -267,7 +267,7 @@ export default ingest({
       const [problem] = r.json!.problems;
       expect(problem).toMatchObject({ retryable: false, details: { written: "unknown", writes: ["ingest meters"] } });
       expect(problem!.message).toStartWith("may have been written (ingest meters): look with croft status before running again.");
-      expect(problem!.hint).toContain("an append with neither loads its rows again");
+      expect(problem!.hint).toContain("an append with no saved position loads its rows again");
       proxy.stop();
     }, 180_000);
 
@@ -283,10 +283,45 @@ export default ingest({
       expect(r.code, r.stdout + r.stderr).toBe(4);
       const problem = r.json!.problems.find((p: { code: string }) => p.code === "LAKE_LEASE_LOST");
       expect(problem, r.stdout).toMatchObject({ retryable: false, details: { written: "yes", writes: ["ingest tallies"] } });
+      expect(problem!.details, "a saved position: a second run adds nothing twice").not.toHaveProperty("loadsAgain");
       expect(problem!.message).toStartWith("already written (ingest tallies): look with croft status before running again.");
       expect(r.stdout).not.toContain("nothing was written");
       expect(await rows(beside(), "tallies")).toEqual([4, 4]);
       proxy.stop();
+    }, 180_000);
+
+    // An append with no saved position and no key is the one a second run doubles. On a schedule that run comes by itself,
+    // and a run croft had to end has no result to alert from.
+    maybe("a scheduled append like that, ended after it landed: the alert says its next run loads it again, and when", async () => {
+      const { proxy, a, beside } = await behind("snapshots");
+      const posts: string[] = [];
+      const hook = Bun.serve({ port: 0, hostname: "127.0.0.1", fetch: async (req) => (posts.push(await req.text()), new Response("ok")) });
+      try {
+        writeFileSync(join(a.root, "assets/snapshots.ts"), `import { ingest } from "@zabaca/croft";
+export default ingest({ write: "append", schedule: "every hour", async *rows({ http }) {
+  yield (await http.get("${api.url}/snapshots", { query: { since: 0 } })).json<{ rows: { seq: number }[] }>().rows;
+} });
+`);
+        const config = JSON.parse(readFileSync(join(a.root, "croft.json"), "utf8")) as Record<string, unknown>;
+        writeFileSync(join(a.root, "croft.json"), JSON.stringify({ ...config, notify: { desktop: false, webhook: `http://127.0.0.1:${hook.port}/x`, webhookFormat: "text" } }));
+        await ok(a, "run", "snapshots", "--foreground");
+        await ok(a, "schedule", "on", "--no-os-job");
+        // As a tick does before it starts a run: what each asset's schedule is goes into the state folder.
+        await ok(a, "run", "--due");
+        const marker = join(a.root, "paused");
+        const cmd = start({ ...a, env: { ...a.env, CROFT_TEST_PAUSE: "landed:ingest snapshots", CROFT_TEST_PAUSED: marker } }, "run", "--due", "snapshots");
+        await until(() => existsSync(marker), 60_000);
+        proxy.drop();
+        for (const p of tree(cmd.pid)) signal(p, "SIGCONT");
+        await cmd.done;
+        await until(() => posts.length > 0, 60_000);
+        expect(posts[0]).toMatch(/snapshots loads its rows again at its next run \([^)]*\d\d:00\), whether or not this load is there\./);
+        expect(posts[0]).toContain("LAKE_LEASE_LOST: already written (ingest snapshots)");
+        expect(await rows(beside(), "snapshots")).toEqual([8, 4]);
+      } finally {
+        hook.stop(true);
+        proxy.stop();
+      }
     }, 180_000);
 
     // The statement that never returns holds DuckDB's lock: ending must not wait on closing what it holds.
