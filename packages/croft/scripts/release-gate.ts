@@ -30,8 +30,9 @@ export interface Verdict {
 
 /** How long a run may be missing before that is an answer: GitHub makes the run when the push lands, so a minute or two is slack. */
 export const GRACE_SECONDS = 150;
-/** How long to wait for a run still going: main's push run takes about 40 minutes, and a tag is often pushed with its merge. */
-export const LIMIT_SECONDS = 45 * 60;
+/** How long to wait for a run still going: main's push run takes about 40 minutes and may first wait for machines, and a tag is often
+ *  pushed with its merge. */
+export const LIMIT_SECONDS = 90 * 60;
 /** One kind of croft job a full run has: the jobs of ci.yml that share a name shape, and how many of them there are. */
 export interface JobKind {
   label: string;

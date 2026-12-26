@@ -25,7 +25,7 @@ jobs:
     if: github.ref_type == 'tag'
     runs-on: ubuntu-24.04
     # Up to 45 minutes of that is the wait for main's CI (scripts/release-gate.ts), which is usually done before a tag is pushed.
-    timeout-minutes: 60
+    timeout-minutes: 105
     permissions:
       contents: read
       actions: read

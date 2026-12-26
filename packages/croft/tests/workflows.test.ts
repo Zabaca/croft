@@ -34,7 +34,7 @@ const load = (file: string) => {
   return { text, doc: Bun.YAML.parse(text) as { on: Record<string, any>; concurrency: { group: string }; jobs: Record<string, any> } };
 };
 
-/** The names ci.yml's jobs have in a run: each matrix expanded as GitHub does (the product of its dimensions, less `exclude`, or just its `include` list) and `${{ matrix.x }}` filled in. */
+/** The names ci.yml's jobs have in a run of a push or a ready pull request: each matrix expanded as GitHub does (the product of its dimensions, less `exclude`, or just its `include` list) and `${{ matrix.x }}` filled in. */
 function jobNames(jobs: Record<string, any>): string[] {
   const names: string[] = [];
   for (const job of Object.values<any>(jobs)) {
@@ -44,7 +44,7 @@ function jobNames(jobs: Record<string, any>): string[] {
     for (const [k, values] of Object.entries<unknown[]>(dims)) combos = combos.flatMap((c) => values.map((v) => ({ ...c, [k]: v })));
     combos = combos.filter((c) => !exclude.some((e: Record<string, unknown>) => Object.entries(e).every(([k, v]) => c[k] === v)));
     for (const c of combos) {
-      const name = String(job.name).replace(/\$\{\{\s*matrix\.(\w+)\s*\}\}/g, (_, k) => String(c[k]));
+      const name = String(job.name).replace(/^\$\{\{ github\.event\.pull_request\.draft && '[^']*' \|\| '([^']*)' \}\}$/, "$1").replace(/\$\{\{\s*matrix\.(\w+)\s*\}\}/g, (_, k) => String(c[k]));
       if (name.includes("${{")) throw new Error(`jobNames cannot fill in "${name}"`);
       names.push(name);
     }
@@ -70,7 +70,7 @@ describe("which workflows can publish", () => {
 
   test("every job of ci.yml, the log run of the suite (test-log) and the smoke included, publishes nothing, mints no token and holds no secret", () => {
     const { doc } = load("ci.yml");
-    expect(Object.keys(doc.jobs)).toEqual(["changes", "test", "smoke", "test-bun", "test-log", "test-lake-local", "test-lake-postgres", "test-two-machines", "alpine", "windows", "site"]);
+    expect(Object.keys(doc.jobs)).toEqual(["changes", "test", "smoke", "test-bun", "test-log", "test-lake-local", "test-lake-postgres", "test-two-machines", "alpine", "windows", "site", "complete"]);
     // ci.yml does not run on the release tag: the commit was tested by the push to main, and publish-npm.yml refuses without that run (D196).
     expect(doc.on.push.tags).toEqual(["phase-*"]);
     for (const [name, job] of Object.entries<any>(doc.jobs)) {
@@ -220,11 +220,12 @@ describe("which workflows can publish", () => {
   test("every job still gates: one that waits its turn behind another runs when that one failed, and is skipped only as the rest are (D223)", () => {
     const { doc } = load("ci.yml");
     for (const [name, job] of Object.entries<any>(doc.jobs)) {
-      if (needsOf(job).every((n) => n === "changes")) continue;
+      // The last job runs whatever happened, and says so below.
+      if (name === "complete" || needsOf(job).every((n) => n === "changes")) continue;
       expect(job.if, `${name} waits for ${needsOf(job)}`).toContain("!cancelled() && ");
     }
     for (const [name, job] of Object.entries<any>(doc.jobs)) {
-      if (name === "changes" || name === "site") continue;
+      if (name === "changes" || name === "site" || name === "complete") continue;
       expect(job.if, name).toContain("needs.changes.outputs.croft == 'true'");
       expect(needsOf(job), name).toContain("changes");
     }
@@ -234,10 +235,51 @@ describe("which workflows can publish", () => {
     const { doc } = load("ci.yml");
     expect(doc.on.pull_request.types).toEqual(["opened", "synchronize", "reopened", "ready_for_review"]);
     for (const [name, job] of Object.entries<any>(doc.jobs)) {
+      if (name === "complete") continue;
       if (name === "changes" || name === "test") expect(String(job.if ?? ""), name).not.toContain("draft");
       // `!github.event.pull_request.draft` is true on a push, a manual run and the daily run, which have no pull request.
       else expect(job.if, name).toMatch(/&& !github\.event\.pull_request\.draft( \}\})?$/);
     }
+  });
+
+  test("the last job, `all of CI`, needs every other job, always runs, and on a draft has another name (D223)", () => {
+    const { doc } = load("ci.yml");
+    const last = doc.jobs.complete;
+    expect([...needsOf(last)].sort(), "a job left out of `needs` could fail with `all of CI` green").toEqual(Object.keys(doc.jobs).filter((n) => n !== "complete").sort());
+    expect(last.if).toBe("${{ always() }}");
+    expect(last.name).toBe("${{ github.event.pull_request.draft && 'draft, the shards only' || 'all of CI' }}");
+    expect(Object.values<any>(doc.jobs).filter((j) => String(j.name).includes("all of CI"))).toHaveLength(1);
+  });
+
+  // The script of that job, run as the job runs it, on the results a run can end with.
+  test.skipIf(!Bun.which("jq") && !process.env.CROFT_CI)("`all of CI` passes only where each job succeeded, or was skipped for what `changes` found (D223)", () => {
+    const last = load("ci.yml").doc.jobs.complete;
+    const script: string = last.steps[0].run;
+    type Result = "success" | "failure" | "cancelled" | "skipped";
+    const passes = (of: { rest?: Result; jobs?: Record<string, Result>; draft?: boolean; croft?: boolean | null }): boolean => {
+      const needs = Object.fromEntries((last.needs as string[]).map((job) => [job, {
+        result: of.jobs?.[job] ?? of.rest ?? "success",
+        outputs: job === "changes" && of.croft !== null ? { croft: String(of.croft ?? true) } : {},
+      }]));
+      return Bun.spawnSync(["bash", "-e", "-c", script], { env: { PATH: process.env.PATH!, NEEDS: JSON.stringify(needs), DRAFT: String(of.draft ?? false) } }).exitCode === 0;
+    };
+    const siteOnly = { rest: "skipped", croft: false } as const;
+    const draft = { rest: "skipped", draft: true } as const;
+    expect(passes({}), "a full run").toBe(true);
+    expect(passes({ jobs: { test: "failure" } })).toBe(false);
+    expect(passes({ jobs: { "test-two-machines": "cancelled" } })).toBe(false);
+    expect(passes({ jobs: { "test-lake-postgres": "skipped" } }), "one job skipped in a full run").toBe(false);
+    expect(passes({ ...siteOnly, jobs: { changes: "success", site: "success" } }), "a change to the site alone").toBe(true);
+    expect(passes({ ...siteOnly, jobs: { changes: "success", site: "failure" } })).toBe(false);
+    expect(passes({ ...siteOnly, jobs: { changes: "success" } }), "the site's job skipped").toBe(false);
+    expect(passes({ ...siteOnly, croft: null, jobs: { changes: "failure", site: "success" } }), "the change detector failed").toBe(false);
+    expect(passes({ ...draft, jobs: { changes: "success", test: "success" } }), "a draft").toBe(true);
+    expect(passes({ ...draft, jobs: { changes: "success", test: "failure" } })).toBe(false);
+    expect(passes({ ...draft, jobs: { changes: "success" } }), "a draft's shards skipped").toBe(false);
+  });
+
+  test("a re-run of a draft's job has a group of its own, so that it cancels no full run (D223)", () => {
+    expect(load("ci.yml").doc.concurrency.group).toEndWith("${{ github.event.pull_request.draft && github.run_attempt > 1 && '-draft-rerun' || '' }}");
   });
 
   test("the journeys run on a lake of each kind in jobs of their own, beside the others, each with its own timeout (DESIGN.md D146)", () => {
@@ -282,8 +324,8 @@ describe("which workflows can publish", () => {
       const { doc, text } = load("publish-npm.yml");
       for (const st of doc.jobs.pack.steps) expect(st.run ?? "", st.name).not.toMatch(/\bbun test\b|fetch-extensions|check-mode-tools|postgresql/);
       expect(withoutComments(text)).not.toMatch(/CROFT_CI|croft-extensions/);
-      // So its time is a typecheck, a pack and the wait for main's CI (scripts/release-gate.ts), not the suite's 40 minutes.
-      expect(doc.jobs.pack["timeout-minutes"]).toBeLessThanOrEqual(60);
+      // So its time is a typecheck, a pack and the wait for main's CI (scripts/release-gate.ts), and no suite of its own.
+      expect(doc.jobs.pack["timeout-minutes"]).toBeLessThanOrEqual(105);
     });
 
     test("it refuses unless ci.yml passed on a push to main at the tagged commit, before it packs, with a read-only token", () => {
@@ -319,11 +361,11 @@ describe("which workflows can publish", () => {
     const gate = (runs: CiRun[], jobs: Record<number, CiJob[]> = { 1: FULL, 2: FULL }, waited = 0) => judge(runs, jobs, SHA, waited);
 
     test("ci.yml's jobs, matrices expanded, are exactly the kinds of croft job the gate requires, each counted, so a full run is one the gate can recognize", () => {
-      const croft = FULL.map((j) => j.name).filter((n) => !["what changed", "site"].includes(n));
+      const croft = FULL.map((j) => j.name).filter((n) => !["what changed", "site", "all of CI"].includes(n));
       for (const kind of JOB_KINDS) expect(croft.filter((n) => kind.name.test(n)).length, kind.label).toBe(kind.count);
       // And every job is one kind: a name no kind matches, or two kinds match, would be a job the gate counts wrong.
       for (const n of croft) expect(JOB_KINDS.filter((k) => k.name.test(n)).map((k) => k.label), n).toHaveLength(1);
-      expect(FULL.length, "the croft jobs, the change detector and the site").toBe(croft.length + 2);
+      expect(FULL.length, "the croft jobs, the change detector, the site and the last job").toBe(croft.length + 3);
     });
 
     test("the gate lets a release through on a completed, successful push run to main at the tagged commit, every job a success", () => {
@@ -394,8 +436,8 @@ describe("which workflows can publish", () => {
       }
     });
 
-    test("it waits long enough for main's push run, which takes about 40 minutes", () => {
-      expect(LIMIT_SECONDS).toBeGreaterThanOrEqual(40 * 60);
+    test("it waits long enough for main's push run, which takes about 40 minutes and may wait for machines first", () => {
+      expect(LIMIT_SECONDS).toBeGreaterThanOrEqual(90 * 60);
       expect(load("publish-npm.yml").doc.jobs.pack["timeout-minutes"], "the job outlasts the wait").toBeGreaterThan(LIMIT_SECONDS / 60 + 5);
     });
   });

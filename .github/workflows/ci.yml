@@ -12,8 +12,10 @@ on:
   schedule:
     - cron: "17 9 * * *"
   workflow_dispatch:
+# A re-run of a draft's job has a group of its own: in the shared one it would cancel the full run that marking ready started. A first
+# attempt shares the group, so that marking ready still cancels a draft's run that is under way.
 concurrency:
-  group: ci-${{ github.event_name }}-${{ github.ref }}
+  group: ci-${{ github.event_name }}-${{ github.ref }}${{ github.event.pull_request.draft && github.run_attempt > 1 && '-draft-rerun' || '' }}
   cancel-in-progress: true
 # At most 8 machines at a time for one run (DESIGN.md D223): GitHub gives the whole organization 20 at once, over all its repositories, and
 # everyone else's short jobs wait behind croft's. Every job still runs and every one still gates. `max-parallel` and `needs` make four lines:
@@ -23,6 +25,7 @@ concurrency:
 #   - one job at a time: the smokes, what Bun versions change, two machines, Alpine, Windows, the site.
 # The journeys on a Postgres lake (5) start when the first and the fourth line are done. A job that needs another one for its place in line
 # says `!cancelled()`, so that it runs when that one failed. tests/workflows.test.ts counts the machines.
+# Whether the run passed is one check, `all of CI`, the last job: merge on that one, by name. A draft never shows it.
 jobs:
   # Whether croft itself needs testing. A push or pull request that touches only the website, the infrastructure
   # (zbc), the repository README or docs/ skips the suite and the smokes: croft's tests read none of those, and the
@@ -237,7 +240,7 @@ jobs:
     needs: changes
     if: needs.changes.outputs.croft == 'true' && !github.event.pull_request.draft
     runs-on: ubuntu-24.04
-    timeout-minutes: 45
+    timeout-minutes: 60
     strategy:
       fail-fast: false
       matrix:
@@ -581,3 +584,27 @@ jobs:
       - name: test
         working-directory: packages/site
         run: bun test
+
+  # The one check that says the whole run passed: every job above a success, or skipped for the one reason `changes` gives. It needs
+  # them all, so it waits for a machine of its own. `always()`: without it a failure before it would skip it, and a skipped job counts
+  # as a success where a check is required. On a draft, which runs the shards alone, it has another name, so that a pull request just
+  # marked ready, or a draft's job run again, never shows `all of CI` green (D223). Re-running a failed job re-runs this one.
+  complete:
+    name: ${{ github.event.pull_request.draft && 'draft, the shards only' || 'all of CI' }}
+    needs: [changes, test, smoke, test-bun, test-log, test-lake-local, test-lake-postgres, test-two-machines, alpine, windows, site]
+    if: ${{ always() }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: every job passed
+        env:
+          NEEDS: ${{ toJSON(needs) }}
+          DRAFT: ${{ github.event.pull_request.draft == true }}
+        run: |
+          jq -e --arg draft "$DRAFT" '
+            (.changes.outputs.croft == "true") as $croft
+            | to_entries
+            | map(select(.value.result != "success" and (
+                .value.result == "skipped" and .key != "changes"
+                and (($draft == "true" and .key != "test") or (($croft | not) and .key != "site")) | not)))
+            | if length == 0 then true else (map("\(.key): \(.value.result)") | join(", ") | halt_error(1)) end' <<<"$NEEDS"
