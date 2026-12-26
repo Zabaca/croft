@@ -9,7 +9,8 @@ The usual causes, and what the hint says for them:
 - pg_dump is older than the catalog's server ("server version mismatch"): install the client tools of the server's
   version or newer, and name that pg_dump in CROFT_PG_DUMP.
 - The read-only login cannot read every table of the catalog ("permission denied"). croft newer than 0.7.0 gives it
-  the writer's catalog tables before the dump, so what is left is likely a table another login owns; croft 0.7.0 needs
+  the writer's catalog tables before the dump, so what is left is likely a table another login owns, or a table that is
+  not the lake's (pg_dump dumps the whole database: give the lake one of its own); croft 0.7.0 needs
   the grants of croft docs lake. Ask whoever runs the Postgres.
 - The store refused the read-only key, or could not be reached (the message names the HTTP status and the store's
   error code, or says that the connection failed): the key must list and read the lake's folder.

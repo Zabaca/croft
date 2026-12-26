@@ -17,7 +17,7 @@ import { extensionPath, hostPlatform, verifyExtension } from "./extension-files.
 import { repoPath, type StandInRepo, startStandInRepo } from "./extension-repo-testkit.ts";
 import { DUCKDB_VERSION, type ExtensionName } from "./extension-names.ts";
 import { MODE_FILES } from "./extension-status.ts";
-import { attachLake, LAKE_ALIAS, type LakeSpec, lakeReadersMode, libpqLimits, MODE_EXTENSIONS, modeCredentialDigest, modeIdentity, type ModeSpec, READ_COPY_ALIAS, scrub, scrubError, scrubThrown, startQuackListener } from "./modes.ts";
+import { attachLake, deniedTheLake, LAKE_ALIAS, type LakeSpec, lakeReadersMode, libpqLimits, MODE_EXTENSIONS, modeCredentialDigest, modeIdentity, type ModeSpec, READ_COPY_ALIAS, scrub, scrubError, scrubThrown, startQuackListener } from "./modes.ts";
 import { freePort, postgresBin, readListening, startPostgres, startS3, track, type TestPostgres, type TestS3 } from "./mode-testkit.ts";
 import { testDir } from "../core/temp-testkit.ts";
 
@@ -1102,5 +1102,17 @@ describe("a mode fetches what the folder lacks from DuckDB, before it locks (D19
     } finally {
       restore();
     }
+  });
+});
+
+describe("a catalog's refusal is croft's to explain only for what the lake is made of (D221)", () => {
+  test("the schema public, the lease's table and DuckLake's tables, and no other", () => {
+    for (const what of ["schema public", "table croft_lease", "table ducklake_metadata", "relation public.ducklake_inlined_data_1_1"]) {
+      expect(deniedTheLake(new Error(`ERROR:  permission denied for ${what}`)), what).toBe(true);
+    }
+    for (const what of ["table invoices", "table app_ducklake_x", "table croft_lease_old", "schema billing", "database shop"]) {
+      expect(deniedTheLake(new Error(`ERROR:  permission denied for ${what}`)), what).toBe(false);
+    }
+    expect(deniedTheLake(new Error("connection refused"))).toBe(false);
   });
 });

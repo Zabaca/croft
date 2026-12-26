@@ -277,7 +277,7 @@ globalThis.Date = class extends Real { constructor(...a: any[]) { if (a.length) 
   }
   const unread = (lake: RigLake) => rig.pg.sql(`SELECT string_agg(relname, ', ' ORDER BY relname) FROM pg_class WHERE relnamespace = 'public'::regnamespace AND relkind = 'r' AND NOT has_table_privilege('${READER_LOGIN.user}', oid, 'SELECT')`, lake.db);
 
-  maybe("a reader that lacks SELECT is given it by the next writing command, croft backup included, with default privileges for later (D221)", async () => {
+  maybe("a reader that lacks SELECT on the lake's tables is given it by the next writing command, croft backup included, and nothing else (D221)", async () => {
     const lake = await rig.lake();
     api.feed("tide", { total: 2 });
     const a = machine(lake, "a", ["tide"]);
@@ -288,12 +288,25 @@ globalThis.Date = class extends Real { constructor(...a: any[]) { if (a.length) 
     const backup = await croft(a, "backup");
     expect(backup.code, backup.stdout).toBe(0);
     expect(await unread(lake)).toBe("");
-    // And what is made from now on, by an asset the lake has not had.
+    // And what is made later, by an asset the lake has not had.
     api.feed("neap", { total: 2 });
     cpSync(join(machine(lake, "b", ["neap"]).root, "assets/neap.ts"), join(a.root, "assets/neap.ts"));
     expect((await run(a).done).code).toBe(0);
     expect(await unread(lake)).toBe("");
-    expect(await rig.pg.sql("SELECT count(*) FROM pg_default_acl", lake.db)).toBe("1");
+
+    // An app that shares the writer's login: its tables and views stay closed to the reader, and croft sets nothing
+    // that would open the next one.
+    await rig.pg.sql(`SET ROLE "${WRITER_LOGIN.user}"; CREATE TABLE public.app_payments (card text); CREATE VIEW public.app_view AS SELECT card FROM public.app_payments`, lake.db);
+    expect((await run(a).done).code).toBe(0);
+    expect(await unread(lake)).toBe("app_payments");
+    expect(await rig.pg.sql(`SELECT has_table_privilege('${READER_LOGIN.user}', 'public.app_view', 'SELECT')`, lake.db)).toBe("f");
+    expect(await rig.pg.sql("SELECT count(*) FROM pg_default_acl", lake.db)).toBe("0");
+    // pg_dump takes the whole database, so the backup is refused, and no grant is advised for a table that is not the lake's.
+    const shared = await croft(a, "backup");
+    expect(shared.code, shared.stdout).toBe(1);
+    expect(shared.json!.problems[0].hint).toContain("app_payments, which is not the lake's");
+    expect(shared.json!.problems[0].hint).not.toContain("GRANT");
+    await rig.pg.sql("DROP VIEW public.app_view; DROP TABLE public.app_payments", lake.db);
 
     // A table another login owns cannot be given, and a reader that is no role is none: no run fails for either.
     await rig.pg.sql("CREATE TABLE public.ducklake_not_the_writers (x int)", lake.db);
@@ -308,6 +321,27 @@ globalThis.Date = class extends Real { constructor(...a: any[]) { if (a.length) 
     writeFileSync(join(a.root, "croft.json"), JSON.stringify(config));
     const still = await run(a).done;
     expect(still.code, still.stdout).toBe(0);
+  }, 180_000);
+
+  maybe("a table a run has just made is given to the reader while the run holds the lake, and as it gives it up (D221)", async () => {
+    const lake = await rig.lake();
+    api.feed("ebb", { total: 2 });
+    const a = machine(lake, "a", ["ebb"]);
+    expect((await run(a).done).code).toBe(0);
+    // Renewed every 500 ms, and then every 30 s: the first run is mended at a renewal, the second only as it ends.
+    for (const [times, atRenewal] of [[TIMES, true], ["60000,30000,100", false]] as const) {
+      const asked = api.asked("ebb").length;
+      const release = api.hold();
+      const held = run({ ...a, env: { ...a.env, CROFT_TEST_LEASE: times } });
+      await until(() => api.asked("ebb").length > asked, 60_000);
+      await leftUnread(lake, "false");
+      if (atRenewal) await until(async () => (await unread(lake)) === "", 20_000);
+      else expect(await unread(lake)).toContain("ducklake_metadata");
+      release();
+      const ran = await held.done;
+      expect(ran.code, ran.stdout).toBe(0);
+      expect(await unread(lake)).toBe("");
+    }
   }, 180_000);
 
   maybe("a catalog that refuses a login is said as that, with the login, the table and the fix, not as a lost connection", async () => {
