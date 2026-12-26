@@ -602,6 +602,9 @@ async function afterRun(o: RunnerOptions, out: RunOutcome): Promise<void> {
       // The run's result stands; a hook's trouble is the hook's.
     }
   };
+  // A file warehouse has no daily pass: a run is where its trash goes by age (D222). First, so that whoever follows the
+  // run finds the wait it started (cli/commands/run.ts).
+  if (!o.project.config.lake) await quietly(async () => pruneTrash(o.project.paths.stateDir, { now: (o.now ?? clockNow)() }));
   if (out.data.steps.some((s) => s.status === "ok")) {
     await quietly(() => (o.hooks?.refreshReadCopy ?? refreshReadCopy)(root));
   }
@@ -645,11 +648,7 @@ async function afterRun(o: RunnerOptions, out: RunOutcome): Promise<void> {
   }
   await maintain();
   await quietly(async () => {
-    const stateDir = o.project.paths.stateDir;
-    const now = (o.now ?? clockNow)();
-    // A file warehouse has no daily pass: a run is where its trash goes by age (D222).
-    if (!o.project.config.lake) pruneTrash(stateDir, { now });
-    const notice = retentionProblem(stateDir, now, o.project.timezone);
+    const notice = retentionProblem(o.project.paths.stateDir, (o.now ?? clockNow)(), o.project.timezone);
     if (notice) out.problems.push(notice);
   });
 }

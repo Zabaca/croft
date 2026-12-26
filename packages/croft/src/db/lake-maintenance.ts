@@ -171,10 +171,18 @@ export async function readSnapshots(sql: Sql): Promise<SnapshotInfo[]> {
 /** The row of _croft.meta that says from when this lake removes by the 30 days. */
 const WAIT_KEY = "retention.from";
 
+/** The lake's wait, or null: none was started, or the row is not one (damaged), and then a new one is started as for
+ *  none, so that nothing is removed on the word of a row that says nothing. */
 export async function readLakeWait(sql: Sql): Promise<LakeWait | null> {
   if (!(await stateObjects(sql)).has("meta")) return null;
   const [row] = await sql.all<{ value: string }>(`SELECT value FROM _croft.meta WHERE key = '${WAIT_KEY}'`);
-  return row ? JSON.parse(row.value) as LakeWait : null;
+  if (!row) return null;
+  try {
+    const w = JSON.parse(row.value) as { from?: unknown; history?: unknown } | null;
+    return typeof w?.from === "string" && !Number.isNaN(Date.parse(w.from)) ? { from: w.from, history: w.history === true } : null;
+  } catch {
+    return null;
+  }
 }
 
 /** The wait a pass would start now (`at`, by the lake's clock), where the 30 days would for the first time remove

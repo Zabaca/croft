@@ -23,6 +23,9 @@ first time the 30 days would remove something, on a machine or in a lake, it is 
 croft status, run, restore, maintain and doctor say until then what goes and from when (TRASH_RETENTION_CHANGE). That
 holds for a new project too: its first clearing comes at about 37 days, and after it each version goes at 30.
 
+In a file warehouse, a clock more than 30 days past where croft last pruned (or one put back after that) would make
+everything look old at once, so croft waits 7 days again and says so. A machine left unused that long waits the same.
+
 ## Deleting
 
   croft delete <table>                         the whole table and croft's state for it
@@ -55,8 +58,8 @@ rows be brought back; it is not when they are gone from the disk or the bucket. 
   - rows a delete --where removed, or a shrink replaced, stay inside their file in the bucket while that file lives,
     since a pass rewrites a file only when nearly all of its rows are deleted. For a table that rarely changes that
     is for good.
-  - the files of a whole table go with the first pass after about 60 days (30 in the trash, then 30 in the history),
-    later on a lake nobody writes.
+  - the files of a whole table stay 30 days in the trash and then until the history lets them go: in the one case
+    measured, a deleted table's file left the bucket between day 68 and 69. Later on a lake nobody writes.
   - the catalog keeps each file's smallest and largest value of each column, and each table's: a table's can stay as
     long as the table does, after the row and its file are gone. A few rows written at once are kept inside the
     catalog until a pass moves them into a file, and what Postgres keeps of a row it deleted is Postgres's.
@@ -121,9 +124,13 @@ these tables and croft query leaves them out of its listings. croft maintain say
 - The same retention: 30 days, over all machines. A renamed table's versions go by its new name.
 - Trash files a machine still has from before (a file warehouse moved into a lake, or an earlier croft) are moved into
   the lake by that machine's next maintenance pass: each is read back from the lake before its file is removed, and it
-  is kept at least 30 days from then. A file the lake cannot take (a column it cannot store, ENUM, UNION, VARINT, BIT
-  or a fixed-size ARRAY) stays where it is, and croft move-to-lake names those in its question: restore such a version
-  on the file before the move, or it will not restore into the lake as it is.
+  is kept at least 30 days from then; croft says so, on every machine, while the lake holds them
+  (TRASH_RETENTION_CHANGE). A file the lake cannot take stays where it is, by the file rule above: a column it cannot
+  store (ENUM, UNION, VARINT, BIT or a fixed-size ARRAY) or would not keep exactly (HUGEINT, UHUGEINT, INTERVAL or
+  TIME WITH TIME ZONE). croft move-to-lake names those in its question: restore such a version on the file before the
+  move, or it will not restore into the lake as it is.
+- croft delete --no-undo removes the lake's versions of the table and this machine's trash files. It does not reach a
+  trash file another machine still keeps, which can bring rows back.
 - A machine on croft 0.7.0 or 0.6.0 beside this one keeps using the lake. Its maintenance removes none of these
   versions, so they stay past 30 days until a pass of this croft; it neither lists nor restores them, and a rename it
   runs leaves them under the old name. Its own trash files follow its old rule (30 days, and 5 per table) until the

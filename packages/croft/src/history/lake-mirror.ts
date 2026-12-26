@@ -31,8 +31,8 @@ import type { DuckWarehouse } from "../db/warehouse.ts";
 import type { ProjectEnv } from "../project/env.ts";
 import type { Project } from "../project/root.ts";
 import { adoptLakeSources, bunEngine } from "../project/source-hash.ts";
-import { mirrorRows } from "../safety/lake-trash-mirror.ts";
-import { setLakeRetention } from "../safety/trash.ts";
+import { type LakeTrashRow, mirrorRows } from "../safety/lake-trash-mirror.ts";
+import { type LakeWait, setLakeRetention } from "../safety/trash.ts";
 import type { CatalogAsset } from "./catalog.ts";
 import { applyHistory, type LakeHistory, machineClock, readHistory, type Seen, SEEN_SETTING } from "./lake-history.ts";
 import type { Lease } from "../db/lake-lease.ts";
@@ -43,7 +43,9 @@ import { type CatalogEntry, RUNS_DB_FILE, RunsDb } from "./runs-db.ts";
 const FILLED_SETTING = "lake.filled";
 /** `sources`: the Bun whose fill last read the lake's source records. Another Bun, or croft before 0.7.0, leaves the
  *  records to be read again though nothing was written since. */
-interface Filled { at: string; mark: string | null; sources?: string }
+interface Filled { at: string; mark: string | null; sources?: string; reads?: number }
+/** Raised when a fill takes in more than it did, so that a lake that has not changed is read once more: 2 is the trash. */
+const READS = 2;
 
 export interface MirrorFill {
   /** Whether the mirror now says what the lake said a moment ago. False in a file project, and when the lake could
@@ -82,7 +84,7 @@ export async function fillMirror(project: Project, env: () => ProjectEnv, o: Fil
     before = mirrorNow(stateDir);
     const probe = await probeLake(project, env(), o.writes ? "write" : "read");
     const mark = probe.kind === "mark" ? probe.mark : null;
-    if (mark !== null && !o.always && before.filled?.mark === mark && before.filled.sources === bunEngine()) {
+    if (mark !== null && !o.always && before.filled?.mark === mark && before.filled.sources === bunEngine() && before.filled.reads === READS) {
       noteFilled(stateDir, mark);
       return { filled: true };
     }
@@ -98,6 +100,8 @@ export async function fillMirror(project: Project, env: () => ProjectEnv, o: Fil
     }
     // The command's clock ($CROFT_NOW where that is set): what the lake holds is judged against it.
     apply(catalog, stateDir, read, before.rows, mark, clockNow({ CROFT_NOW: env().lookup("CROFT_NOW")?.value }));
+    // The lake's trash and its wait, which any command then tells of (D224).
+    keepTrash(stateDir, read.trash);
     return { filled: true };
   } catch (e) {
     if (o.required) throw e;
@@ -112,8 +116,20 @@ export async function fillMirror(project: Project, env: () => ProjectEnv, o: Fil
 }
 
 interface Before { rows: Map<string, string>; runs: Map<string, string | null>; filled: Filled | null; seen: Seen | null }
-interface Read { entries: CatalogAsset[]; history: LakeHistory }
-const NOTHING: Read = { entries: [], history: { runs: [], confirmations: [], clock: null } };
+interface Read { entries: CatalogAsset[]; history: LakeHistory; trash: LakeTrash }
+interface LakeTrash { rows: LakeTrashRow[]; wait: LakeWait | null }
+const NO_TRASH: LakeTrash = { rows: [], wait: null };
+const NOTHING: Read = { entries: [], history: { runs: [], confirmations: [], clock: null }, trash: NO_TRASH };
+
+async function readTrash(sql: Sql): Promise<LakeTrash> {
+  return { rows: await (await import("../safety/lake-trash.ts")).readLakeTrash(sql), wait: await (await import("../db/lake-maintenance.ts")).readLakeWait(sql) };
+}
+
+/** Make this machine's copy of the lake's trash, and of its wait, say what was read. */
+function keepTrash(stateDir: string, { rows, wait }: LakeTrash): void {
+  mirrorRows(stateDir, rows);
+  if (wait) setLakeRetention(stateDir, wait);
+}
 
 function mirrorNow(stateDir: string): Before {
   if (!existsSync(join(stateDir, RUNS_DB_FILE))) return { rows: new Map(), runs: new Map(), filled: null, seen: null };
@@ -139,7 +155,7 @@ export function readWithin(stateDir: string, ms: number, now: Date): boolean {
 function noteFilled(stateDir: string, mark: string): void {
   const db = RunsDb.open(stateDir);
   try {
-    db.setSetting(FILLED_SETTING, { at: new Date().toISOString(), mark, sources: bunEngine() } satisfies Filled);
+    db.setSetting(FILLED_SETTING, { at: new Date().toISOString(), mark, sources: bunEngine(), reads: READS } satisfies Filled);
   } finally {
     db.close();
   }
@@ -170,6 +186,7 @@ async function readLake(catalog: Catalog, project: Project, env: () => ProjectEn
     await adoptLakeSources(sql, project.paths.stateDir, entries);
     return {
       entries,
+      trash: await readTrash(sql),
       history: await readHistory(sql, before.runs, {
         postgres: project.config.lake?.kind === "postgres", machine: () => machineClock(env()), lake: project.databaseLabel, seen: before.seen,
         ...(o.lease ? { dbAheadMs: o.lease.dbAheadMs } : {}),
@@ -213,16 +230,13 @@ async function onLake<T>(project: Project, env: () => ProjectEnv, from: DuckWare
  */
 export async function fillTrashMirror(project: Project, env: () => ProjectEnv): Promise<Problem | null> {
   if (!project.config.lake) return null;
-  const body = async (sql: Sql) => ({ rows: await (await import("../safety/lake-trash.ts")).readLakeTrash(sql), wait: await (await import("../db/lake-maintenance.ts")).readLakeWait(sql) });
-  const read = (from: "read" | "write") => onLake(project, env, from, {}, body, "read the lake's trash", { rows: [], wait: null });
+  const read = (from: "read" | "write") => onLake(project, env, from, {}, readTrash, "read the lake's trash", NO_TRASH);
   try {
     // A machine that only ever writes may have no reader login, or a stale one.
-    const { rows, wait } = await read("read").catch((e) => {
+    keepTrash(project.paths.stateDir, await read("read").catch((e) => {
       if (e instanceof CroftError) return read("write");
       throw e;
-    });
-    mirrorRows(project.paths.stateDir, rows);
-    if (wait) setLakeRetention(project.paths.stateDir, wait);
+    }));
     return null;
   } catch (e) {
     if (!(e instanceof CroftError)) throw e;
@@ -279,7 +293,7 @@ function apply({ allCatalog, getCatalog, putCatalog }: Catalog, stateDir: string
       for (const { asset } of allCatalog(db)) {
         if (!recorded.has(asset) && there.get(asset)?.source === "run" && !changed(asset)) db.catalogDelete(asset);
       }
-      db.setSetting(FILLED_SETTING, { at: new Date().toISOString(), mark, sources: bunEngine() } satisfies Filled);
+      db.setSetting(FILLED_SETTING, { at: new Date().toISOString(), mark, sources: bunEngine(), reads: READS } satisfies Filled);
     });
   } finally {
     db.close();

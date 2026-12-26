@@ -301,8 +301,9 @@ export function versionNote(stateDir: string, path: string, key: string): unknow
 /** A lake's: nothing is removed by age before `from`, and whether its older history goes then too (_croft.meta, D222). */
 export interface LakeWait { from: string; history: boolean }
 /** <state>/trash/30-days.json: from when this machine's trash files go by age, and its lake's wait as last read. Two, since a
- *  machine that comes to the lake late has files of its own, and its own week to be told. */
-interface Waits { files?: string; lake?: LakeWait }
+ *  machine that comes to the lake late has files of its own, and its own week to be told. `seen`: the clock when the files
+ *  were last pruned; `clock`: their wait was started again because the clock was far past that. */
+interface Waits { files?: string; seen?: string; clock?: boolean; lake?: LakeWait }
 
 const waitFile = (stateDir: string) => join(stateDir, TRASH_DIR, "30-days.json");
 
@@ -310,7 +311,10 @@ function readWaits(stateDir: string): Waits {
   try {
     const w = JSON.parse(readFileSync(waitFile(stateDir), "utf8")) as Waits;
     const time = (v: unknown): v is string => typeof v === "string" && !Number.isNaN(Date.parse(v));
-    return { ...(time(w.files) ? { files: w.files } : {}), ...(w.lake && time(w.lake.from) ? { lake: { from: w.lake.from, history: w.lake.history === true } } : {}) };
+    return {
+      ...(time(w.files) ? { files: w.files } : {}), ...(time(w.seen) ? { seen: w.seen } : {}), ...(w.clock === true ? { clock: true } : {}),
+      ...(w.lake && time(w.lake.from) ? { lake: { from: w.lake.from, history: w.lake.history === true } } : {}),
+    };
   } catch {
     return {};
   }
@@ -327,40 +331,82 @@ function writeWaits(stateDir: string, waits: Waits): void {
  *  what an older croft kept and is not 30 days old yet is said before it goes too. */
 export const retentionEnd = (now: Date): string => new Date(now.getTime() + RETENTION_WAIT_DAYS * DAY_MS).toISOString();
 
+/**
+ * Whether the files' wait, once started, no longer holds for this clock, and starts again: the clock is more than the
+ * retention's days past where the files were last pruned (it jumped, or the machine was left that long: either way
+ * everything looks old at once), or the wait ends later than one started now would (the clock was put back).
+ */
+const clockMoved = (waits: Waits, now: Date): boolean => waits.files !== undefined
+  && ((waits.seen !== undefined && now.getTime() - Date.parse(waits.seen) > TRASH_RETENTION.days * DAY_MS)
+    || Date.parse(waits.files) - now.getTime() > RETENTION_WAIT_DAYS * DAY_MS);
+
 /** Keep the lake's wait, as read from it, for what lists this machine's copy of the trash. */
 export function setLakeRetention(stateDir: string, lake: LakeWait): void {
   writeWaits(stateDir, { ...readWaits(stateDir), lake });
 }
 
-/** The warning of every command that lists or prunes the trash while the first 30 days' wait runs; null otherwise. */
+/** What goes, and from when: what the waits that run now name, and what came into a lake from trash files. */
+export interface RetentionNotice {
+  from: string;
+  versions: Record<string, number>;
+  history: boolean;
+  /** The files' wait was started again because the clock moved (clockMoved). */
+  clock?: true;
+  /** Versions a lake took from a machine's trash files, which no wait above counts: from when they go. */
+  imported?: { from: string; versions: Record<string, number> };
+}
+
+/** The warning of every command that lists or prunes the trash, while there is something to tell (retentionNotice). */
 export function retentionProblem(stateDir: string, now: Date, timezone: string): Problem | null {
   const n = retentionNotice(stateDir, now);
   if (!n) return null;
-  const counted = Object.entries(n.versions).sort().map(([asset, k]) => `${k} ${k === 1 ? "version" : "versions"} of ${asset}`);
-  const goes = [...(counted.length ? [counted.join(", ")] : []), ...(n.history ? ["the lake's history older than 30 days"] : [])].join(", and ");
+  const counted = (versions: Record<string, number>) => Object.entries(versions).sort().map(([asset, k]) => `${k} ${k === 1 ? "version" : "versions"} of ${asset}`).join(", ");
+  const day = (at: string) => formatInstant(at, timezone).slice(0, 10);
+  const waiting = [counted(n.versions), ...(n.history ? ["the lake's history older than 30 days"] : [])].filter(Boolean).join(", and ");
+  const why = n.clock
+    ? `this machine's clock is more than ${TRASH_RETENTION.days} days past where croft last pruned the trash, or was put back (a clock that jumped, or a machine left that long), so it waits ${RETENTION_WAIT_DAYS} days again`
+    : `0.7.0 and older also kept each table's 5 newest: the first time that removes something it waits ${RETENTION_WAIT_DAYS} days`;
+  const said = [
+    ...(waiting ? [`${why}, and from ${day(n.from)} it removes ${waiting}`] : []),
+    ...(n.imported ? [`${counted(n.imported.versions)} came into the lake from a machine's trash files, which kept them however old: from ${day(n.imported.from)} they are removed, ${TRASH_RETENTION.days} days after they came in`] : []),
+  ];
   return problem("TRASH_RETENTION_CHANGE", {
-    message: `croft keeps what was deleted or replaced 30 days, however few versions there are (0.7.0 and older also kept each table's 5 newest): the first time that removes something it waits 7 days, and from ${formatInstant(n.from, timezone).slice(0, 10)} it removes ${goes}`,
+    message: `croft keeps what was deleted or replaced ${TRASH_RETENTION.days} days, however few versions there are. ${said.join(". ")}`,
     hint: "bring a version back before then with croft restore; to keep data longer, copy it into a table of your own (croft docs TRASH_RETENTION_CHANGE)",
     fix: { kind: "command", description: "list what the trash holds", command: "croft restore" },
-    details: { from: n.from, versions: n.versions, history: n.history },
+    details: { from: n.from, versions: n.versions, history: n.history, ...(n.imported ? { imported: n.imported } : {}) },
   });
 }
 
-/** What goes when the wait is over: how many versions of each asset, and a lake's older history. Null when nothing waits. */
-export function retentionNotice(stateDir: string, now: Date): { from: string; versions: Record<string, number>; history: boolean } | null {
+/**
+ * What the trash says will go: how many versions of each asset, and a lake's older history, while a wait runs; and the
+ * versions a lake took from trash files, as long as it holds them, since no wait ran for those. Null when neither.
+ */
+export function retentionNotice(stateDir: string, now: Date): RetentionNotice | null {
   const waits = readWaits(stateDir);
   const pending = (from: string | undefined): from is string => from !== undefined && now.getTime() < Date.parse(from);
   const versions: Record<string, number> = {};
-  const count = (from: string, asset: string, at: string) => {
-    if (Date.parse(at) < Date.parse(from) - TRASH_RETENTION.days * DAY_MS) versions[asset] = (versions[asset] ?? 0) + 1;
-  };
-  if (pending(waits.files)) for (const e of listTrash(stateDir)) if (!isLakeVersion(e)) count(waits.files, e.asset, e.trashedAt);
-  // A lake's version is aged from when it came into the lake.
-  if (pending(waits.lake?.from)) for (const r of mirroredRows(stateDir)) count(waits.lake!.from, r.asset, r.added_at);
+  const count = (into: Record<string, number>, asset: string) => (into[asset] = (into[asset] ?? 0) + 1);
+  const goesWith = (from: string, at: string) => Date.parse(at) < Date.parse(from) - TRASH_RETENTION.days * DAY_MS;
+  if (pending(waits.files)) for (const e of listTrash(stateDir)) if (!isLakeVersion(e) && goesWith(waits.files, e.trashedAt)) count(versions, e.asset);
+  const imported: Record<string, number> = {};
+  let first = Number.POSITIVE_INFINITY;
+  for (const r of mirroredRows(stateDir)) {
+    // A lake's version is aged from when it came into the lake.
+    if (pending(waits.lake?.from) && goesWith(waits.lake!.from, r.added_at)) count(versions, r.asset);
+    // One from a trash file: it came in at another time than it was made (keepVersion writes the two alike).
+    else if (r.added_at !== r.trashed_at) {
+      count(imported, r.asset);
+      // Never before a wait that runs.
+      first = Math.min(first, Math.max(Date.parse(r.added_at) + TRASH_RETENTION.days * DAY_MS, pending(waits.lake?.from) ? Date.parse(waits.lake!.from) : 0));
+    }
+  }
   const history = pending(waits.lake?.from) && waits.lake!.history;
-  if (!history && !Object.keys(versions).length) return null;
-  const from = [waits.files, waits.lake?.from].filter(pending).sort()[0]!;
-  return { from, versions, history };
+  const waiting = history || Object.keys(versions).length > 0;
+  const came = Object.keys(imported).length ? { from: new Date(first).toISOString(), versions: imported } : null;
+  if (!waiting && !came) return null;
+  const from = (waiting ? [waits.files, waits.lake?.from].filter(pending).sort()[0] : undefined) ?? came!.from;
+  return { from, versions, history, ...(waiting && waits.clock && pending(waits.files) ? { clock: true as const } : {}), ...(came ? { imported: came } : {}) };
 }
 
 /**
@@ -370,8 +416,11 @@ export function retentionNotice(stateDir: string, now: Date): { from: string; ve
  */
 export function pruneTrash(stateDir: string, o: { asset?: string; now?: Date; keep?: readonly string[] } = {}): TrashEntry[] {
   const now = o.now ?? clockNow();
-  const waits = readWaits(stateDir);
-  if (!waits.files && olderThanDays(stateDir, now).length) writeWaits(stateDir, { ...waits, files: retentionEnd(now) });
+  let waits = readWaits(stateDir);
+  const again = clockMoved(waits, now);
+  if (again || (!waits.files && olderThanDays(stateDir, now).length)) waits = { ...waits, files: retentionEnd(now), ...(again ? { clock: true } : {}) };
+  // The clock is noted from when the wait is started: before that, the first wait is still to come.
+  if (waits.files) writeWaits(stateDir, { ...waits, seen: now.toISOString() });
   const pruned = expiredVersions(stateDir, { ...o, now });
   for (const e of pruned) for (const f of [e.path, `${e.path}.wal`, e.path.replace(/\.duckdb$/, ".json")]) rmSync(f, { force: true });
   for (const asset of new Set(pruned.map((e) => e.asset))) {
@@ -404,8 +453,8 @@ function olderThanDays(stateDir: string, now: Date, asset?: string): TrashEntry[
  *  none before the wait has started, or while it runs. */
 export function expiredVersions(stateDir: string, o: { asset?: string; now?: Date; keep?: readonly string[] } = {}): TrashEntry[] {
   const now = o.now ?? clockNow();
-  const { files } = readWaits(stateDir);
-  if (!files || now.getTime() < Date.parse(files)) return [];
+  const waits = readWaits(stateDir);
+  if (!waits.files || clockMoved(waits, now) || now.getTime() < Date.parse(waits.files)) return [];
   const keep = new Set(o.keep ?? []);
   return olderThanDays(stateDir, now, o.asset).filter((e) => !keep.has(e.path));
 }

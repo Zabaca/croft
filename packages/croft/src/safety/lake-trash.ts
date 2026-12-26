@@ -46,11 +46,28 @@ export function expiredRows(rows: readonly LakeTrashRow[], now: Date): LakeTrash
   return rows.filter((r) => Date.parse(r.added_at) < cutoff);
 }
 
-/** Maintenance's part: forget the versions retention lets go, and drop their tables, those set aside among them. */
+/**
+ * Maintenance's part, outside a transaction: forget the versions retention lets go, and drop their tables, those set aside
+ * among them. A version to a commit, so that a pass cut off leaves each one whole or gone. Then the tables no version
+ * names, in a commit of their own.
+ */
 export async function pruneLakeTrash(sql: Sql, now: Date): Promise<number> {
   const gone = expiredRows(await readLakeTrash(sql), now);
-  await dropVersions(sql, gone);
+  for (const r of gone) await committed(sql, () => dropVersions(sql, [r]));
+  await committed(sql, () => dropUnnamed(sql));
   return gone.length;
+}
+
+/** `fn` in a transaction of its own, for a write that begins none (maintenance). */
+async function committed(sql: Sql, fn: () => Promise<void>): Promise<void> {
+  await sql.exec("BEGIN TRANSACTION");
+  try {
+    await fn();
+    await sql.exec("COMMIT");
+  } catch (e) {
+    await sql.exec("ROLLBACK").catch(() => {});
+    throw e;
+  }
 }
 
 /** Remove every version of `asset`, in the transaction that deletes without keeping one (croft delete --no-undo). */
@@ -67,13 +84,37 @@ async function dropVersions(sql: Sql, gone: readonly LakeTrashRow[]): Promise<vo
   }
 }
 
+// The names croft gives a version's tables: in main only a table set aside, in KEPT_SCHEMA its rows and, after `__`, a table
+// of croft's state. An asset's name starts with a letter, so none of an asset's tables is named like these.
+const SET_ASIDE = new RegExp(`^(${ASIDE_PREFIX}[a-z][a-z0-9_]*__\\d+)$`);
+const KEPT = new RegExp(`^(${ASIDE_PREFIX}[a-z][a-z0-9_]*__\\d+|kept_\\d{8}T\\d{6}_\\d{3}Z(?:_\\d+)?_[0-9a-f]{8})(?:__[a-z]+(?:_[a-z]+)*)?$`);
+
+/**
+ * Drop the tables of versions that no row names: what a drop cut off between the two left. Read and dropped in one
+ * transaction. A version and its tables are always one commit (keepVersion, importLocalTrash), so a table seen with no
+ * row is not one a machine is still making: that one is not seen at all. croft 0.7.0 and older made no tables of these
+ * names, and a table of any other name is left.
+ */
+async function dropUnnamed(tx: Sql): Promise<void> {
+  if (!(await hasTrashTable(tx))) return;
+  const named = new Set((await tx.all<{ kept: string }>(`SELECT kept FROM _croft.${TABLE}`)).map((r) => r.kept));
+  const tables = await tx.all<{ schema: string; name: string }>(
+    `SELECT schema_name AS schema, table_name AS name FROM duckdb_tables() WHERE database_name = current_database() AND schema_name IN ('main', '${KEPT_SCHEMA}')`);
+  for (const t of tables) {
+    const version = (t.schema === "main" ? SET_ASIDE : KEPT).exec(t.name)?.[1];
+    if (version !== undefined && !named.has(version)) await tx.exec(`DROP TABLE IF EXISTS ${t.schema}.${quoteIdent(t.name)}`);
+  }
+}
+
 /** The tables of one version: the rows (`kept`, set aside in main or copied into KEPT_SCHEMA), and one `kept__<name>` in
- *  KEPT_SCHEMA for each table of croft's state. */
+ *  KEPT_SCHEMA for each table of croft's state. A name has no `__` of its own, which sets the version of asset `a` apart
+ *  from the tables of one of an asset named `a__1__x`. */
 async function keptTables(sql: Sql, kept: string): Promise<{ schema: string; name: string }[]> {
   const rows = assetOfAside(kept) === null ? KEPT_SCHEMA : "main";
   return await sql.all<{ schema: string; name: string }>(
     `SELECT schema_name AS schema, table_name AS name FROM duckdb_tables() WHERE database_name = current_database()
-       AND ((schema_name = '${rows}' AND table_name = $1) OR (schema_name = '${KEPT_SCHEMA}' AND starts_with(table_name, $2)))`,
+       AND ((schema_name = '${rows}' AND table_name = $1)
+         OR (schema_name = '${KEPT_SCHEMA}' AND starts_with(table_name, $2) AND NOT contains(substr(table_name, length($2) + 1), '__')))`,
     [kept, `${kept}__`]);
 }
 
@@ -140,13 +181,15 @@ async function addRow(tx: Sql, r: LakeTrashRow): Promise<void> {
 }
 
 /** A name for a table set aside from the asset, with the lowest number that is free: names are used again, so that a croft
- *  that counts such a table under its own name (0.6.0, 0.7.0) keeps a bounded number of their snapshots. */
+ *  that counts such a table under its own name (0.6.0, 0.7.0) keeps a bounded number of their snapshots. Free means no
+ *  table of that name anywhere a version keeps one, whether a row names it or not. */
 async function freeAside(tx: Sql, asset: string): Promise<string> {
-  const taken = new Set((await tx.all<{ t: string }>(
-    `SELECT table_name AS t FROM duckdb_tables() WHERE database_name = current_database() AND schema_name = 'main' AND starts_with(table_name, $1)`,
-    [asideName(asset, 0).slice(0, -1)])).map((r) => r.t));
+  const taken = (await tx.all<{ t: string }>(
+    `SELECT table_name AS t FROM duckdb_tables() WHERE database_name = current_database() AND schema_name IN ('main', '${KEPT_SCHEMA}') AND starts_with(table_name, $1)`,
+    [asideName(asset, 0).slice(0, -1)])).map((r) => r.t);
+  const used = (name: string) => taken.some((t) => t === name || t.startsWith(`${name}__`));
   let n = 1;
-  while (taken.has(asideName(asset, n))) n++;
+  while (used(asideName(asset, n))) n++;
   return asideName(asset, n);
 }
 
@@ -302,8 +345,7 @@ export async function importLocalTrash(sql: Sql, files: readonly TrashEntry[],
       const counted = async (ref: string) => Number((await sql.all<{ n: number | bigint }>(`SELECT count(*) AS n FROM ${ref}`))[0]!.n);
       const there = async () => (await hasTrashTable(sql)) && (await sql.all(`SELECT 1 FROM _croft.${TABLE} WHERE id = $1`, [id])).length > 0;
       if (!(await there())) {
-        await sql.exec("BEGIN TRANSACTION");
-        try {
+        await committed(sql, async () => {
           await ensureTrashTable(sql);
           await sql.exec(`CREATE SCHEMA IF NOT EXISTS ${KEPT_SCHEMA}`);
           for (const p of parts) await sql.exec(`CREATE TABLE ${KEPT_SCHEMA}.${quoteIdent(p.to)} AS SELECT * FROM ${p.from}`);
@@ -318,12 +360,8 @@ export async function importLocalTrash(sql: Sql, files: readonly TrashEntry[],
             rows: v.rows, kept, applied: v.applied !== false, added_at: (o.now ?? clockNow()).toISOString(),
             croft_version: v.croftVersion, host: hostname(), note,
           });
-          await sql.exec("COMMIT");
-          imported++;
-        } catch (e) {
-          await sql.exec("ROLLBACK").catch(() => {});
-          throw e;
-        }
+        });
+        imported++;
       }
       // Read back before the file goes.
       let whole = await there();

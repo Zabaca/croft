@@ -214,7 +214,7 @@ const del = lazyCommand({
   usage: `croft delete <asset> [--where "<expr>"] [--no-undo]`,
   options: {
     where: { type: "string", value: "<expr>", description: "delete only the rows where this SQL expression is true" },
-    "no-undo": { type: "boolean", description: "keep no copy, and remove the asset's versions already in the trash: croft restore cannot bring the rows back (it is not erasure; croft docs trash)" },
+    "no-undo": { type: "boolean", description: "keep no copy, and remove the asset's versions already in the trash: croft restore cannot bring the rows back, but for a trash file another machine of a lake still keeps (it is not erasure; croft docs trash)" },
   },
   maxPositionals: 1,
 }, async () => (await import("./delete.ts")).del);

@@ -129,24 +129,22 @@ export async function maintainProject(project: Project, env: ProjectEnv, o: Main
         if (held && await held.backups()) throw backupBusy();
         await o.onStep?.(step);
       };
-      // This machine's own trash files, pruned as ever, and then moved into the lake, where every machine finds them.
-      try {
-        pruneTrash(stateDir, { now: o.now });
-      } catch {
-        // Housekeeping; the next trash or croft doctor tries again.
-      }
       // The backup is looked for again with the lock held: one that took its dump while this pass waited for the lock is mirroring the folder
       // now, and a pass would delete files it has yet to copy (a backup marks itself under the lock, so this cannot miss one).
       const lake = project.config.lake;
       const report = await warehouse.write(MAINTENANCE_LOCK_LABEL, async (sql) => {
         if (backupRunning(stateDir) || (held && await held.backups())) return null;
         if (lake?.kind === "postgres") await markFolder(sql, runs, o.now, bucketPath(lake.bucket));
+        const at = await lakeNow(sql, o.now, lake?.kind === "postgres");
+        // This machine's trash files go into the lake, where every machine finds them, and their days count from now, by
+        // the lake's clock. Only what the lake could not take is then pruned here: before the import, a machine that comes
+        // late would let go what the lake is about to keep.
         try {
-          await importLocalTrash(sql, listTrash(stateDir), { now: o.now, unfit: (columns) => lakeRefusedColumns(columns).length > 0 || lakeInexactColumns(columns).length > 0 });
+          await importLocalTrash(sql, listTrash(stateDir), { now: at, unfit: (columns) => lakeRefusedColumns(columns).length > 0 || lakeInexactColumns(columns).length > 0 });
+          pruneTrash(stateDir, { now: o.now });
         } catch {
           // The files stay where they are, and are restorable there; the next pass tries again.
         }
-        const at = await lakeNow(sql, o.now, lake?.kind === "postgres");
         // The first pass that would remove something by the 30 days waits a week instead, and says so (D224).
         let wait = await readLakeWait(sql);
         if (!wait) {
@@ -155,8 +153,11 @@ export async function maintainProject(project: Project, env: ProjectEnv, o: Main
         }
         if (wait) setLakeRetention(stateDir, wait);
         const waitingUntil = wait && at.getTime() < Date.parse(wait.from) ? wait.from : undefined;
-        if (waitingUntil) mirrorRows(stateDir, await readLakeTrash(sql));
-        else await pruneLakeTrash(sql, at);
+        if (!waitingUntil) {
+          await held?.check();
+          await pruneLakeTrash(sql, at);
+        }
+        mirrorRows(stateDir, await readLakeTrash(sql));
         // Trash files the lake could not take stay on this machine, each with the snapshot it holds.
         const pins = pinnedSnapshots(stateDir, { now: o.now });
         const done = await runPass(sql, { now: o.now, postgres: lake?.kind === "postgres", pins, ...(waitingUntil ? { waitingUntil } : {}), ...(o.retry ? { retry: o.retry } : {}), onStep: before });

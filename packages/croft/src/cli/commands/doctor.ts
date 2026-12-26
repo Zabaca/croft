@@ -1334,17 +1334,19 @@ async function checkTrash(r: Report, d: DoctorDeps, project: Project): Promise<v
   const stateDir = project.paths.stateDir;
   let pruned = 0;
   try {
-    pruned = trash.pruneTrash(stateDir, { now: now(d.env) }).length;
+    // A lake's machine prunes its files in the maintenance pass, once the pass has moved what the lake takes.
+    if (!project.config.lake) pruned = trash.pruneTrash(stateDir, { now: now(d.env) }).length;
   } catch {
     // A bad CROFT_NOW or an unwritable folder: listed as it is; the writable line says why.
   }
   const versions = trash.listTrash(stateDir);
-  if (versions.length === 0 && pruned === 0) return;
+  const notice = trash.retentionProblem(stateDir, now(d.env), project.timezone);
+  // A lake's older history can be about to go with no version in the trash.
+  if (versions.length === 0 && pruned === 0 && !notice) return;
   const tables = new Set(versions.map((v) => v.asset)).size;
   const bytes = versions.reduce((sum, v) => sum + v.bytes, 0);
   const plural = (n: number, word: string) => `${formatCount(n)} ${word}${n === 1 ? "" : "s"}`;
   const { days } = trash.TRASH_RETENTION;
-  const notice = trash.retentionProblem(stateDir, now(d.env), project.timezone);
   r.add("project", "trash", notice ? "warn" : "ok",
     `trash: ${plural(versions.length, "version")} of ${plural(tables, "table")}, ${formatBytes(bytes)}${pruned ? `; removed ${formatCount(pruned)} older than ${days} days` : ""}`
       + ` (kept: ${days} days; croft restore lists them)`,

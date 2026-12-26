@@ -207,6 +207,27 @@ describe("retention: a version goes at 30 days, however few there are", () => {
     expect(pruneTrash(state, { now: later(14) }).map((e) => e.path)).toEqual([b]);
   });
 
+  test("a clock that jumped far ahead starts a new wait instead of removing", () => {
+    const state = settled();
+    const young = fakeVersion(state, "a", daysAgo(1));
+    expect(pruneTrash(state, { now: NOW })).toEqual([]);
+    expect(pruneTrash(state, { now: later(400) })).toEqual([]);
+    expect(existsSync(young)).toBe(true);
+    expect(retentionNotice(state, later(400))).toEqual({ from: later(407).toISOString(), versions: { a: 1 }, history: false, clock: true });
+    expect(pruneTrash(state, { now: later(406) })).toEqual([]);
+    expect(pruneTrash(state, { now: later(407) }).map((e) => e.path)).toEqual([young]);
+  });
+
+  test("a clock put back after a jump does not leave the wait years ahead", () => {
+    const state = settled();
+    const old = fakeVersion(state, "a", daysAgo(29));
+    pruneTrash(state, { now: NOW });
+    pruneTrash(state, { now: later(400) });
+    expect(pruneTrash(state, { now: later(2) })).toEqual([]);
+    expect(retentionNotice(state, later(2))).toMatchObject({ from: later(9).toISOString() });
+    expect(pruneTrash(state, { now: later(9) }).map((e) => e.path)).toEqual([old]);
+  });
+
   test("one asset only, and never what `keep` names", () => {
     const state = settled();
     const a = [40, 50].map((d) => fakeVersion(state, "a", daysAgo(d)));

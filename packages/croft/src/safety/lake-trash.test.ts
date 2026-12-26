@@ -1,6 +1,6 @@
 // The trash of a lake (D222), through the commands a person runs.
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
-import { cpSync, existsSync, mkdirSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import { cpSync, existsSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { lakeProject, type LakeProject, ORDERS_SQL } from "../cli/commands/lake-project-testkit.ts";
 import { cli, makeProject } from "../cli/commands/inspect-testkit.ts";
@@ -12,7 +12,7 @@ import { METADATA_ALIAS } from "../db/lake-alias.ts";
 import { type LakeRig, lakeRigReady, sqliteLakeClock, startLakeRig, READER_LOGIN, WRITER_KEY, WRITER_LOGIN } from "../db/lake-testkit.ts";
 import { putLakeWait } from "../db/lake-maintenance.ts";
 import { deleteTable } from "./delete.ts";
-import { expiredRows } from "./lake-trash.ts";
+import { expiredRows, pruneLakeTrash } from "./lake-trash.ts";
 import type { LakeTrashRow } from "./lake-trash-mirror.ts";
 import { closeAllWarehouses, openWarehouse } from "../db/warehouse.ts";
 import { ProjectEnv } from "../project/env.ts";
@@ -404,6 +404,11 @@ describe("croft delete --no-undo on a lake", () => {
     const done = await agreed(l, ["delete", "orders", "--where", "k = 4", "--no-undo"]);
     expect(done.json.data.result).toMatchObject({ rows: 3, rowsAfter: 14, trashed: null, keptNoCopy: { versions: 1 } });
     expect(await count(l, "main.orders")).toBe(14);
+    // Another machine's trash files are not removed, so the question does not say the rows cannot come back.
+    const asked = await cli(["delete", "orders", "--where", "k = 5", "--no-undo"], { cwd: l.p.root, env: l.env });
+    await closeAllWarehouses();
+    expect(asked.stdout).not.toContain("cannot bring the rows back");
+    expect(asked.stdout).toContain("another machine");
     expect(await trashTables(l)).toEqual([]);
     expect(await listed(l)).toEqual([]);
   }, 240_000);
@@ -457,5 +462,175 @@ describe("an undo copy of a few rows", () => {
     expect(after.files).toBeGreaterThan(0);
     await agreed(l, ["restore", "orders"]);
     expect(await rows(l)).toEqual(before);
+  }, 240_000);
+});
+
+/** A write as maintenance makes it: no transaction of croft's around it. */
+async function asPass<T>(l: LakeProject, fn: (sql: Sql) => Promise<T>): Promise<T> {
+  const w = openWarehouse({
+    path: l.project.paths.database, mode: "read_write", timezone: l.project.timezone, root: l.p.root, stateDir: l.p.stateDir,
+    ...lakeOption(l.project, ProjectEnv.load(l.p.root, l.env)), isTTY: false, register: false,
+  });
+  try {
+    return await w.write("test", fn, { runId: "maintenance", transaction: false, touchesLake: false });
+  } finally {
+    await w.close();
+  }
+}
+
+/** `sql`, on a connection that is lost at its first DROP TABLE. */
+const cutAtDrop = (sql: Sql): Sql => new Proxy(sql, {
+  get(target, key) {
+    const v = Reflect.get(target, key, target);
+    if (typeof v !== "function") return v;
+    if (key !== "exec") return v.bind(target);
+    return (query: string, params?: unknown[]) => (query.startsWith("DROP TABLE") ? Promise.reject(new Error("cut off here")) : v.call(target, query, params));
+  },
+});
+
+const codes = (r: { json: { problems: { code: string }[] } }) => r.json.problems.map((p) => p.code);
+const retention = (r: { json: { problems: { code: string; message: string; details: Record<string, unknown> }[] } }) => r.json.problems.find((p) => p.code === "TRASH_RETENTION_CHANGE");
+const TALLY = { "assets/tally.sql": "-- description: tally\nSELECT 1 AS n\n" };
+const longAgo = (l: LakeProject) => lake(l, (sql) => sql.exec("UPDATE _croft.trash SET added_at = '2026-01-01T00:00:00.000Z', trashed_at = '2026-01-01T00:00:00.000Z'"));
+
+describe("a pass that was cut off", () => {
+  maybe("leaves a version whole or gone: its row and its tables go in one commit", async () => {
+    const l = await lakeProject("local", { extensionDir: ready.dir });
+    await agreed(l, ["delete", "orders"]);
+    await longAgo(l);
+    const before = await trashTables(l);
+    await expect(asPass(l, (sql) => pruneLakeTrash(cutAtDrop(sql), new Date()))).rejects.toThrow("cut off here");
+    expect(await count(l, "_croft.trash")).toBe(1);
+    expect(await trashTables(l)).toEqual(before);
+    await agreed(l, ["restore", "orders"]);
+    expect(await count(l, "main.orders")).toBe(20);
+  }, 240_000);
+
+  maybe("tables left with no version do not stop a delete, a restore or a rebuild of their asset", async () => {
+    const l = await lakeProject("local", { extensionDir: ready.dir });
+    // What a drop cut off after the row and the rows' table left.
+    await lake(l, async (sql) => {
+      await sql.exec("CREATE SCHEMA IF NOT EXISTS _croft_trash");
+      await sql.exec("CREATE TABLE _croft_trash._croft_trash__orders__1__assets AS SELECT * FROM _croft.assets");
+    });
+    await agreed(l, ["delete", "orders"]);
+    await agreed(l, ["restore", "orders"]);
+    expect(await count(l, "main.orders")).toBe(20);
+    // Set aside under the next number; the version stays after the restore.
+    expect((await trashTables(l)).filter((t) => t.startsWith("main|"))).toEqual(["main|_croft_trash__orders__2"]);
+  }, 240_000);
+
+  maybe("a pass drops the tables no version names, and no other table", async () => {
+    const l = await lakeProject("local", { extensionDir: ready.dir });
+    await agreed(l, ["delete", "orders", "--where", "k = 3"]);
+    const named = await trashTables(l);
+    await lake(l, async (sql) => {
+      for (const t of ["main._croft_trash__orders__7", "_croft_trash._croft_trash__orders__7__assets", "_croft_trash.kept_20260101T000000_000Z_0a1b2c3d",
+        "_croft_trash.kept_20260101T000000_000Z_0a1b2c3d__assets", "_croft_trash.mine", "_croft_trash.kept_by_hand"]) await sql.exec(`CREATE TABLE ${t} AS SELECT 1 AS x`);
+    });
+    await waited(l);
+    const pass = await exec(l, ["maintain"]);
+    expect(pass.exit, pass.stdout).toBe(0);
+    expect(await trashTables(l)).toEqual([...named, "_croft_trash|kept_by_hand", "_croft_trash|mine"].sort());
+  }, 240_000);
+
+  maybe("one asset's version goes without the tables of an asset whose name starts with its table's", async () => {
+    const l = await lakeProject("local", {
+      extensionDir: ready.dir, files: { "assets/t.sql": "-- description: t\nSELECT 1 AS n\n", "assets/t__1__x.sql": "-- description: x\nSELECT 2 AS n\n" }, build: ["t", "t__1__x"],
+    });
+    await agreed(l, ["delete", "t"]);
+    await agreed(l, ["delete", "t__1__x"]);
+    await waited(l);
+    await lake(l, (sql) => sql.exec("UPDATE _croft.trash SET added_at = '2026-01-01T00:00:00.000Z', trashed_at = '2026-01-01T00:00:00.000Z' WHERE asset = 't'"));
+    expect((await exec(l, ["maintain"])).exit).toBe(0);
+    await agreed(l, ["restore", "t__1__x"]);
+    expect(await rows(l, "SELECT name FROM _croft.assets WHERE name = 't__1__x'")).toEqual(["t__1__x"]);
+  }, 240_000);
+});
+
+describe("the word before the first removal (D224)", () => {
+  maybe("another machine of the lake says it in status, run and doctor", async () => {
+    const shared = await rig.lake();
+    const a = await lakeProject("postgres", { extensionDir: ready.dir, rig, lake: shared, files: TALLY, build: ["orders", "tally"] });
+    const b = await lakeProject("postgres", { extensionDir: ready.dir, rig, lake: shared, files: TALLY, build: [] });
+    await agreed(a, ["delete", "orders"]);
+    await lake(a, (sql) => putLakeWait(sql, { from: new Date(Date.now() + 5 * DAY).toISOString(), history: false }));
+    await longAgo(a);
+    for (const args of [["status"], ["run", "tally", "--foreground"], ["doctor"]]) {
+      const said = await exec(b, args);
+      expect(retention(said)?.details, `${args.join(" ")}: ${said.stdout}`).toMatchObject({ versions: { orders: 1 } });
+    }
+  }, 240_000);
+
+  for (const kind of ["file", "lake"] as const) maybe(`a plain croft run says it, with --json and without (${kind})`, async () => {
+    let p: { root: string; stateDir: string };
+    let env: Record<string, string> = {};
+    if (kind === "lake") {
+      const l = await lakeProject("local", { extensionDir: ready.dir, files: TALLY, build: ["orders", "tally"] });
+      await agreed(l, ["delete", "orders"]);
+      await lake(l, (sql) => putLakeWait(sql, { from: new Date(Date.now() + 5 * DAY).toISOString(), history: false }));
+      await longAgo(l);
+      p = l.p;
+      // A process of its own, which takes a lake in a folder only from a test.
+      env = { ...l.env, CROFT_TEST_HARNESS: "1" };
+    } else {
+      p = makeProject({ files: { "assets/orders.sql": ORDERS_SQL, ...TALLY } });
+      const here = { p, env } as unknown as LakeProject;
+      expect((await exec(here, ["run", "orders", "tally", "--foreground"])).exit).toBe(0);
+      await agreed(here, ["delete", "orders"]);
+      const dir = join(p.stateDir, "trash", "orders");
+      const sidecar = join(dir, readdirSync(dir).find((f) => f.endsWith(".json"))!);
+      writeFileSync(sidecar, JSON.stringify({ ...JSON.parse(readFileSync(sidecar, "utf8")), trashedAt: new Date(Date.now() - 40 * DAY).toISOString() }));
+    }
+    const human = await spawnCli(p.root, ["run", "tally"], cliEnv(env));
+    expect(human.code, human.stdout + human.stderr).toBe(0);
+    expect(human.stdout + human.stderr).toContain("TRASH_RETENTION_CHANGE");
+    for (const flags of [[], ["--foreground"], ["--unattended"]]) {
+      const json = await spawnCli(p.root, ["run", "tally", ...flags, "--json"], cliEnv(env));
+      const said = (JSON.parse(json.stdout) as { problems: { code: string }[] }).problems.filter((x) => x.code === "TRASH_RETENTION_CHANGE");
+      expect(said.length, `${flags.join(" ")}: ${json.stdout}`).toBe(1);
+    }
+  }, 240_000);
+
+  maybe("trash files of a machine that comes late are told of, and kept at least 7 days: however old, and after the wait", async () => {
+    const file = makeProject({ files: { "assets/orders.sql": ORDERS_SQL } });
+    const inFile = { p: file, env: {} } as unknown as LakeProject;
+    expect((await exec(inFile, ["run", "orders", "--foreground"])).exit).toBe(0);
+    await agreed(inFile, ["delete", "orders"]);
+    const l = await lakeProject("local", { extensionDir: ready.dir });
+    await waited(l);
+    const dir = join(l.p.stateDir, "trash", "orders");
+    cpSync(join(file.stateDir, "trash", "orders"), dir, { recursive: true });
+    const sidecar = join(dir, readdirSync(dir).find((f) => f.endsWith(".json"))!);
+    writeFileSync(sidecar, JSON.stringify({ ...JSON.parse(readFileSync(sidecar, "utf8")), trashedAt: new Date(Date.now() - 90 * DAY).toISOString() }));
+    // This machine's own wait for its files, long over too.
+    writeFileSync(join(l.p.stateDir, "trash", "30-days.json"), JSON.stringify({ files: "2026-01-01T00:00:00.000Z" }));
+    const pass = await exec(l, ["maintain"]);
+    expect(pass.exit, pass.stdout).toBe(0);
+    expect(await count(l, "_croft.trash")).toBe(1);
+    for (const said of [pass, await exec(l, ["status"]), await exec(l, ["restore"])]) {
+      const details = retention(said)?.details as { imported?: { from: string; versions: Record<string, number> } } | undefined;
+      expect(details?.imported?.versions, said.stdout).toEqual({ orders: 1 });
+      expect(Date.parse(details!.imported!.from) - Date.now()).toBeGreaterThan(7 * DAY);
+    }
+    expect(retention(pass)!.message).toContain("1 version of orders");
+  }, 240_000);
+});
+
+describe("a damaged retention.from row", () => {
+  maybe("starts a new wait: nothing is removed, and no command fails", async () => {
+    const l = await lakeProject("local", { extensionDir: ready.dir });
+    await agreed(l, ["delete", "orders"]);
+    await longAgo(l);
+    for (const value of ["garbage", '"x"', "null", "{}", '{"from":"soon","history":true}', '{"from":null}', '{"from":"2026-07-11T12:00:00.000Z"', '{"from":5}']) {
+      await lake(l, (sql) => sql.exec(`DELETE FROM _croft.meta WHERE key = 'retention.from'`));
+      await lake(l, (sql) => sql.exec(`INSERT INTO _croft.meta (key, value) VALUES ('retention.from', '${value}')`));
+      const pass = await exec(l, ["maintain"]);
+      expect(pass.exit, `${value}: ${pass.stdout}`).toBe(0);
+      expect(codes(pass), value).toEqual(["TRASH_RETENTION_CHANGE"]);
+      expect(Date.parse(pass.json.data.report.waitingUntil) - Date.now(), value).toBeGreaterThan(6.9 * DAY);
+      expect(await count(l, "_croft.trash"), value).toBe(1);
+      expect((await exec(l, ["status"])).exit, value).toBe(0);
+    }
   }, 240_000);
 });
