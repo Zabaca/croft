@@ -298,8 +298,12 @@ async function put(o: SendOptions, what: Pick<Sending, "records" | "tokens">, se
     const postgres = o.project.config.lake!.kind === "postgres";
     const write = (part: Sending) => o.warehouse.write("record the history", async (tx) => {
       const base = await snapshotOf(tx);
-      // A caller that held the lake since it read lacks nothing: the commit goes through only where the lease held (D215).
-      const was = o.heldSinceRead === true && lease !== null ? null : await stampOf(tx, base, postgres);
+      // A caller that held the lake since it read lacks nothing: the commit goes through only where the lease held (D215). The
+      // stamp says something only where records or tokens are sent and the copy's mark is this lake's, at this number (note):
+      // nowhere else is it asked for, and what is noted then matches nothing.
+      const seen = o.runs.getSetting<Seen>(SEEN_SETTING);
+      const compared = what.records.length + what.tokens.length > 0 && seen?.lake === o.project.databaseLabel && seen.snapshot === base;
+      const was = o.heldSinceRead === true && lease !== null ? null : compared ? await stampOf(tx, base, postgres) : "";
       const [{ tag } = { tag: "" }] = await tx.all<{ tag: string }>(`SELECT getvariable('${TX_VARIABLE}') AS tag`);
       await ensureHistory(tx);
       const clock = !postgres ? null : lease ? skewOf(Date.now() + lease.dbAheadMs, machineClock(o.env)) : await lakeClock(tx, () => machineClock(o.env));

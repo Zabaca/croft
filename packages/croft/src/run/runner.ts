@@ -85,7 +85,7 @@ import { CroftError, exitCodeFor, problem } from "../core/errors.ts";
 import type { Confirmation, CursorType, Fix, Hold, LockHolder, Problem, Reason, StepResult } from "../core/types.ts";
 import type { ExampleResult } from "../project/init.ts";
 import { Confirmations } from "../safety/confirm.ts";
-import { deletedByCroft, keptNoCopy } from "../safety/trash.ts";
+import { deletedByCroft, keptNoCopy, pruneTrash, retentionProblem } from "../safety/trash.ts";
 import { canonicalPath } from "../db/connect.ts";
 import { lakeOption } from "../db/lake.ts";
 import { giveUpLease, openWarehouse, type DuckWarehouse } from "../db/warehouse.ts";
@@ -644,6 +644,14 @@ async function afterRun(o: RunnerOptions, out: RunOutcome): Promise<void> {
       : notifyScheduledFailure(root, failure, { env: o.env }));
   }
   await maintain();
+  await quietly(async () => {
+    const stateDir = o.project.paths.stateDir;
+    const now = (o.now ?? clockNow)();
+    // A file warehouse has no daily pass: a run is where its trash goes by age (D222).
+    if (!o.project.config.lake) pruneTrash(stateDir, { now });
+    const notice = retentionProblem(stateDir, now, o.project.timezone);
+    if (notice) out.problems.push(notice);
+  });
 }
 
 /**

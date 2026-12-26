@@ -4,7 +4,7 @@ import { join } from "node:path";
 import { DuckDBInstance } from "@duckdb/node-api";
 import { ensureState } from "../db/state.ts";
 import { closeAllWarehouses, type DuckWarehouse, openWarehouse } from "../db/warehouse.ts";
-import { listTrash, plannedTrashPath, pruneTrash, TRASH_RETENTION, trashStamp, trashTable } from "./trash.ts";
+import { listTrash, plannedTrashPath, pruneTrash, retentionNotice, TRASH_RETENTION, trashStamp, trashTable } from "./trash.ts";
 import { seedState } from "../db/bookkeeping-testkit.ts";
 import { testDir } from "../core/temp-testkit.ts";
 
@@ -150,68 +150,91 @@ function tempState(): string {
   return join(root, ".croft");
 }
 
-describe("retention: 30 days or 5 versions per asset", () => {
+describe("retention: a version goes at 30 days, however few there are", () => {
   const NOW = new Date("2026-09-22T12:00:00Z");
   const daysAgo = (d: number, h = 0) => new Date(NOW.getTime() - d * 86_400_000 - h * 3_600_000).toISOString();
-
-  test("keeps every version from the last 30 days, and the 5 newest of each asset however old", () => {
+  const later = (d: number) => new Date(NOW.getTime() + d * 86_400_000);
+  /** A machine past its first prune: it removes by the 30 days. */
+  const settled = () => {
     const state = tempState();
-    // 8 versions of a: 3 recent, 5 old. The 5 newest are the 3 recent plus the 2 newest old ones.
+    mkdirSync(join(state, "trash"), { recursive: true });
+    pruneTrash(state, { now: NOW });
+    return state;
+  };
+
+  test("older than 30 days goes, the only version of its asset too", () => {
+    const state = settled();
     const recent = [1, 2, 29].map((d) => fakeVersion(state, "a", daysAgo(d)));
-    const old = [31, 40, 50, 60, 70].map((d) => fakeVersion(state, "a", daysAgo(d), { wal: d === 60 }));
-    // b has 2 old versions only: both stay (among its 5 newest).
-    const b = [100, 200].map((d) => fakeVersion(state, "b", daysAgo(d)));
-    const pruned = pruneTrash(state, { now: NOW });
-    expect(pruned.map((e) => e.path).sort()).toEqual([old[2]!, old[3]!, old[4]!].sort());
-    for (const p of [...recent, old[0]!, old[1]!, ...b]) expect(existsSync(p)).toBe(true);
-    for (const p of [old[2]!, old[3]!, old[4]!]) {
+    const old = [31, 70].map((d) => fakeVersion(state, "a", daysAgo(d), { wal: d === 70 }));
+    const only = fakeVersion(state, "b", daysAgo(100));
+    expect(pruneTrash(state, { now: NOW }).map((e) => e.path).sort()).toEqual([...old, only].sort());
+    for (const p of recent) expect(existsSync(p)).toBe(true);
+    for (const p of [...old, only]) {
       expect(existsSync(p)).toBe(false);
       expect(existsSync(p.replace(/\.duckdb$/, ".json"))).toBe(false);
       expect(existsSync(`${p}.wal`)).toBe(false);
     }
-    expect(listTrash(state, "a")).toHaveLength(5);
-    expect(listTrash(state, "b")).toHaveLength(2);
+    expect(listTrash(state, "a")).toHaveLength(3);
+    expect(existsSync(join(state, "trash", "b"))).toBe(false);
+  });
+
+  test("the first prune that would remove something waits 7 days and says what will go", () => {
+    const state = tempState();
+    const old = [40, 50].map((d) => fakeVersion(state, "a", daysAgo(d)));
+    // 25 days old today, past 30 by the day the wait is over.
+    const soon = fakeVersion(state, "b", daysAgo(25));
+    const young = fakeVersion(state, "a", daysAgo(1));
+    expect(pruneTrash(state, { now: NOW })).toEqual([]);
+    expect(retentionNotice(state, NOW)).toEqual({ from: later(7).toISOString(), versions: { a: 2, b: 1 }, history: false });
+    expect(pruneTrash(state, { now: later(6) })).toEqual([]);
+    expect(retentionNotice(state, later(6))).toMatchObject({ from: later(7).toISOString() });
+    expect(pruneTrash(state, { now: later(7) }).map((e) => e.path).sort()).toEqual([...old, soon].sort());
+    expect(retentionNotice(state, later(7))).toBeNull();
+    expect(existsSync(young)).toBe(true);
+  });
+
+  test("a machine with nothing to remove waits for nothing and says nothing", () => {
+    const state = tempState();
+    const a = fakeVersion(state, "a", daysAgo(1));
+    expect(pruneTrash(state, { now: NOW })).toEqual([]);
+    expect(retentionNotice(state, NOW)).toBeNull();
+    expect(pruneTrash(state, { now: later(30) }).map((e) => e.path)).toEqual([a]);
   });
 
   test("one asset only, and never what `keep` names", () => {
-    const state = tempState();
-    const a = [40, 50, 60, 70, 80, 90].map((d) => fakeVersion(state, "a", daysAgo(d)));
-    const b = [40, 50, 60, 70, 80, 90].map((d) => fakeVersion(state, "b", daysAgo(d)));
-    expect(pruneTrash(state, { asset: "a", now: NOW, keep: [a[5]!] })).toEqual([]);
-    expect(pruneTrash(state, { asset: "a", now: NOW }).map((e) => e.path)).toEqual([a[5]!]);
-    expect(listTrash(state, "b")).toHaveLength(6);
-    expect(pruneTrash(state, { now: NOW }).map((e) => e.path)).toEqual([b[5]!]);
+    const state = settled();
+    const a = [40, 50].map((d) => fakeVersion(state, "a", daysAgo(d)));
+    const b = fakeVersion(state, "b", daysAgo(40));
+    expect(pruneTrash(state, { asset: "a", now: NOW, keep: [a[1]!] }).map((e) => e.path)).toEqual([a[0]!]);
+    expect(pruneTrash(state, { asset: "a", now: NOW }).map((e) => e.path)).toEqual([a[1]!]);
+    expect(listTrash(state, "b").map((e) => e.path)).toEqual([b]);
   });
 
   test("the boundary is exactly 30 days; a version without a sidecar is aged by its file name", () => {
-    const state = tempState();
-    const edge = [30, 30, 30, 30, 30].map((d, i) => fakeVersion(state, "a", daysAgo(d, -i - 1)));
+    const state = settled();
     const at30 = fakeVersion(state, "a", daysAgo(30));
     const past = fakeVersion(state, "a", daysAgo(30, 1), { sidecar: false });
     expect(pruneTrash(state, { now: NOW }).map((e) => e.path)).toEqual([past]);
-    for (const p of [...edge, at30]) expect(existsSync(p)).toBe(true);
+    expect(existsSync(at30)).toBe(true);
   });
 
   test("an empty or missing trash prunes nothing", () => {
     expect(pruneTrash(join(tempState(), "nowhere"), { now: NOW })).toEqual([]);
-    const state = tempState();
-    for (const d of [40, 50, 60, 70, 80, 90]) fakeVersion(state, "a", daysAgo(d));
-    rmSync(join(state, "trash", "a"), { recursive: true });
-    mkdirSync(join(state, "trash", "a"));
-    expect(pruneTrash(state, { now: NOW })).toEqual([]);
-    expect(TRASH_RETENTION).toEqual({ days: 30, versions: 5 });
+    expect(TRASH_RETENTION).toEqual({ days: 30 });
   });
 
   test("trashTable prunes the asset's expired versions at trash time and keeps the one it wrote", async () => {
     const { w, state } = warehouse();
     await w.write("seed", async (tx) => tx.exec(`CREATE TABLE a AS SELECT 1 AS x`), { runId: "r_seed" });
-    const old = [40, 50, 60, 70, 80].map((d) => fakeVersion(state, "a", daysAgo(d)));
-    const other = [40, 50, 60, 70, 80, 90].map((d) => fakeVersion(state, "other", daysAgo(d)));
+    mkdirSync(join(state, "trash"), { recursive: true });
+    pruneTrash(state, { now: NOW });
+    const old = [40, 50].map((d) => fakeVersion(state, "a", daysAgo(d)));
+    const other = [40, 50].map((d) => fakeVersion(state, "other", daysAgo(d)));
     const e = (await trashTable(w, "a", "delete", { now: NOW }))!;
     expect(existsSync(e.path)).toBe(true);
-    expect(existsSync(old[4]!)).toBe(false);
-    expect(listTrash(state, "a")).toHaveLength(5);
-    // Only the trashed asset is pruned here; doctor prunes the rest.
+    for (const p of old) expect(existsSync(p)).toBe(false);
+    expect(listTrash(state, "a")).toHaveLength(1);
+    // Only the trashed asset is pruned here; doctor and the next run prune the rest.
     for (const p of other) expect(existsSync(p)).toBe(true);
   });
 });

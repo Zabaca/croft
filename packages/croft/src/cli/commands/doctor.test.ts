@@ -557,7 +557,7 @@ describe("project checks", () => {
     }
   });
 
-  describe("the trash (§6: 30 days, and the 5 newest of each table)", () => {
+  describe("the trash (§6: 30 days, however few versions there are)", () => {
     /** A trashed version on disk: its file and sidecar, as trash.ts writes them. */
     function version(root: string, asset: string, at: string, bytes = 1000): string {
       const dir = join(root, ".croft", "trash", asset);
@@ -577,20 +577,26 @@ describe("project checks", () => {
       expect(data.checks.find((c) => c.id === "trash")).toBeUndefined();
     });
 
-    test("what it holds, after doctor prunes the expired versions (never a table's 5 newest)", async () => {
+    test("what it holds: nothing goes for the first 7 days, which it says, and then what is older than 30 days", async () => {
       const root = await project();
-      const orders = [1, 40, 50, 60, 70, 80, 90].map((d) => version(root, "orders", ago(d)));
+      const orders = [1, 40, 50, 60].map((d) => version(root, "orders", ago(d)));
       const zones = [100, 200].map((d) => version(root, "zones", ago(d)));
-      const { data, problems } = await runDoctor(root, deps({ env: { CROFT_NOW: NOW } }));
+      const first = await runDoctor(root, deps({ env: { CROFT_NOW: NOW } }));
+      expect(first.problems.map((p) => p.code)).toEqual(["TRASH_RETENTION_CHANGE"]);
+      expect(first.problems[0]!.details).toMatchObject({ versions: { orders: 3, zones: 2 }, history: false });
+      expect(check(first.data.checks, "trash")).toMatchObject({ status: "warn", code: "TRASH_RETENTION_CHANGE", details: { versions: 6, pruned: 0 } });
+      expect([...orders, ...zones].map(existsSync)).toEqual([true, true, true, true, true, true]);
+      const week = new Date(Date.parse(NOW) + 7 * 86_400_000).toISOString();
+      const { data, problems } = await runDoctor(root, deps({ env: { CROFT_NOW: week } }));
       expect(problems).toEqual([]);
       const line = check(data.checks, "trash");
-      expect(line).toMatchObject({ section: "project", status: "ok", details: { versions: 7, tables: 2, bytes: 7000, pruned: 2 } });
-      expect(line.text).toBe("trash: 7 versions of 2 tables, 6.8 KB; removed 2 older than 30 days (kept: 30 days, and the 5 newest of each table; croft restore lists them)");
-      expect(orders.map(existsSync)).toEqual([true, true, true, true, true, false, false]);
-      expect(zones.map(existsSync)).toEqual([true, true]);
+      expect(line).toMatchObject({ section: "project", status: "ok", details: { versions: 1, tables: 1, bytes: 1000, pruned: 5 } });
+      expect(line.text).toBe("trash: 1 version of 1 table, 1000 B; removed 5 older than 30 days (kept: 30 days; croft restore lists them)");
+      expect(orders.map(existsSync)).toEqual([true, false, false, false]);
+      expect(zones.map(existsSync)).toEqual([false, false]);
       // Nothing left to prune the next time.
-      const again = await runDoctor(root, deps({ env: { CROFT_NOW: NOW } }));
-      expect(check(again.data.checks, "trash").text).toBe("trash: 7 versions of 2 tables, 6.8 KB (kept: 30 days, and the 5 newest of each table; croft restore lists them)");
+      const again = await runDoctor(root, deps({ env: { CROFT_NOW: week } }));
+      expect(check(again.data.checks, "trash").text).toBe("trash: 1 version of 1 table, 1000 B (kept: 30 days; croft restore lists them)");
     });
   });
 

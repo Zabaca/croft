@@ -124,7 +124,7 @@ _Avoid_: Fixture run, dry run (`run --dry-run` is a plan)
 What `croft validate` knows of an ingest or transform never built from its `columns` alone, and of SQL that passes those on with a star or an unnest: the built table may have more columns, so a column missing from it is no error.
 
 **Trash**:
-What keeps anything croft replaces or deletes undoable (but for a `delete --no-undo`, agreed to as such), a **Version** kept 30 days and each asset's 5 newest. In a file warehouse it is a standalone DuckDB file written first; in a **Lake** it is kept in the lake itself, by the change that replaces or deletes: a table it throws away is set aside under another name, and what it rewrites is copied first. `croft restore` brings one back ([ADR 0002](docs/adr/0002-nothing-croft-does-on-its-own-destroys-ingested-data.md)).
+What keeps anything croft replaces or deletes undoable (but for a `delete --no-undo`, agreed to as such), a **Version** kept 30 days, however few there are. In a file warehouse it is a standalone DuckDB file written first; in a **Lake** it is kept in the lake itself, by the change that replaces or deletes: a table it throws away is set aside under another name, and what it rewrites is copied first. `croft restore` brings one back ([ADR 0002](docs/adr/0002-nothing-croft-does-on-its-own-destroys-ingested-data.md)).
 _Avoid_: Recycle bin, archive, snapshot
 
 **Version** (of a table in the trash):

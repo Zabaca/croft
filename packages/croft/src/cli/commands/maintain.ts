@@ -3,7 +3,7 @@
 //
 // A project whose warehouse is a lake gets its maintenance from croft itself, after a run and from the scheduler once the last pass is
 // `lake.maintenance.everyHours` old. This is the same pass on demand: flush the rows the catalog holds into files, expire the snapshots
-// outside the trash's promise (30 days or 5 versions per asset, and the snapshots the trash pins), merge small files, rewrite files
+// outside the trash's promise (30 days, and the snapshots the trash pins), merge small files, rewrite files
 // dominated by deletes, and delete the files nothing refers to. It runs under croft's lock on the lake's writes, so it never runs while a
 // write holds the lock and a write waits for it. It removes nothing the promise keeps, so it needs no confirmation (an agent may run it).
 //
@@ -31,6 +31,7 @@ import type { LakeStats, PassReport, StepReport } from "../../db/lake-maintenanc
 import { Confirmations, type HashedImpact } from "../../safety/confirm.ts";
 import type { CommandImpl, CommandResult, Ctx } from "../command.ts";
 import { dispatchOf } from "../main.ts";
+import { retentionProblem } from "../../safety/trash.ts";
 import { formatCount, formatDuration } from "../render.ts";
 import { confirmationProblem, plural, prompter } from "./delete.ts";
 import { formatBytes } from "./doctor.ts";
@@ -72,31 +73,38 @@ function data(ctx: Ctx, status: MaintainData["status"], o: Partial<Pick<Maintain
   return { lake: ctx.project.databaseLabel, status, report: o.report ?? null, plan: o.plan ?? null, orphans: o.orphans ?? null, auto: autoOf(ctx) };
 }
 
+async function maintainCommand(ctx: Ctx): Promise<CommandResult<MaintainData>> {
+  const project = ctx.project;
+  if (!project.config.lake) {
+    throw new CroftError("MAINTAIN_NEEDS_LAKE", {
+      message: "croft maintain is for a project whose warehouse is a lake; this project keeps its warehouse in a file",
+      hint: "a file needs no maintenance of this kind (croft keeps its trash and backups short itself); a lake is named in croft.json (croft docs lake)",
+      fix: { kind: "command", description: "read how lake mode works", command: "croft docs lake" },
+      effect: "nothing was changed",
+    });
+  }
+  if (ctx.values.orphans === true) return orphans(ctx);
+  if (ctx.values["dry-run"] === true) {
+    const plan = await planProject(project, ctx.env, { now: ctx.now() });
+    return { data: data(ctx, plan ? "planned" : "no_lake", { plan }), problems: expiryProblems(plan), next: plan && plan.expire > 0 ? [{ command: "croft maintain", reason: "run the pass the plan describes" }] : [] };
+  }
+  const input = {
+    now: ctx.now(), isTTY: ctx.isTTY.stdin && ctx.isTTY.stdout, ...retryKnob(ctx.processEnv), sizeTrash: true,
+    onStep: (step: string) => ctx.render.progress(`lake maintenance: ${step}`),
+    onWait: (h: LockHolder, ms: number) => ctx.render.progress(h.host ? lakeWaitText(h, ms)
+      : `waiting for the lake: ${h.action === "maintenance" ? "another pass" : `croft run ${h.runId ?? h.pid}`} holds it (${Math.round(ms / 1000)} s so far)`),
+  };
+  const outcome = ctx.values.due === true ? await maintainIfDue(project, ctx.env, input) : await maintainProject(project, ctx.env, input);
+  if (outcome === null) return { data: data(ctx, "not_due"), problems: [], next: [] };
+  return fromOutcome(ctx, outcome);
+}
+
 export const maintain: CommandImpl<MaintainData> = {
   async run(ctx): Promise<CommandResult<MaintainData>> {
-    const project = ctx.project;
-    if (!project.config.lake) {
-      throw new CroftError("MAINTAIN_NEEDS_LAKE", {
-        message: "croft maintain is for a project whose warehouse is a lake; this project keeps its warehouse in a file",
-        hint: "a file needs no maintenance of this kind (croft keeps its trash and backups short itself); a lake is named in croft.json (croft docs lake)",
-        fix: { kind: "command", description: "read how lake mode works", command: "croft docs lake" },
-        effect: "nothing was changed",
-      });
-    }
-    if (ctx.values.orphans === true) return orphans(ctx);
-    if (ctx.values["dry-run"] === true) {
-      const plan = await planProject(project, ctx.env, { now: ctx.now() });
-      return { data: data(ctx, plan ? "planned" : "no_lake", { plan }), problems: expiryProblems(plan), next: plan && plan.expire > 0 ? [{ command: "croft maintain", reason: "run the pass the plan describes" }] : [] };
-    }
-    const input = {
-      now: ctx.now(), isTTY: ctx.isTTY.stdin && ctx.isTTY.stdout, ...retryKnob(ctx.processEnv), sizeTrash: true,
-      onStep: (step: string) => ctx.render.progress(`lake maintenance: ${step}`),
-      onWait: (h: LockHolder, ms: number) => ctx.render.progress(h.host ? lakeWaitText(h, ms)
-        : `waiting for the lake: ${h.action === "maintenance" ? "another pass" : `croft run ${h.runId ?? h.pid}`} holds it (${Math.round(ms / 1000)} s so far)`),
-    };
-    const outcome = ctx.values.due === true ? await maintainIfDue(project, ctx.env, input) : await maintainProject(project, ctx.env, input);
-    if (outcome === null) return { data: data(ctx, "not_due"), problems: [], next: [] };
-    return fromOutcome(ctx, outcome);
+    const result = await maintainCommand(ctx);
+    // What the pass just found, or found earlier, that goes once the first 30 days' wait is over (D222).
+    const notice = ctx.project.config.lake ? retentionProblem(ctx.project.paths.stateDir, ctx.now(), ctx.project.timezone) : null;
+    return notice ? { ...result, problems: [...result.problems, notice] } : result;
   },
 
   human(result) {
@@ -136,7 +144,7 @@ function expiryProblems(plan: MaintenancePlan | null): Problem[] {
 
 export function expiryOptionProblem(options: readonly { name: string; value: string }[]): Problem {
   return problem("LAKE_EXPIRY_OPTION", {
-    message: `the lake has an age-based expiry set by another tool (${options.map((o) => `${o.name} = ${o.value}`).join(", ")}): a CHECKPOINT by anyone would expire versions the trash promises to keep`,
+    message: `the lake has an age-based expiry set by another tool (${options.map((o) => `${o.name} = ${o.value}`).join(", ")}): a CHECKPOINT by anyone would expire history croft promises to keep`,
     hint: "croft never runs CHECKPOINT and its maintenance expires by an explicit list, so croft keeps its promise; ask the user whether the setting can be removed, and tell whoever runs other tools on this lake never to run CHECKPOINT on it (croft docs LAKE_EXPIRY_OPTION)",
     fix: { kind: "manual", description: "ask the user: remove the lake's expire_older_than option, and keep CHECKPOINT away from the lake", requiresHuman: true },
     details: { options: options.map((o) => ({ name: o.name, value: o.value })) },
@@ -260,14 +268,16 @@ function format(d: MaintainData): string {
       }
       lines.push(statsLine(r.before, r.after));
       if (r.trash) lines.push(trashLine(r.trash));
-      lines.push(`kept ${formatCount(r.plan.kept)} of ${formatCount(r.plan.total)} snapshots: ${formatCount(r.plan.because.window)} from the last 30 days, ${formatCount(r.plan.because.versions)} as an asset's newest versions, ${formatCount(r.plan.because.pinned)} pinned by the trash`);
+      lines.push(`kept ${formatCount(r.plan.kept)} of ${formatCount(r.plan.total)} snapshots: ${formatCount(r.plan.because.window)} from the last 30 days, ${formatCount(r.plan.because.pinned)} pinned by the trash`);
+      if (r.waitingUntil) lines.push(`nothing is expired before ${r.waitingUntil.slice(0, 10)}: the first 30 days wait, so that what goes is said first`);
       lines.push(auto);
       break;
     }
     case "planned": {
       const p = d.plan!;
       lines.push(`A pass would expire ${plural(p.expire, "snapshot")} and keep ${formatCount(p.kept)} of ${formatCount(p.total)} (${d.lake})`);
-      lines.push(`  kept: ${formatCount(p.because.window)} from the last 30 days, ${formatCount(p.because.windowStart)} as the state at the window's start, ${formatCount(p.because.versions)} as an asset's newest versions, ${formatCount(p.because.pinned)} pinned by the trash`);
+      lines.push(`  kept: ${formatCount(p.because.window)} from the last 30 days, ${formatCount(p.because.windowStart)} as the state at the window's start, ${formatCount(p.because.pinned)} pinned by the trash`);
+      if (p.waitingUntil) lines.push(`  nothing is expired before ${p.waitingUntil.slice(0, 10)}: the first 30 days wait, so that what goes is said first`);
       lines.push(`  now: ${formatCount(p.stats.snapshots)} snapshots · ${formatCount(p.stats.dataFiles)} files (${formatBytes(p.stats.liveBytes)} live) · ${formatCount(p.stats.inlinedTables)} inlined tables · ${formatCount(p.stats.pendingDeletion)} files waiting for deletion`);
       lines.push(`  ${trashLine(p.trash)}`);
       lines.push("Nothing was changed.", auto);

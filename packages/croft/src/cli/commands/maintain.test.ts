@@ -60,7 +60,8 @@ describe("croft maintain", () => {
     expect(ran.exit, ran.stdout + ran.stderr).toBe(0);
     expect(ran.json.data.status).toBe("ran");
     expect(ran.json.data.report.steps.map((s: { step: string; status: string }) => `${s.step}:${s.status}`)).toEqual(["prune:ok", "flush:ok", "expire:ok", "merge:ok", "rewrite:ok", "cleanup:ok"]);
-    expect(ran.json.data.report.before.snapshots).toBe(snapshots);
+    // The first pass of a lake first records from when it removes by the 30 days (D223): one commit.
+    expect(ran.json.data.report.before.snapshots).toBe(snapshots + 1);
     // A pass makes snapshots of its own (a flush, a merge), and expires none of a lake that is hours old.
     expect(ran.json.data.report.plan.expired).toBe(0);
     expect(ran.json.data.auto.lastOkAt).not.toBeNull();

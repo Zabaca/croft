@@ -19,11 +19,12 @@ import { RunsDb } from "../history/runs-db.ts";
 import type { ProjectEnv } from "../project/env.ts";
 import { bucketPath } from "../project/lake-config.ts";
 import { type Project, runResources } from "../project/root.ts";
-import { importLocalTrash, pruneLakeTrash, type TrashHeld, trashHeld } from "../safety/lake-trash.ts";
-import { listTrash, pinnedSnapshots, pruneTrash } from "../safety/trash.ts";
+import { expiredRows, importLocalTrash, pruneLakeTrash, readLakeTrash, type TrashHeld, trashHeld } from "../safety/lake-trash.ts";
+import { mirrorRows } from "../safety/lake-trash-mirror.ts";
+import { listTrash, pinnedSnapshots, pruneTrash, setLakeRetention } from "../safety/trash.ts";
 import { backupRunning, lakeInexactColumns, lakeRefusedColumns, lakeOption, MAINTENANCE_LOCK_LABEL } from "./lake.ts";
 import {
-  ageBasedExpiryOptions, countSuperseded, DEFAULT_RETRY, deleteOrphans, type ExpiryOption, lakeStats, type LakeStats, listOrphans, type PassReport, planExpiry, type RetryPolicy, readPlanInput, runPass,
+  ageBasedExpiryOptions, countSuperseded, DEFAULT_RETRY, deleteOrphans, type ExpiryOption, lakeStats, type LakeStats, listOrphans, type PassReport, planExpiry, putLakeWait, type RetryPolicy, readLakeWait, readSnapshots, lakeWait, runPass,
   type StepName,
 } from "./lake-maintenance.ts";
 import { markerStatement } from "./modes.ts";
@@ -145,10 +146,20 @@ export async function maintainProject(project: Project, env: ProjectEnv, o: Main
         } catch {
           // The files stay where they are, and are restorable there; the next pass tries again.
         }
-        await pruneLakeTrash(sql, await lakeNow(sql, o.now, lake?.kind === "postgres"));
+        const at = await lakeNow(sql, o.now, lake?.kind === "postgres");
+        // The first pass by the 30 days waits a week where it would remove something, and says so (D222).
+        let wait = await readLakeWait(sql);
+        if (!wait) {
+          wait = await lakeWait(sql, at, expiredRows(await readLakeTrash(sql), at).length > 0, pinnedSnapshots(stateDir, { now: o.now }));
+          await putLakeWait(sql, wait);
+        }
+        setLakeRetention(stateDir, wait);
+        const waitingUntil = at.getTime() < Date.parse(wait.from) ? wait.from : undefined;
+        if (waitingUntil) mirrorRows(stateDir, await readLakeTrash(sql));
+        else await pruneLakeTrash(sql, at);
         // Trash files the lake could not take stay on this machine, each with the snapshot it holds.
         const pins = pinnedSnapshots(stateDir, { now: o.now });
-        const done = await runPass(sql, { now: o.now, postgres: lake?.kind === "postgres", pins, ...(o.retry ? { retry: o.retry } : {}), onStep: before });
+        const done = await runPass(sql, { now: o.now, postgres: lake?.kind === "postgres", pins, ...(waitingUntil ? { waitingUntil } : {}), ...(o.retry ? { retry: o.retry } : {}), onStep: before });
         // A figure to read: a pass that stopped on a lake it cannot read is reported without it.
         const trash = o.sizeTrash ? await trashHeld(sql).catch(() => undefined) : undefined;
         return trash ? { ...done, trash } : done;
@@ -306,8 +317,9 @@ export interface MaintenancePlan {
   expire: number;
   total: number;
   kept: number;
-  because: { window: number; windowStart: number; versions: number; pinned: number; latest: number };
-  assets: Record<string, number>;
+  because: { window: number; windowStart: number; pinned: number; latest: number };
+  /** Nothing is expired before this (the first 30 days of a lake that has older history). */
+  waitingUntil?: string;
   /** The snapshots the trash pins. */
   pins: number[];
   /** Expiry options another tool stored on the lake: a CHECKPOINT by anyone would expire by them. */
@@ -331,12 +343,14 @@ export async function planProject(project: Project, env: ProjectEnv, o: { now: D
     const pins = pinnedSnapshots(stateDir, { now: o.now });
     return await w.read(async (db) => {
       const stats = await lakeStats(db);
-      const { snapshots, tables } = await readPlanInput(db);
-      const plan = planExpiry(snapshots, tables, { now: await lakeNow(db, o.now, project.config.lake!.kind === "postgres"), pins });
+      const at = await lakeNow(db, o.now, project.config.lake!.kind === "postgres");
+      const plan = planExpiry(await readSnapshots(db), { now: at, pins });
+      const wait = await readLakeWait(db) ?? await lakeWait(db, at, expiredRows(await readLakeTrash(db), at).length > 0, pins);
+      const waitingUntil = at.getTime() < Date.parse(wait.from) ? wait.from : undefined;
       const expiryOptions = await ageBasedExpiryOptions(db);
       const supersededLogRows = await countSuperseded(db);
       const trash = await trashHeld(db);
-      return { stats, expire: plan.expire.length, total: plan.total, kept: plan.kept, because: plan.because, assets: plan.assets, pins, expiryOptions, supersededLogRows, trash };
+      return { stats, expire: waitingUntil ? 0 : plan.expire.length, total: plan.total, kept: waitingUntil ? plan.total : plan.kept, because: plan.because, ...(waitingUntil ? { waitingUntil } : {}), pins, expiryOptions, supersededLogRows, trash };
     }, { purpose: "lake maintenance", waitMs: 60_000 });
   } catch (e) {
     if (e instanceof CroftError && e.code === "DB_NOT_FOUND" && e.problem.details?.notCreated === true) return null;

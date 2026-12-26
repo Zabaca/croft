@@ -48,8 +48,8 @@ for (const kind of ["local", "postgres"] as const) {
     };
     const rows = async (sql: string) => (await ok(["query", sql, "--limit", "100000", "--full-values"])).json.data.rows as Record<string, unknown>[];
     // The lease's own number (D215) goes up with every command that writes, a pass too.
-    // And a pass says in the lake when it ran (D216).
-    const views = async () => Object.fromEntries(await Promise.all(TABLES.map(async (t) => [t, (await rows(`select * from _croft.${t}`)).filter((r) => r.key !== "lease.fence" && r.key !== "maintenance.clock").map((r) => JSON.stringify(r)).sort()] as const)));
+    // And a pass says in the lake when it ran (D216), and the first one from when it removes by the 30 days (D223).
+    const views = async () => Object.fromEntries(await Promise.all(TABLES.map(async (t) => [t, (await rows(`select * from _croft.${t}`)).filter((r) => r.key !== "lease.fence" && r.key !== "maintenance.clock" && r.key !== "retention.from").map((r) => JSON.stringify(r)).sort()] as const)));
     const doctorLine = async () => {
       const d = await ok(["doctor"]);
       return (d.json.data.checks as { id: string; status: string; text: string; code?: string }[]).find((c) => c.id === "lake.bookkeeping");

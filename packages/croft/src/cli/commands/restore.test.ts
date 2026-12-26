@@ -69,10 +69,10 @@ describe("croft restore: the trash", () => {
     const p = await project();
     const r = await cli(["restore", "--json"], { cwd: p.root, env });
     expect(r.exit).toBe(0);
-    expect(r.json.data).toEqual({ versions: [], retention: { days: 30, versions: 5 } });
+    expect(r.json.data).toEqual({ versions: [], retention: { days: 30 } });
     expect(r.json.next).toEqual([]);
     const human = await cli(["restore"], { cwd: p.root, env });
-    expect(human.stdout).toContain("the trash is empty (it keeps versions 30 days, and the 5 newest of each table)");
+    expect(human.stdout).toContain("the trash is empty (it keeps versions 30 days)");
   });
 
   test("newest first, times in the project zone, rows, size and why", async () => {
@@ -268,7 +268,7 @@ describe("croft restore: readers, unfinished deletes, tokens (R41-10, R41-11, IN
     await trashAt(p, "2026-09-21T17:00:00.000Z");
     const token = (await cli(["delete", "orders", "--where", "amount >= 30", "--json"], { cwd: p.root, env })).json.confirmation.token as string;
     await closeAllWarehouses();
-    const killed = await spawnCli(p.root, ["confirm", token, "--json"], cliEnv({ CROFT_FAULT: "between_trash_and_drop" }));
+    const killed = await spawnCli(p.root, ["confirm", token, "--json"], cliEnv({ CROFT_FAULT: "between_trash_and_drop", CROFT_NOW: NOW }));
     expect(killed.signal).toBe("SIGKILL");
     expect(await ids(p)).toEqual([0, 1, 2, 3, 4]);
     const list = await cli(["restore", "--json"], { cwd: p.root, env });

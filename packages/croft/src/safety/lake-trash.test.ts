@@ -64,6 +64,8 @@ const rows = (l: LakeProject, query = "SELECT id, k, note FROM main.orders ORDER
 /** Forty days pass, with newer writes than the trash's versions and a maintenance pass after them: only what is pinned stays. */
 async function aged(l: LakeProject, writes: (sql: Sql, n: number) => Promise<void>): Promise<void> {
   const clock = sqliteLakeClock(join(l.p.root, "lake", "catalog.sqlite"));
+  // A lake that has had a pass since before anything in it was 30 days old: the 30 days remove without the first week's wait.
+  expect((await exec(l, ["maintain"])).exit).toBe(0);
   for (let n = 0; n < 7; n++) await lake(l, (sql) => writes(sql, n));
   await clock.mark(new Date(Date.now() - 40 * DAY));
   await lake(l, (sql) => sql.exec("CREATE OR REPLACE TABLE main.later AS SELECT 1 AS x"));
@@ -168,15 +170,41 @@ describe("the trash of a lake", () => {
     const l = await lakeProject("local", { extensionDir: ready.dir });
     await agreed(l, ["delete", "orders"]);
     expect((await trashTables(l)).length).toBeGreaterThan(1);
-    // As if it were 40 days old, with five newer versions of the table.
-    await lake(l, async (sql) => {
-      await sql.exec("UPDATE _croft.trash SET added_at = '2026-01-01T00:00:00.000Z', trashed_at = '2026-01-01T00:00:00.000Z'");
-      for (let n = 0; n < 5; n++) await sql.exec(`INSERT INTO _croft.trash SELECT * REPLACE ('newer-${n}' AS id, '2026-02-0${n + 1}T00:00:00.000Z' AS trashed_at, 'kept_none_${n}' AS kept) FROM _croft.trash WHERE trashed_at = '2026-01-01T00:00:00.000Z'`);
-    });
+    expect((await exec(l, ["maintain"])).exit).toBe(0);
+    // As if it were 40 days old: it goes, though it is the only version of its table.
+    await lake(l, (sql) => sql.exec("UPDATE _croft.trash SET added_at = '2026-01-01T00:00:00.000Z', trashed_at = '2026-01-01T00:00:00.000Z'"));
     const pass = await exec(l, ["maintain"]);
     expect(pass.exit, pass.stdout).toBe(0);
     expect(await trashTables(l)).toEqual([]);
-    expect(await count(l, "_croft.trash")).toBe(5);
+    expect(await count(l, "_croft.trash")).toBe(0);
+  }, 240_000);
+
+  maybe("the first pass of a lake with older history waits 7 days, and says what goes (D222)", async () => {
+    const l = await lakeProject("local", { extensionDir: ready.dir });
+    await agreed(l, ["delete", "orders"]);
+    const clock = sqliteLakeClock(join(l.p.root, "lake", "catalog.sqlite"));
+    await clock.mark(new Date(Date.now() - 40 * DAY));
+    await lake(l, (sql) => sql.exec("CREATE OR REPLACE TABLE main.later AS SELECT 1 AS x"));
+    await lake(l, (sql) => sql.exec("UPDATE _croft.trash SET added_at = '2026-01-01T00:00:00.000Z', trashed_at = '2026-01-01T00:00:00.000Z'"));
+
+    const planned = await exec(l, ["maintain", "--dry-run"]);
+    expect(planned.json.data.plan).toMatchObject({ expire: 0, waitingUntil: expect.any(String) });
+    const first = await exec(l, ["maintain"]);
+    expect(first.exit, first.stdout).toBe(0);
+    expect(first.json.data.report.plan.expired).toBe(0);
+    const warned = first.json.problems.find((p: { code: string }) => p.code === "TRASH_RETENTION_CHANGE");
+    expect(warned?.details).toMatchObject({ versions: { orders: 1 }, history: true });
+    expect(await count(l, "_croft.trash")).toBe(1);
+    const from = Date.parse(warned.details.from);
+    expect(from - Date.now()).toBeGreaterThan(6.9 * DAY);
+    expect((await exec(l, ["restore"])).json.problems.map((p: { code: string }) => p.code)).toContain("TRASH_RETENTION_CHANGE");
+    expect((await exec(l, ["status"])).json.problems.map((p: { code: string }) => p.code)).toContain("TRASH_RETENTION_CHANGE");
+
+    const after = await exec({ ...l, env: { ...l.env, CROFT_NOW: new Date(from + 60_000).toISOString() } }, ["maintain"]);
+    expect(after.exit, after.stdout).toBe(0);
+    expect(after.json.data.report.plan.expired).toBeGreaterThan(0);
+    expect(await count(l, "_croft.trash")).toBe(0);
+    expect(after.json.problems.map((p: { code: string }) => p.code)).not.toContain("TRASH_RETENTION_CHANGE");
   }, 240_000);
 
   maybe("a confirmed shrink and a rebuild keep the table they replaced, and a restore keeps the one it replaces", async () => {
@@ -226,17 +254,14 @@ describe("the trash of a lake", () => {
     expect(await rows(a)).toEqual(before);
   }, 240_000);
 
-  test("retention: 30 days, and the 5 newest of a table; an imported version's days count from the import", () => {
+  test("retention: a version goes at 30 days, however few there are; an imported version's days count from the import", () => {
     const now = new Date("2026-12-24T00:00:00Z");
     const row = (id: string, asset: string, daysAgo: number, addedDaysAgo = daysAgo): LakeTrashRow => ({
       id, asset, source: asset, trashed_at: new Date(now.getTime() - daysAgo * DAY).toISOString(), added_at: new Date(now.getTime() - addedDaysAgo * DAY).toISOString(),
       reason: "delete", run_id: null, kind: "table", where_sql: null, rows: 1, kept: "kept_x", applied: true, croft_version: "0.7.0", host: "h", note: null,
     });
-    const five = [1, 40, 41, 42, 43].map((d) => row(`d${d}`, "a", d));
-    expect(expiredRows(five, now).map((r) => r.id)).toEqual([]);
-    expect(expiredRows([...five, row("d45", "a", 45)], now).map((r) => r.id)).toEqual(["d45"]);
-    expect(expiredRows([...five, row("old-import", "a", 90, 2)], now).map((r) => r.id)).toEqual([]);
-    expect(expiredRows([...five, row("other", "b", 90)], now).map((r) => r.id)).toEqual([]);
+    expect(expiredRows([row("d1", "a", 1), row("d29", "a", 29), row("d31", "a", 31), row("only", "b", 90)], now).map((r) => r.id).sort()).toEqual(["d31", "only"]);
+    expect(expiredRows([row("old-import", "a", 90, 2)], now)).toEqual([]);
   });
 
   maybe("a pin that changes stored values keeps the table as it was, types and all", async () => {

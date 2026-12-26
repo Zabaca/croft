@@ -137,14 +137,10 @@
               "properties": {
                 "days": {
                   "type": "number"
-                },
-                "versions": {
-                  "type": "number"
                 }
               },
               "required": [
-                "days",
-                "versions"
+                "days"
               ],
               "additionalProperties": false
             },

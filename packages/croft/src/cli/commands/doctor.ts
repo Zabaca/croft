@@ -843,7 +843,7 @@ interface MaintenanceInputs {
  * The lake's maintenance line (D150; option 07, slice 3): when the last pass worked, and what the lake holds now (snapshots, files,
  * the tables that keep small inserts inside the catalog, and files freed but not yet deleted). A pass that failed is
  * LAKE_MAINTENANCE_FAILED, a warning; and an age-based expiry set on the lake by anyone is LAKE_EXPIRY_OPTION, a warning, since a
- * CHECKPOINT by that tool would expire versions the trash promises (croft's own pass expires by an explicit list and ignores it).
+ * CHECKPOINT by that tool would expire history croft promises (croft's own pass expires by an explicit list and ignores it).
  */
 async function checkLakeMaintenance(r: Report, d: DoctorDeps, project: Project, read: MaintenanceInputs | Error): Promise<void> {
   const lake = project.config.lake!;
@@ -1320,7 +1320,7 @@ function checkWritable(r: Report, project: Project): void {
 
 /**
  * The trash (§6 "Trash, restore and delete"): what it holds, once doctor has pruned the versions retention lets go
- * (older than 30 days, beyond each table's 5 newest). Deleting those files is doctor's one write besides the write
+ * (older than 30 days, after the first 30 days' wait, D222). Deleting those files is doctor's one write besides the write
  * test, as the trash itself does at every trash. No line while the trash is empty. safety/trash.ts's listing and
  * pruning load no DuckDB binding; it is imported here all the same, so a broken install cannot stop doctor.
  */
@@ -1343,11 +1343,12 @@ async function checkTrash(r: Report, d: DoctorDeps, project: Project): Promise<v
   const tables = new Set(versions.map((v) => v.asset)).size;
   const bytes = versions.reduce((sum, v) => sum + v.bytes, 0);
   const plural = (n: number, word: string) => `${formatCount(n)} ${word}${n === 1 ? "" : "s"}`;
-  const { days, versions: keep } = trash.TRASH_RETENTION;
-  r.add("project", "trash", "ok",
+  const { days } = trash.TRASH_RETENTION;
+  const notice = trash.retentionProblem(stateDir, now(d.env), project.timezone);
+  r.add("project", "trash", notice ? "warn" : "ok",
     `trash: ${plural(versions.length, "version")} of ${plural(tables, "table")}, ${formatBytes(bytes)}${pruned ? `; removed ${formatCount(pruned)} older than ${days} days` : ""}`
-      + ` (kept: ${days} days, and the ${keep} newest of each table; croft restore lists them)`,
-    undefined, { versions: versions.length, tables, bytes, pruned });
+      + ` (kept: ${days} days; croft restore lists them)`,
+    notice ?? undefined, { versions: versions.length, tables, bytes, pruned });
 }
 
 /**

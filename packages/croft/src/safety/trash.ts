@@ -15,19 +15,18 @@
 //   committed and marks it (markApplied). One whose delete stopped (a crash between the commits, or a delete refused
 //   because the table changed) still says so, and listTrash reports `applied: false`: restore does not offer it as
 //   rows to put back, since they were most likely never deleted (safety/restore.ts checks the table).
-// - Retention (§6, "30 days or 5 versions per asset"): a version is kept for 30 days, and each asset's 5 newest
-//   versions are kept however old; so a version goes only when it is older than 30 days and 5 newer versions of
-//   its asset exist. trashTable prunes the asset it trashed, once the new version is safe; croft doctor prunes
-//   every asset. Neither prunes the version just written, nor what the caller names in `keep` (the version a
-//   restore is about to read).
+// - Retention (§6, D222): a version is kept for 30 days, however few there are. trashTable prunes the asset it
+//   trashed, once the new version is safe; a run and croft doctor prune every asset. None prunes the version just
+//   written, nor what the caller names in `keep` (the version a restore is about to read). croft before this also
+//   kept each asset's 5 newest: the first prune here that would remove something waits 7 days (retentionNotice).
 // - All of this is a file warehouse's. A lake's version is a row in the lake, written with the change itself
 //   (safety/lake-trash.ts, D222); listTrash reads this machine's copy of those rows beside its own files.
 // Restore and delete are safety/restore.ts and safety/delete.ts. Listing and pruning load no DuckDB binding.
 import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmdirSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { CroftError } from "../core/errors.ts";
-import { now as clockNow } from "../core/time.ts";
-import type { Sql } from "../core/types.ts";
+import { CroftError, problem } from "../core/errors.ts";
+import { formatInstant, now as clockNow } from "../core/time.ts";
+import type { Problem, Sql } from "../core/types.ts";
 import { ASSET_TABLES, assetColumn, stateObjects } from "../db/bookkeeping.ts";
 import { CROFT_VERSION, hasState } from "../db/state.ts";
 import { testPause } from "../db/test-pause.ts";
@@ -35,12 +34,16 @@ import type { DuckWarehouse } from "../db/warehouse.ts";
 import type { RunsDb } from "../history/runs-db.ts";
 import { currentDatabase, quoteIdent, quoteLiteral, readTableSchema } from "../load/evolve.ts";
 import { LAST_GOOD_KEY } from "../run/last-good.ts";
-import { isLakeVersion, lakeNote, lakeVersions, versionPath } from "./lake-trash-mirror.ts";
+import { isLakeVersion, lakeNote, lakeVersions, mirroredRows, versionPath } from "./lake-trash-mirror.ts";
 
 export const TRASH_DIR = "trash";
 
-/** How long the trash keeps versions (§6): 30 days, and each asset's 5 newest whatever their age. */
-export const TRASH_RETENTION = { days: 30, versions: 5 } as const;
+/** How long croft keeps what a change replaced or deleted (§6, D222): 30 days, however few versions there are. A lake's
+ *  history goes by the same days (db/lake-maintenance.ts). */
+export const TRASH_RETENTION = { days: 30 } as const;
+/** Where the 30 days first remove something, on a machine or a lake, nothing is removed for this long (D222). */
+export const RETENTION_WAIT_DAYS = 7;
+const DAY_MS = 86_400_000;
 
 /** What a version holds: the whole table, or the rows a predicate matched (delete --where). */
 export type TrashKind = "table" | "rows";
@@ -292,13 +295,83 @@ export function versionNote(stateDir: string, path: string, key: string): unknow
   }
 }
 
+// ---- The first 30 days ------------------------------------------------------------------------------------------------
+
+/** A lake's: nothing is removed by age before `from`, and whether its older history goes then too (_croft.meta, D222). */
+export interface LakeWait { from: string; history: boolean }
+/** <state>/trash/30-days.json: from when this machine's trash files go by age, and its lake's wait as last read. Two, since a
+ *  machine that comes to the lake late has files of its own, and its own week to be told. */
+interface Waits { files?: string; lake?: LakeWait }
+
+const waitFile = (stateDir: string) => join(stateDir, TRASH_DIR, "30-days.json");
+
+function readWaits(stateDir: string): Waits {
+  try {
+    const w = JSON.parse(readFileSync(waitFile(stateDir), "utf8")) as Waits;
+    const time = (v: unknown): v is string => typeof v === "string" && !Number.isNaN(Date.parse(v));
+    return { ...(time(w.files) ? { files: w.files } : {}), ...(w.lake && time(w.lake.from) ? { lake: { from: w.lake.from, history: w.lake.history === true } } : {}) };
+  } catch {
+    return {};
+  }
+}
+
+function writeWaits(stateDir: string, waits: Waits): void {
+  mkdirSync(join(stateDir, TRASH_DIR), { recursive: true });
+  const tmp = `${waitFile(stateDir)}.${process.pid}.tmp`;
+  writeFileSync(tmp, JSON.stringify(waits));
+  renameSync(tmp, waitFile(stateDir));
+}
+
+/** When the first look starts counting: a week from `now` where there is `something` the 30 days would remove. */
+export const retentionStart = (now: Date, something: boolean): string =>
+  new Date(now.getTime() + (something ? RETENTION_WAIT_DAYS * DAY_MS : 0)).toISOString();
+
+/** Keep the lake's wait, as read from it, for what lists this machine's copy of the trash. */
+export function setLakeRetention(stateDir: string, lake: LakeWait): void {
+  writeWaits(stateDir, { ...readWaits(stateDir), lake });
+}
+
+/** The warning of every command that lists or prunes the trash while the first 30 days' wait runs; null otherwise. */
+export function retentionProblem(stateDir: string, now: Date, timezone: string): Problem | null {
+  const n = retentionNotice(stateDir, now);
+  if (!n) return null;
+  const counted = Object.entries(n.versions).sort().map(([asset, k]) => `${k} ${k === 1 ? "version" : "versions"} of ${asset}`);
+  const goes = [...(counted.length ? [counted.join(", ")] : []), ...(n.history ? ["the lake's history older than 30 days"] : [])].join(", and ");
+  return problem("TRASH_RETENTION_CHANGE", {
+    message: `croft now keeps what was deleted or replaced 30 days, however few versions there are (before, also each table's 5 newest): from ${formatInstant(n.from, timezone).slice(0, 10)} it removes ${goes}`,
+    hint: "bring a version back before then with croft restore; to keep data longer, copy it into a table of your own (croft docs TRASH_RETENTION_CHANGE)",
+    fix: { kind: "command", description: "list what the trash holds", command: "croft restore" },
+    details: { from: n.from, versions: n.versions, history: n.history },
+  });
+}
+
+/** What goes when the wait is over: how many versions of each asset, and a lake's older history. Null when nothing waits. */
+export function retentionNotice(stateDir: string, now: Date): { from: string; versions: Record<string, number>; history: boolean } | null {
+  const waits = readWaits(stateDir);
+  const pending = (from: string | undefined): from is string => from !== undefined && now.getTime() < Date.parse(from);
+  const versions: Record<string, number> = {};
+  const count = (from: string, asset: string, at: string) => {
+    if (Date.parse(at) < Date.parse(from) - TRASH_RETENTION.days * DAY_MS) versions[asset] = (versions[asset] ?? 0) + 1;
+  };
+  if (pending(waits.files)) for (const e of listTrash(stateDir)) if (!isLakeVersion(e)) count(waits.files, e.asset, e.trashedAt);
+  // A lake's version is aged from when it came into the lake.
+  if (pending(waits.lake?.from)) for (const r of mirroredRows(stateDir)) count(waits.lake!.from, r.asset, r.added_at);
+  const history = pending(waits.lake?.from) && waits.lake!.history;
+  if (!history && !Object.keys(versions).length) return null;
+  const from = [waits.files, waits.lake?.from].filter(pending).sort()[0]!;
+  return { from, versions, history };
+}
+
 /**
- * Delete expired versions (TRASH_RETENTION): those older than 30 days of which the asset has 5 newer versions.
+ * Delete expired versions (TRASH_RETENTION): those older than 30 days, once the first look's wait is over.
  * One asset's, or every asset's; never a path in `keep`. Returns what was deleted. A version is its .duckdb file,
  * its sidecar and any WAL DuckDB left next to it; an asset folder left empty goes too.
  */
 export function pruneTrash(stateDir: string, o: { asset?: string; now?: Date; keep?: readonly string[] } = {}): TrashEntry[] {
-  const pruned = expiredVersions(stateDir, o);
+  const now = o.now ?? clockNow();
+  const waits = readWaits(stateDir);
+  if (existsSync(trashDir(stateDir)) && !waits.files) writeWaits(stateDir, { ...waits, files: retentionStart(now, olderThanDays(stateDir, now).length > 0) });
+  const pruned = expiredVersions(stateDir, { ...o, now });
   for (const e of pruned) for (const f of [e.path, `${e.path}.wal`, e.path.replace(/\.duckdb$/, ".json")]) rmSync(f, { force: true });
   for (const asset of new Set(pruned.map((e) => e.asset))) {
     try {
@@ -319,23 +392,21 @@ export function pinnedSnapshots(stateDir: string, o: { now?: Date } = {}): numbe
   return [...new Set(listTrash(stateDir).flatMap((e) => (e.lakeSnapshot !== undefined && !gone.has(e.path) ? [e.lakeSnapshot] : [])))].sort((a, b) => a - b);
 }
 
-/** The versions pruneTrash would remove now, without removing any: older than the retention's days, with the retention's number of newer
- *  versions of their asset, and not in `keep`. */
+/** This machine's trash files older than the retention's days. A lake's versions are let go by its maintenance, on any
+ *  machine (safety/lake-trash.ts). */
+function olderThanDays(stateDir: string, now: Date, asset?: string): TrashEntry[] {
+  const cutoff = now.getTime() - TRASH_RETENTION.days * DAY_MS;
+  return listTrash(stateDir, asset).filter((e) => !isLakeVersion(e) && Date.parse(e.trashedAt) < cutoff);
+}
+
+/** The versions pruneTrash would remove now, without removing any: older than the retention's days and not in `keep`;
+ *  none before the first look, or while its wait runs. */
 export function expiredVersions(stateDir: string, o: { asset?: string; now?: Date; keep?: readonly string[] } = {}): TrashEntry[] {
-  const cutoff = (o.now ?? clockNow()).getTime() - TRASH_RETENTION.days * 86_400_000;
+  const now = o.now ?? clockNow();
+  const { files } = readWaits(stateDir);
+  if (!files || now.getTime() < Date.parse(files)) return [];
   const keep = new Set(o.keep ?? []);
-  const byAsset = new Map<string, TrashEntry[]>();
-  // A lake's versions are let go by its maintenance, on any machine (safety/lake-trash.ts).
-  for (const e of listTrash(stateDir, o.asset).filter((v) => !isLakeVersion(v))) byAsset.set(e.asset, [...(byAsset.get(e.asset) ?? []), e]);
-  const out: TrashEntry[] = [];
-  for (const versions of byAsset.values()) {
-    // listTrash lists newest first: the first TRASH_RETENTION.versions stay whatever their age.
-    versions.forEach((e, i) => {
-      if (i < TRASH_RETENTION.versions || keep.has(e.path) || !(Date.parse(e.trashedAt) < cutoff)) return;
-      out.push(e);
-    });
-  }
-  return out;
+  return olderThanDays(stateDir, now, o.asset).filter((e) => !keep.has(e.path));
 }
 
 /** Where the next version of an asset would go (for a confirmation's impact; the stamp is a guess). A lake keeps it itself. */

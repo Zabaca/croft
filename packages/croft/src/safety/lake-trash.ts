@@ -38,17 +38,12 @@ export async function readLakeTrash(sql: Sql): Promise<LakeTrashRow[]> {
 }
 
 /**
- * The versions retention lets go: past its days, with its number of newer versions of the same asset. An imported
- * version's days are counted from the import, so what one machine still kept is not let go the day it joins the others'.
+ * The versions retention lets go: past its days, however few there are. An imported version's days are counted from the
+ * import, so what one machine still kept is not let go the day it joins the others'.
  */
 export function expiredRows(rows: readonly LakeTrashRow[], now: Date): LakeTrashRow[] {
   const cutoff = now.getTime() - TRASH_RETENTION.days * 86_400_000;
-  const seen = new Map<string, number>();
-  return [...rows].sort((a, b) => (a.trashed_at < b.trashed_at ? 1 : a.trashed_at > b.trashed_at ? -1 : 0)).filter((r) => {
-    const nth = seen.get(r.asset) ?? 0;
-    seen.set(r.asset, nth + 1);
-    return nth >= TRASH_RETENTION.versions && Date.parse(r.added_at) < cutoff;
-  });
+  return rows.filter((r) => Date.parse(r.added_at) < cutoff);
 }
 
 /** Maintenance's part: forget the versions retention lets go, and drop their tables, those set aside among them. */

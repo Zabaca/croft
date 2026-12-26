@@ -74,7 +74,7 @@ import { bucketPath } from "../../project/lake-config.ts";
 import type { ResolvedAsset, ResolvedProject } from "../../project/resolve.ts";
 import { type Project, settingsWords, stateDirProblem, warehouseExists } from "../../project/root.ts";
 import { readServeRecord } from "../../read/locate.ts";
-import { deletedByCroft, keptNoCopy } from "../../safety/trash.ts";
+import { deletedByCroft, keptNoCopy, retentionProblem } from "../../safety/trash.ts";
 import { afterFor, afterRecord } from "../../run/after.ts";
 import { type EngineChange, engineWords } from "../../run/engine-change.ts";
 import { lastGoodAt, sourceFailed, usingLastGoodOf } from "../../run/last-good.ts";
@@ -982,6 +982,8 @@ export async function runStatus(ctx: Ctx, deps: StatusDeps = {}): Promise<Comman
     ...(deps.scheduleView ? { scheduleView: deps.scheduleView } : {}),
   });
   if (memory.problem) state.problems.unshift(memory.problem);
+  const notice = retentionProblem(project.paths.stateDir, ctx.now(), project.timezone);
+  if (notice) state.problems.push(notice);
   const check = ctx.values.check === true;
   const unhealthy = !state.data.healthy;
   const next = statusNext(state.data.assets);

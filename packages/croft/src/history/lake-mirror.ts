@@ -32,6 +32,7 @@ import type { ProjectEnv } from "../project/env.ts";
 import type { Project } from "../project/root.ts";
 import { adoptLakeSources, bunEngine } from "../project/source-hash.ts";
 import { mirrorRows } from "../safety/lake-trash-mirror.ts";
+import { setLakeRetention } from "../safety/trash.ts";
 import type { CatalogAsset } from "./catalog.ts";
 import { applyHistory, type LakeHistory, machineClock, readHistory, type Seen, SEEN_SETTING } from "./lake-history.ts";
 import type { Lease } from "../db/lake-lease.ts";
@@ -212,15 +213,16 @@ async function onLake<T>(project: Project, env: () => ProjectEnv, from: DuckWare
  */
 export async function fillTrashMirror(project: Project, env: () => ProjectEnv): Promise<Problem | null> {
   if (!project.config.lake) return null;
-  const body = async (sql: Sql) => (await import("../safety/lake-trash.ts")).readLakeTrash(sql);
-  const read = (from: "read" | "write") => onLake(project, env, from, {}, body, "read the lake's trash", []);
+  const body = async (sql: Sql) => ({ rows: await (await import("../safety/lake-trash.ts")).readLakeTrash(sql), wait: await (await import("../db/lake-maintenance.ts")).readLakeWait(sql) });
+  const read = (from: "read" | "write") => onLake(project, env, from, {}, body, "read the lake's trash", { rows: [], wait: null });
   try {
     // A machine that only ever writes may have no reader login, or a stale one.
-    const rows = await read("read").catch((e) => {
+    const { rows, wait } = await read("read").catch((e) => {
       if (e instanceof CroftError) return read("write");
       throw e;
     });
     mirrorRows(project.paths.stateDir, rows);
+    if (wait) setLakeRetention(project.paths.stateDir, wait);
     return null;
   } catch (e) {
     if (!(e instanceof CroftError)) throw e;

@@ -38,7 +38,7 @@ export interface LakeBucketConfig {
 
 /**
  * When croft runs the lake's maintenance by itself (D150; option 07, slice 3): after a run, and from the scheduler, once the last
- * pass is `everyHours` old. What a pass keeps is not a setting: it is the trash's promise, 30 days or 5 versions per asset (§6).
+ * pass is `everyHours` old. What a pass keeps is not a setting: it is the trash's promise, 30 days (§6, D223).
  */
 export interface LakeMaintenanceConfig { enabled: boolean; everyHours: number }
 export const DEFAULT_MAINTENANCE: LakeMaintenanceConfig = { enabled: true, everyHours: 24 };

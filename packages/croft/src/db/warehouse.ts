@@ -261,7 +261,7 @@ export function refuseOnLake(sql: string): void {
   if (NEVER_ON_A_LAKE.test(sql)) {
     throw new CroftError("INTERNAL_ERROR", {
       message: "croft does not run CHECKPOINT on a lake, set an option of it, or expire its snapshots by age",
-      hint: "report this croft bug: it would let DuckLake expire versions the trash promises to keep",
+      hint: "report this croft bug: it would let DuckLake expire history croft promises to keep",
       details: { sql: sql.slice(0, 120) },
     });
   }

@@ -34,7 +34,7 @@ import type { Project } from "../../project/root.ts";
 import { didYouMean } from "../../project/suggest.ts";
 import { Confirmations, type HashedImpact } from "../../safety/confirm.ts";
 import { listVersions, type RestoreImpact, restoreImpact, type RestoreResult, restoreVersion } from "../../safety/restore.ts";
-import { plannedTrashPath, TRASH_RETENTION, type TrashEntry, versionNote } from "../../safety/trash.ts";
+import { plannedTrashPath, retentionProblem, TRASH_RETENTION, type TrashEntry, versionNote } from "../../safety/trash.ts";
 import type { CommandImpl, CommandResult, Ctx } from "../command.ts";
 import { dispatchOf, shellQuote } from "../main.ts";
 import { openRunsDb } from "./status.ts";
@@ -67,7 +67,7 @@ export interface TrashVersion {
 /** `croft restore` (no asset): the trash. */
 export interface TrashListData {
   versions: TrashVersion[];
-  retention: { days: number; versions: number };
+  retention: { days: number };
 }
 
 /** `croft restore <asset>`. */
@@ -177,7 +177,7 @@ function nothingInTrash(asset: string, others: readonly string[]): CroftError {
   return new CroftError("USAGE_ERROR", {
     asset,
     message: `the trash holds nothing of ${asset}`,
-    hint: guess ? `did you mean ${guess}? croft restore lists the trash` : "croft restore lists the trash; versions are kept 30 days, and the 5 newest of each table",
+    hint: guess ? `did you mean ${guess}? croft restore lists the trash` : "croft restore lists the trash; versions are kept 30 days",
     fix: { kind: "command", description: "list the trash", command: "croft restore" },
     details: { asset, ...(guess ? { suggestion: guess } : {}) },
   });
@@ -255,7 +255,8 @@ function data(i: RestoreImpact, status: RestoreData["status"], tz: string, rebui
 function list(ctx: Ctx): CommandResult<TrashListData> {
   const project = ctx.project;
   const versions = listVersions(project.paths.stateDir).map((v) => versionJson(v, project.timezone));
-  return { data: { versions, retention: { days: TRASH_RETENTION.days, versions: TRASH_RETENTION.versions } }, problems: [], next: [] };
+  const notice = retentionProblem(project.paths.stateDir, ctx.now(), project.timezone);
+  return { data: { versions, retention: { days: TRASH_RETENTION.days } }, problems: notice ? [notice] : [], next: [] };
 }
 
 /** A token another machine of a lake asked for: the version it brings back is in that machine's trash. */
@@ -395,12 +396,12 @@ export const restore: CommandImpl<TrashListData | RestoreData> = {
     const project = ctx.project;
     const tz = project.timezone;
     if ("versions" in d) {
-      if (d.versions.length === 0) return `the trash is empty (it keeps versions ${d.retention.days} days, and the ${d.retention.versions} newest of each table)`;
+      if (d.versions.length === 0) return `the trash is empty (it keeps versions ${d.retention.days} days)`;
       const rows = d.versions.map((v) => [v.asset, listedTime(v, d.versions, tz), formatCount(v.rows), isLakeVersion(v) ? "in the lake" : formatBytes(v.bytes),
         unfinished(v) ? `${v.reason}, not applied: the delete did not finish` : v.reason]);
       return [
         table(["TABLE", "TRASHED", "ROWS", "SIZE", "WHY"], rows, { limit: Number.POSITIVE_INFINITY, maxWidth: 100 }).text,
-        `(kept ${d.retention.days} days, and the ${d.retention.versions} newest of each table; croft restore <table> [--at <time>] brings one back, after confirmation)`,
+        `(kept ${d.retention.days} days; croft restore <table> [--at <time>] brings one back, after confirmation)`,
       ].join("\n");
     }
     const when = localTime(d.version.trashedAt, tz).slice(0, 19);

@@ -174,6 +174,7 @@ export const CODES = {
   SERVER_MODE_OFF_FOR_KEYS: { category: "warning", severity: "warning", exit: 0 },
   LAKE_OTHER_WRITER: { category: "warning", severity: "warning", exit: 0 },
   LAKE_EXPIRY_OPTION: { category: "warning", severity: "warning", exit: 0 },
+  TRASH_RETENTION_CHANGE: { category: "warning", severity: "warning", exit: 0 },
   LAKE_HISTORY_UNSENT: { category: "warning", severity: "warning", exit: 0 },
   LAKE_BOOKKEEPING_IN_FILES: { category: "warning", severity: "warning", exit: 0 },
   LAKE_MAINTENANCE_FAILED: { category: "warning", severity: "warning", exit: 0 },

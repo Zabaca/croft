@@ -10,7 +10,7 @@ import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, utimesSync, w
 import { join, relative } from "node:path";
 import { CroftError } from "../core/errors.ts";
 import { lakeRigReady, type LakeRig, openTestLake, startLakeRig, type TestLake, type TestLakeKind } from "./lake-testkit.ts";
-import { ageBasedExpiryOptions, deleteOrphans, listOrphans, orphanCutoff, type PassReport, runPass, type RetryPolicy } from "./lake-maintenance.ts";
+import { ageBasedExpiryOptions, deleteOrphans, FLUSH_TAG, listOrphans, orphanCutoff, type PassReport, runPass, type RetryPolicy } from "./lake-maintenance.ts";
 import { METADATA_ALIAS } from "./lake-alias.ts";
 import { MAINTENANCE_LOCK_LABEL } from "./lake.ts";
 import { closeAllWarehouses, openWarehouse, refuseOnLake } from "./warehouse.ts";
@@ -81,17 +81,13 @@ for (const kind of ["local", "postgres"] as const) {
   const maybe = ready.ready ? test : test.skip;
 
   describe(`a pass on a ${kind} lake`, () => {
-    maybe("the files its flush writes take no place among a table's 5 newest versions", async () => {
+    maybe("its flush says so in the commit message, which an older croft's pass beside this one reads", async () => {
       const l = await fresh(kind);
-      const h = await history(l);
-      // A delete from rows that are in a file, held in the catalog until a pass flushes it: the 6th newest change of orders
-      // is its 4th write.
-      await version(l, "orders", (tx) => tx.exec("DELETE FROM orders WHERE v = 8 AND id = 3"), 40);
-      const report = await pass(l);
-      expect(report.ok, JSON.stringify(report.steps)).toBe(true);
-      for (let k = 5; k <= 8; k++) expect(await rowsAt(l, "orders", h.orders[k - 1]), `orders v${k}`).toBe(12 * k);
-      expect(await readable(l, "orders", h.orders[3]!), "orders v4 is gone").toBe(false);
-      expect(await rowsAt(l, "orders")).toBe(95);
+      await history(l);
+      await version(l, "orders", (tx) => tx.exec("DELETE FROM orders WHERE v = 8 AND id = 3"), 1);
+      expect((await pass(l)).ok).toBe(true);
+      const tagged = await l.w.read((db) => db.all<{ n: number | bigint }>(`SELECT count(*) AS n FROM ducklake_snapshots('lake') WHERE commit_message = '${FLUSH_TAG}'`), { purpose: "test" });
+      expect(Number(tagged[0]!.n)).toBeGreaterThan(0);
     }, 120_000);
 
     maybe("expires the snapshots outside the promise, keeps the rest, and what is kept reads back exactly", async () => {
@@ -103,10 +99,12 @@ for (const kind of ["local", "postgres"] as const) {
       // Fewer snapshots, and the promise's own count of what stays.
       expect(report.after.snapshots).toBeLessThan(report.before.snapshots);
       expect(report.plan.expired).toBeGreaterThan(0);
-      // orders' 5 newest versions (4..8) read back with exactly the rows they had; the 3 oldest are gone; so are users' none (2 versions).
-      for (let k = 4; k <= 8; k++) expect(await rowsAt(l, "orders", h.orders[k - 1]), `orders v${k}`).toBe(12 * k);
-      for (let k = 1; k <= 3; k++) expect(await readable(l, "orders", h.orders[k - 1]!), `orders v${k} is gone`).toBe(false);
-      for (let k = 1; k <= 2; k++) expect(await rowsAt(l, "users", h.users[k - 1]), `users v${k}`).toBe(3 * k);
+      // The newest snapshot before the window reads back as the lake stood when the window began; every older one is gone,
+      // however few versions a table has left.
+      expect(await rowsAt(l, "orders", h.users[1])).toBe(96);
+      expect(await rowsAt(l, "users", h.users[1])).toBe(6);
+      for (let k = 1; k <= 8; k++) expect(await readable(l, "orders", h.orders[k - 1]!), `orders v${k} is gone`).toBe(false);
+      expect(await readable(l, "users", h.users[0]!), "users v1 is gone").toBe(false);
       expect(await rowsAt(l, "orders")).toBe(96);
       expect(await rowsAt(l, "note", h.last)).toBe(1);
       // A second pass has nothing left to expire.
@@ -181,8 +179,9 @@ for (const kind of ["local", "postgres"] as const) {
       await pass(l);
       // Closing croft's instance on the lake (as every command ends) runs nothing of DuckLake's: the next instance finds what the plan left.
       await l.close();
-      for (let k = 4; k <= 8; k++) expect(await rowsAt(l, "orders", h.orders[k - 1]), `orders v${k}`).toBe(12 * k);
-      for (let k = 1; k <= 2; k++) expect(await rowsAt(l, "users", h.users[k - 1]), `users v${k}`).toBe(3 * k);
+      // The state at the window's start, which the other tool's two days would have taken.
+      expect(await rowsAt(l, "orders", h.users[1])).toBe(96);
+      expect(await rowsAt(l, "users", h.users[1])).toBe(6);
     }, 120_000);
   });
 }
@@ -294,38 +293,6 @@ for (const kind of ["local", "postgres"] as const) {
 for (const kind of ["local", "postgres"] as const) {
   const maybe = ready.ready ? test : test.skip;
 
-  describe(`a table that was renamed, on a ${kind} lake`, () => {
-    maybe("is counted under the name it has now: its 5 newest versions stay, and a new table of its old name keeps its own 5 (not the renamed one's)", async () => {
-      const l = await fresh(kind);
-      const old: number[] = [];
-      for (let k = 1; k <= 8; k++) {
-        old.push(await version(l, "a", async (tx) => {
-          if (k === 1) await tx.exec("CREATE TABLE a (id INTEGER, v INTEGER)");
-          await tx.exec(`INSERT INTO a SELECT range, ${k} FROM range(12)`);
-        }, 70 - k));
-      }
-      const renamed = await version(l, "a", (tx) => tx.exec("ALTER TABLE a RENAME TO b"), 60);
-      const fresh_: number[] = [];
-      for (let k = 1; k <= 8; k++) {
-        fresh_.push(await version(l, "a", async (tx) => {
-          if (k === 1) await tx.exec("CREATE TABLE a (id INTEGER, v INTEGER)");
-          await tx.exec(`INSERT INTO a SELECT range, ${100 + k} FROM range(12)`);
-        }, 59 - k));
-      }
-      await version(l, "note", (tx) => tx.exec("CREATE TABLE note AS SELECT 1 AS x"), 1);
-      const report = await pass(l);
-      expect(report.ok, JSON.stringify(report.steps)).toBe(true);
-      expect(report.plan.assets).toMatchObject({ b: 5, a: 5 });
-      // b's five newest: the rename and the four inserts before it (read by the name the table had then); the four oldest are gone.
-      expect(await readable(l, "b", renamed)).toBe(true);
-      for (let k = 5; k <= 8; k++) expect(await rowsAt(l, "a", old[k - 1]), `b before its rename, v${k}`).toBe(12 * k);
-      for (let k = 1; k <= 4; k++) expect(await readable(l, "a", old[k - 1]!), `b before its rename, v${k} is past both limits`).toBe(false);
-      // The new a keeps its own five.
-      for (let k = 4; k <= 8; k++) expect(await rowsAt(l, "a", fresh_[k - 1]), `the new a, v${k}`).toBe(12 * k);
-      for (let k = 1; k <= 3; k++) expect(await readable(l, "a", fresh_[k - 1]!), `the new a, v${k} is past both limits`).toBe(false);
-      expect(await rowsAt(l, "b")).toBe(96);
-    }, 120_000);
-  });
 }
 
 describe("a store that answers HTTP 500 to a bulk delete (R2 did, three times in five days)", () => {
@@ -354,7 +321,7 @@ describe("a store that answers HTTP 500 to a bulk delete (R2 did, three times in
     expect(failed.after.pendingDeletion).toBeGreaterThan(0);
     // The lake is usable: reads, a write, and the kept versions.
     expect(await rowsAt(l2, "orders")).toBe(96);
-    expect(await rowsAt(l2, "orders", h2.orders[7])).toBe(96);
+    expect(await rowsAt(l2, "orders", h2.users[1])).toBe(96);
     await l2.w.write("another", (tx) => tx.exec("INSERT INTO orders VALUES (1000, 9)"), { runId: "r_more" });
     expect(await rowsAt(l2, "orders")).toBe(97);
     // The store is back: the next pass deletes the files the last one could not.

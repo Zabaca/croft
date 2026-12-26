@@ -133,7 +133,7 @@ describe("journey 24: the trash, delete and restore", () => {
     const list = await p.json(["restore"]);
     expect(list.code, show(list)).toBe(0);
     expect(list.json.data.versions).toEqual([expect.objectContaining({ asset: "orders", kind: "rows", where: "customer = 'test'", rows: 2 })]);
-    expect(list.json.data.retention).toEqual({ days: 30, versions: 5 });
+    expect(list.json.data.retention).toEqual({ days: 30 });
 
     // The table was replaced under its readers: order_totals is stale until it runs again.
     expect(await asset(p, "orders")).toMatchObject({ status: "ok", rows: 4 });

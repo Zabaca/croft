@@ -7,9 +7,9 @@
 // The history, in days before T: a table `gone` made 70 days ago; `orders` rewritten on 8 days, 60 to 53, each a version; `rowsdel` made 51 days
 // ago and 7 rows deleted from it, one a day, 50 to 44 (a version each, and a trash version each); `gone` deleted 29 days ago.
 //   a. the history builds, and a pass that is not yet due leaves it alone;
-//   b. one pass at T (croft maintain): it keeps what the promise keeps, and the lake reads back every version of it exactly: orders' 5 newest
-//      versions and 5 newest of rowsdel; the versions past both limits are gone, from the lake and from the trash; no snapshot is held for
-//      the trash, and what was deleted 29 days ago is restored from it, exactly;
+//   b. one pass at T (croft maintain): it keeps what the promise keeps, the last 30 days and the state at their start, which reads back
+//      exactly; every older version is gone, from the lake and from the trash, however few a table has; no snapshot is held for the trash,
+//      and what was deleted 29 days ago is restored from it, exactly;
 //   c. maintenance by itself: a run a day on is followed by a pass, status and doctor say when it last worked, and --dry-run is read-only;
 //   d. a week of hourly runs over five assets, then a pass, on this lake: the snapshots, files and tables fall to what the kept versions need
 //      (acceptance 1); and its cost in a steady state, a month of hourly runs with a pass a day (the numbers are in scripts/simulate-lake-maintenance.ts).
@@ -79,6 +79,7 @@ if (!LAKE) {
     const sd: number[] = []; // the snapshot of the delete of row k from rowsdel, at index k
     const before: number[] = []; // the newest snapshot when that delete ran
     let sRowsdel = 0;
+    let atStart = 0; // the newest snapshot before the window's start at T: the record of the last delete, 44 days before T
 
     /** Test d's work, started in beforeAll: the lake of its own, the week, the pass and every expectation about them. */
     const runWeek = async (): Promise<void> => {
@@ -86,7 +87,7 @@ if (!LAKE) {
       const { lakeRigReady } = await import("../../src/db/lake-testkit.ts");
       const l = await openTestLake(LAKE!, { extensionDir: lakeRigReady().dir, ...(rig ? { rig } : {}) });
       try {
-        // The week ended 40 days ago, so the promise keeps each asset's 5 newest versions, the state at the start of the window, and the newest.
+        // The week ended 40 days ago, so the promise keeps the state at the start of the window and the newest.
         const start = new Date(T.getTime() - 40 * DAY - 7 * DAY);
         const sim = await simulate(l, { start, hours: 7 * 24, fullRefresh: "replace" });
         expect(sim.commits).toBe(840);
@@ -99,7 +100,7 @@ if (!LAKE) {
         expect(report.ok, JSON.stringify(report.steps)).toBe(true);
         const after = await statsOf(l);
         console.log(`[j38 ${LAKE}] a week: ${JSON.stringify({ before, after, passMs: report.tookMs, steps: report.steps.map((s) => [s.step, s.tookMs]), catalogMBBefore: catalogBefore / 1e6, catalogMBAfter: (await catalogBytes(l)) / 1e6, dataMBAfter: folderBytes(l.dataDir) / 1e6 })}`);
-        // What the kept versions need: 5 assets, 5 versions each at most, the window's start and the newest snapshot, and the pass's own.
+        // What the kept versions need: the window's start and the newest snapshot, and the pass's own.
         expect(after.snapshots).toBeLessThan(40);
         expect(after.dataFiles).toBeLessThan(40);
         expect(after.inlinedTables).toBeLessThan(25);
@@ -130,7 +131,9 @@ if (!LAKE) {
 
     test("a. the history builds: a table made 70 days ago, orders rewritten for 8 days, rows deleted from rowsdel for 7, and gone deleted 29 days ago", async () => {
       p.write("assets/gone.sql", "-- description: a table that will be deleted\n-- key: id\nSELECT range AS id FROM range(30)\n");
-      let last = (await at(70, ["run", "gone"])).id;
+      expect((await at(70, ["run", "gone"])).id).toBeGreaterThan(0);
+      // A pass while nothing is 30 days old: a lake that has had one removes by the 30 days without the first week's wait (D222).
+      let last = (await at(70, ["maintain"])).id;
       for (let k = 1; k <= 8; k++) {
         p.write("assets/orders.sql", orders(k));
         const r = await at(61 - k, ["run", "orders"]);
@@ -149,6 +152,7 @@ if (!LAKE) {
         last = r.id;
         sd[k] = r.id - 1;
         before[k] = r.id - 2;
+        atStart = r.id;
       }
       const gone = await confirmed(29, ["delete", "gone"]);
       expect(gone.json.data.result.status).toBe("deleted");
@@ -174,18 +178,17 @@ if (!LAKE) {
       expect(ran.data.report.steps.map((s: { status: string }) => s.status)).toEqual(["ok", "ok", "ok", "ok", "ok", "ok"]);
       expect(ran.data.report.plan.expired).toBeGreaterThan(0);
       expect(ran.data.report.after.snapshots).toBeLessThan(ran.data.report.before.snapshots);
-      expect(ran.data.report.plan.assets).toMatchObject({ orders: 5, rowsdel: 5 });
       expect(ran.data.report.plan.because.pinned).toBe(0);
-      // orders: its 5 newest versions read back with the rows they had; the 3 older are gone.
-      for (let k = 4; k <= 8; k++) expect(await ordersAt(so[k]!), `orders v${k} (the ${9 - k}th newest)`).toBe(k);
-      for (let k = 1; k <= 3; k++) expect(await ordersAt(so[k]!), `orders v${k} is past both limits`).toBeNull();
-      // rowsdel: after delete k there are 40 - k rows. Its 5 newest versions are the deletes 3 to 7; the older are gone.
-      for (let k = 3; k <= 7; k++) expect(await rowsdelAt(sd[k]!), `rowsdel after delete ${k}`).toBe(40 - k);
-      for (let k = 1; k <= 2; k++) expect(await rowsdelAt(sd[k]!), `rowsdel after delete ${k}: past both limits`).toBeNull();
-      expect(await rowsdelAt(before[2]!), "rowsdel after delete 1, as its run's record left it: past both limits").toBeNull();
-      expect(await rowsdelAt(sRowsdel), "rowsdel as made: past both limits").toBeNull();
-      // The trash let go of its two oldest versions of rowsdel, by the same rule, and kept the five newest.
-      expect(await versionsOf("rowsdel")).toBe(5);
+      // The state at the window's start reads back: orders as its 8th version left it, rowsdel after its 7th delete.
+      expect(await ordersAt(atStart)).toBe(8);
+      expect(await rowsdelAt(atStart)).toBe(33);
+      // Every older version is gone.
+      for (let k = 1; k <= 8; k++) expect(await ordersAt(so[k]!), `orders v${k} is past the 30 days`).toBeNull();
+      for (let k = 1; k <= 7; k++) expect(await rowsdelAt(sd[k]!), `rowsdel after delete ${k}: past the 30 days`).toBeNull();
+      expect(await rowsdelAt(before[2]!), "rowsdel after delete 1, as its run's record left it").toBeNull();
+      expect(await rowsdelAt(sRowsdel), "rowsdel as made").toBeNull();
+      // The trash let go of rowsdel's versions, 44 to 50 days old, by the same rule.
+      expect(await versionsOf("rowsdel")).toBe(0);
       // What was deleted 29 days ago is in the trash and restores exactly.
       const list = (await p.json(["restore"], { env: { CROFT_NOW: iso(T) } })).json.data.versions as { asset: string }[];
       expect(list.filter((v) => v.asset === "gone").length).toBe(1);

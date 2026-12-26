@@ -51,13 +51,21 @@ croft restore orders             # bring back the newest version of orders
 croft restore orders --at <time> # or another one
 ```
 
-A restore puts the current table in the trash first, so a restore can itself be undone, and the transforms that read it rebuild. Versions are kept for 30 days, and the 5 newest of each table are kept however old.
+A restore puts the current table in the trash first, so a restore can itself be undone, and the transforms that read it rebuild. Versions are kept for 30 days, however few there are: the only copy of a table goes at 30 days too. What must be kept longer goes into a table of its own, or a [backup](#backups). croft 0.7.0 and older also kept each table's 5 newest versions; where the 30 days would remove some of those, croft waits 7 days first and says which, from when, in `croft status`, `run`, `restore`, `maintain` and `doctor`.
 
-A [lake](/docs/guides/lake/) keeps its trash in the lake itself, so what one machine deleted any machine restores. A version there is not a copy: the destructive change records, in its own transaction, the lake's snapshot just before it, and maintenance keeps that snapshot. The first such version stops croft 0.6.0 and older, `@zabaca/croft/read` included, from opening the lake, because their maintenance would expire what the trash keeps: upgrade every machine and reader first.
+A [lake](/docs/guides/lake/) keeps its trash in the lake itself, so what one machine deleted any machine restores. The destructive change writes the version in its own transaction: a table it throws away is set aside under another name, and rows it removes or rewrites are copied first. croft 0.7.0 and 0.6.0 go on using such a lake, but they neither list nor restore these versions, and their maintenance leaves them; upgrade every machine of a lake.
+
+## Deleting is not erasing
+
+`croft delete` keeps a copy for 30 days (with `--no-undo`, none), and croft has no command that erases data for good. 30 days is how long rows can be brought back, not when they are gone from the disk or the bucket. Say so before anyone deletes rows that must be gone, such as a person's data:
+
+- The trash holds them for 30 days (7 more on a project that already had older versions), as does every earlier copy of the table that a `--rebuild`, a shrink, a restore or a type or key change kept.
+- In a lake they can be read from its history for at least 30 days. After that, rows removed by `delete --where` stay inside their file in the bucket while that file lives, which for a table that rarely changes is for good. The files of a whole table go with the first maintenance after about 60 days, later on a lake nobody writes.
+- A lake's catalog keeps the smallest and largest value of each column, per file and per table. A table's can stay as long as the table does. A few rows written at once are kept inside the catalog until maintenance moves them into a file, and what Postgres keeps of a deleted row is Postgres's.
+- In a file warehouse, DuckDB does not promise that a deleted row's bytes leave `warehouse.duckdb`.
+- Backups made while the rows were there still have them (croft's, Postgres's own, a bucket's versioning), and so do tables built from them.
 
 `.croft/` holds the trash and the backups croft makes before a DuckDB upgrade, so it is not a cache. Never delete it, and never run `git clean -X` in a croft project.
-
-In a [lake](/docs/guides/lake/) too, these copies stay on the machine that made them: `croft restore` is run there.
 
 See [The trash](/docs/guides/trash/) for the details.
 
@@ -74,6 +82,6 @@ It takes the file the way a croft writer does, so it is safe while `croft serve`
 
 A lake that has lost one of its files cannot be backed up whole. `croft backup --allow-missing`, asked for by hand, keeps a backup of everything else, marked incomplete in its folder's name and its record, and it is never counted as the project's newest backup. It does not bring the lost file back: a command that needs it fails (`LAKE_FILE_MISSING`), and a count of rows may still answer as if nothing were gone.
 
-A project whose warehouse is a [lake](/docs/guides/lake/) is backed up the same way, as a dump of the catalog (with Postgres's `pg_dump`) and a mirror of the bucket folder (which hold the lake's trash), with the run history and this machine's trash files; writes wait only for the dump, and a later backup links the files an earlier one holds instead of copying them again. A lake also keeps itself short: `croft maintain` (which croft runs by itself once a day) expires the history outside the trash's promise of 30 days or 5 versions per table, so everything inside it can still be read as it was.
+A project whose warehouse is a [lake](/docs/guides/lake/) is backed up the same way, as a dump of the catalog (with Postgres's `pg_dump`) and a mirror of the bucket folder (which hold the lake's trash), with the run history and this machine's trash files; writes wait only for the dump, and a later backup links the files an earlier one holds instead of copying them again. A lake also keeps itself short: `croft maintain` (which croft runs by itself once a day) expires the history older than 30 days, so everything inside it can still be read as it was.
 
 A project that keeps a file moves into a lake with `croft move-to-lake`, which asks first (`croft confirm`), makes a backup first, copies the tables and croft's records of them in one step, proves the lake equal to the file from the read-only login, and only then switches `"lake.enabled"` on. The file is never touched and is the way back: `"lake.enabled": false` puts the project on it again, though what was written in the lake since is not carried back. See the [lake guide](/docs/guides/lake/).

@@ -115,8 +115,8 @@ describe("restoreVersion: a whole-table version", () => {
     const { w, state } = warehouse();
     await seed(w);
     const old = (await trashTable(w, "orders", "old", { now: new Date("2026-05-01T00:00:00Z") }))!;
-    // Five newer versions, all older than 30 days by T2: the restore's own trash would push `old` out.
-    for (const d of ["2026-06-01", "2026-06-02", "2026-06-03", "2026-06-04", "2026-06-05"]) {
+    // Newer versions, older than 30 days by T2 as `old` is: the restore's own trash prunes them, and not `old`.
+    for (const d of ["2026-06-01", "2026-06-02"]) {
       const at = new Date(`${d}T00:00:00Z`);
       const path = join(state, "trash", "orders", `${trashStamp(at)}.duckdb`);
       writeFileSync(path, "not a database: never read");
@@ -125,7 +125,7 @@ describe("restoreVersion: a whole-table version", () => {
     const r = await restoreVersion(w, old, { now: T2 });
     expect(r.rows).toBe(5);
     expect(existsSync(old.path)).toBe(true);
-    expect(listTrash(state, "orders").map((e) => e.trashedAt.slice(0, 10))).toEqual(["2026-09-22", "2026-06-05", "2026-06-04", "2026-06-03", "2026-06-02", "2026-05-01"]);
+    expect(listTrash(state, "orders").map((e) => e.trashedAt.slice(0, 10))).toEqual(["2026-09-22", "2026-05-01"]);
   });
 
   test("a version whose file is gone is refused, and nothing changes", async () => {

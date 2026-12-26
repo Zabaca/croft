@@ -113,7 +113,7 @@ Declare `columns` on an ingest: tests then type as production does, and validate
 - Lake maintenance: croft runs it by itself (croft docs lake); `croft maintain --dry-run` says what a pass would expire,
   `croft maintain` runs one. LAKE_MAINTENANCE_FAILED is a warning (the lake is fine; the next croft run or scheduler tick tries again once an hour has passed).
   A version of a table in a lake older than a few days is read with `AT (VERSION => n)` or `AT (TIMESTAMP => ...)` in
-  `croft query`, within the 30 days or the table's 5 newest versions.
+  `croft query`, within the 30 days.
 - Move a file project into a lake: the lake block with `"enabled": false` is in croft.json and its secrets in .env; then `croft move-to-lake` (exit 5, a token), and only after the user's yes `croft confirm <token>`.
   LAKE_TYPE_UNSUPPORTED and LAKE_VALUES_INEXACT name the columns to cast (change the asset's SELECT, `croft run` the asset, move again); MOVE_LAKE_NOT_EMPTY needs a new lake from the user;
   MOVE_BLOCKED names what to change first. A move that stopped is finished by running it again; the file is never changed by it.
