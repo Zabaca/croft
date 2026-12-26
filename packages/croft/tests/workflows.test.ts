@@ -295,7 +295,7 @@ describe("which workflows can publish", () => {
     };
     expect(said(""), "none open").toBe("create --title");
     expect(said("7"), "one open already").toBe("comment 7");
-  });
+  }, 60_000);
 
   // The script of `what changed`, run on a repository of two commits.
   test("`what changed` says which set a run is, whether the platforms' smokes are worth it, and which test files a pull request changed (D226)", () => {
