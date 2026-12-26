@@ -36,7 +36,7 @@ import { bookkeepingOf, seqResetSql } from "./bookkeeping.ts";
 import * as intents from "./intent.ts";
 import { FENCE_KEY, holdLease, type Lease } from "./lake-lease.ts";
 import { hasSourcesToShare, SOURCE_KEY, sourcesToShare } from "../project/source-hash.ts";
-import { commits, leftBehind, lostLeases, RUN_AGAIN, writtenSoFar, writtenWords } from "./lease-lost.ts";
+import { commitsOf, leftBehind, lostLeases, RUN_AGAIN, writtenWords } from "./lease-lost.ts";
 import { testPause } from "./test-pause.ts";
 import {
   isCommitFailure, isConflict, isConnectionError, LAKE_RETRY, type LakeConnection, lakeBackoffMs, landedTag, LakeWriteLock, newCommitTag, TX_VARIABLE, WRITER_PREFIX, writerKey, writerRecord, type Crossing,
@@ -141,10 +141,8 @@ const abortedWaits = new WeakSet<object>();
 /** What an aborted wait throws: the signal's reason when it is a CroftError, else INTERRUPTED. */
 export function waitAborted(signal: AbortSignal, what = "waiting for the warehouse"): CroftError {
   const r = signal.reason as { name?: unknown; problem?: unknown } | undefined;
-  const wrote = writtenSoFar();
   const err = r instanceof CroftError ? r : r && r.name === "CroftError" && r.problem ? (r as CroftError)
-    : wrote.written === "no" ? new CroftError("INTERRUPTED", { message: `interrupted while ${what}`, hint: "nothing was written; run it again" })
-    : new CroftError("INTERRUPTED", { message: `${writtenWords(wrote)}. Interrupted while ${what}`, hint: RUN_AGAIN, details: { ...wrote } });
+    : new CroftError("INTERRUPTED", { message: `interrupted while ${what}`, hint: "nothing was written; run it again" });
   abortedWaits.add(err);
   return err;
 }
@@ -801,6 +799,7 @@ export class DuckWarehouse implements Warehouse {
       };
       /** Whether this write is one a person reads about: not a record croft keeps for itself. */
       const counted = !o?.unrecorded && o?.touchesLake !== false;
+      const commits = commitsOf(this.stateDir);
       const landedNow = () => {
         if (!counted || !commits.pending.delete(label)) return;
         commits.landed.add(label);

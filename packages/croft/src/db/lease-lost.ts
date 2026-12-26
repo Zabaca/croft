@@ -11,12 +11,20 @@ export const leftBehind = { lake: false };
 
 /** The writes of this command that the lake has (`landed`), and those whose commit was sent and not answered (`pending`), by
  *  their names ("ingest orders"). From either on, nothing croft says may claim that nothing was written (db/warehouse.ts). */
-export const commits = { landed: new Set<string>(), pending: new Set<string>() };
+const commits = new Map<string, { landed: Set<string>; pending: Set<string> }>();
+
+/** The record of one project's writes, by its state folder. */
+export function commitsOf(stateDir: string): { landed: Set<string>; pending: Set<string> } {
+  let of = commits.get(stateDir);
+  if (!of) commits.set(stateDir, of = { landed: new Set(), pending: new Set() });
+  return of;
+}
 
 /** `unknown` where a commit was not answered. A record of a run or of the lease is not a write of the command's. */
-export function writtenSoFar(): { written: "no" | "yes" | "unknown"; writes: string[] } {
-  const writes = [...new Set([...commits.landed, ...commits.pending])];
-  return { written: commits.pending.size ? "unknown" : commits.landed.size ? "yes" : "no", writes };
+export function writtenSoFar(stateDir: string): { written: "no" | "yes" | "unknown"; writes: string[] } {
+  const { landed, pending } = commitsOf(stateDir);
+  const writes = [...new Set([...landed, ...pending])];
+  return { written: pending.size ? "unknown" : landed.size ? "yes" : "no", writes };
 }
 
 /** What a command that wrote, or may have, says first: an alert cuts its message short. */
@@ -32,8 +40,7 @@ export const RUN_AGAIN = "croft status shows what each asset holds. Running agai
 export const forgetLostLeases = (): void => {
   lostLeases.clear();
   leftBehind.lake = false;
-  commits.landed.clear();
-  commits.pending.clear();
+  commits.clear();
 };
 
 /**

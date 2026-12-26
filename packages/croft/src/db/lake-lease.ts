@@ -101,12 +101,12 @@ function heldElsewhere(spec: LeaseSpec, holder: LeaseHolder | null, waitedMs: nu
   });
 }
 
-export function leaseLost(label: string, why: { holder: LeaseHolder | null } | { unreachedS: number } | { gone: true }): CroftError {
+export function leaseLost(stateDir: string, label: string, why: { holder: LeaseHolder | null } | { unreachedS: number } | { gone: true }): CroftError {
   const what = "unreachedS" in why ? `croft could not renew its hold on it for ${why.unreachedS} s, the lake's Postgres not answering, so another machine may take it`
     : "gone" in why ? "the process that keeps the hold ended"
     : why.holder ? `${leaseHolderWords(why.holder)} took it` : "another writer took it";
   // What the command had written, or sent to commit, by the time it lost the lake: run again blindly, it may be written twice.
-  const wrote = writtenSoFar();
+  const wrote = writtenSoFar(stateDir);
   const details = { database: label, ...wrote, ..."holder" in why && why.holder ? { lease: { ...why.holder } } : {} };
   return new CroftError("LAKE_LEASE_LOST", wrote.written === "no" ? {
     message: `this command no longer holds ${label}: ${what}; it committed nothing after that`,
@@ -322,9 +322,9 @@ class Held {
   }
 
   /** The lease is not this process's any more. Returns the error to fail with. */
-  lose(why: Parameters<typeof leaseLost>[1]): CroftError {
+  lose(why: Parameters<typeof leaseLost>[2]): CroftError {
     if (this.signal.aborted) return this.signal.reason as CroftError;
-    const error = leaseLost(this.spec.label, why);
+    const error = leaseLost(this.spec.stateDir, this.spec.label, why);
     // For whoever reads it where the run did not end by itself: its alert names the run.
     if (this.runId) error.problem.runId = this.runId;
     lostLeases.set(this.spec.stateDir, error);
@@ -444,7 +444,7 @@ export interface Lease {
   stamped: boolean;
   readonly clean: boolean;
   unsettle(): void;
-  lose(why: Parameters<typeof leaseLost>[1]): CroftError;
+  lose(why: Parameters<typeof leaseLost>[2]): CroftError;
   check(): Promise<void>;
   raise(to: number): Promise<void>;
   tag(runId: string): Promise<void>;
