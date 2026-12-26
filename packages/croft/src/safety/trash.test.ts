@@ -218,6 +218,36 @@ describe("retention: a version goes at 30 days, however few there are", () => {
     expect(pruneTrash(state, { now: later(407) }).map((e) => e.path)).toEqual([young]);
   });
 
+  test("a clock 40 days ahead removes nothing, and the next jump after ordinary use is caught again", () => {
+    const state = settled();
+    const young = fakeVersion(state, "a", daysAgo(1));
+    expect(pruneTrash(state, { now: NOW })).toEqual([]);
+    expect(pruneTrash(state, { now: later(40) })).toEqual([]);
+    expect(retentionNotice(state, later(40))).toMatchObject({ from: later(47).toISOString(), clock: true });
+    expect(pruneTrash(state, { now: later(47) }).map((e) => e.path)).toEqual([young]);
+    // Used again as usual, and then the clock jumps once more.
+    expect(pruneTrash(state, { now: later(48) })).toEqual([]);
+    const next = fakeVersion(state, "a", later(48).toISOString());
+    expect(pruneTrash(state, { now: later(100) })).toEqual([]);
+    expect(existsSync(next)).toBe(true);
+  });
+
+  for (const gap of [31, 91]) {
+    test(`a warehouse used every ${gap} days clears its trash, after its waits have been told`, () => {
+      const state = tempState();
+      let warned = 0;
+      for (let k = 1; k <= 12; k++) {
+        const now = later(k * gap);
+        fakeVersion(state, "a", now.toISOString());
+        pruneTrash(state, { now });
+        if (retentionNotice(state, now)) warned++;
+      }
+      expect(listTrash(state, "a")).toHaveLength(1);
+      // The first removal's wait, and one for the long gap; none after.
+      expect(warned).toBe(2);
+    });
+  }
+
   test("a clock put back after a jump does not leave the wait years ahead", () => {
     const state = settled();
     const old = fakeVersion(state, "a", daysAgo(29));

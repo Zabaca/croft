@@ -9,6 +9,8 @@ import { lakeProject, type LakeProject, ORDERS_SQL } from "../cli/commands/lake-
 import { IN_CI } from "./extension-dir-testkit.ts";
 import { lakeRigReady, type LakeRig, READER_LOGIN, startLakeRig, WRITER_LOGIN } from "./lake-testkit.ts";
 import { findPgDump } from "./lake-backup.ts";
+import { putLakeWait } from "./lake-maintenance.ts";
+import { ProjectEnv } from "../project/env.ts";
 import { backupRunning, lakeOption, markBackupRunning } from "./lake.ts";
 import { closeAllWarehouses, openWarehouse } from "./warehouse.ts";
 
@@ -493,6 +495,32 @@ describe("croft backup of a lake", () => {
     const again = await run(l2, ["run", "orders", "--foreground"]);
     expect(again.exit, again.stdout + again.stderr).toBe(0);
     expect(again.json.data.steps[0]).toMatchObject({ asset: "orders", rows: { added: 0, updated: 0, deleted: 0, unchanged: 20 } });
+    rmSync(l2.p.root, { recursive: true, force: true });
+  }, 420_000);
+
+  maybePg("a lake restored from an old backup waits again before it removes anything its trash keeps", async () => {
+    const l = await lakeProject("postgres", { extensionDir: ready.dir, rig });
+    const asked = await run(l, ["delete", "orders"]);
+    expect((await run(l, ["confirm", asked.json.confirmation.token])).exit).toBe(0);
+    // As a backup made long ago: the version is past its 30 days, and the lake's one wait is over.
+    const w = openWarehouse({
+      path: l.project.paths.database, mode: "read_write", timezone: l.project.timezone, root: l.p.root, stateDir: l.p.stateDir,
+      ...lakeOption(l.project, ProjectEnv.load(l.p.root, l.env)), isTTY: false, register: false,
+    });
+    await w.write("test", async (sql) => {
+      await sql.exec("UPDATE _croft.trash SET added_at = '2026-01-01T00:00:00.000Z', trashed_at = '2026-01-01T00:00:00.000Z'");
+      await putLakeWait(sql, { from: "2026-01-02T00:00:00.000Z", history: false, folder: l.bucket });
+    }, { runId: "test" });
+    await w.close();
+    const made = await run(l, ["backup"], { CROFT_PG_DUMP: pgDump! });
+    expect(made.exit, made.stdout).toBe(0);
+    const l2 = await restoreBackup(l, made.json.data.path);
+    // The backup's own mark came with the dump, and runs out by itself.
+    await rig.pg.sql("DELETE FROM croft_lease WHERE name LIKE 'backup%'", l2.shared!.db);
+    const passed = await run(l2, ["maintain"]);
+    expect(passed.exit, passed.stdout).toBe(0);
+    expect((await run(l2, ["query", "SELECT count(*) AS n FROM _croft.trash"])).json.data.rows, passed.stdout).toEqual([{ n: 1 }]);
+    expect((await run(l2, ["status"])).json.problems.map((p: { code: string }) => p.code)).toContain("TRASH_RETENTION_CHANGE");
     rmSync(l2.p.root, { recursive: true, force: true });
   }, 420_000);
 

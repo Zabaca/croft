@@ -12,7 +12,7 @@ import { METADATA_ALIAS } from "../db/lake-alias.ts";
 import { type LakeRig, lakeRigReady, sqliteLakeClock, startLakeRig, READER_LOGIN, WRITER_KEY, WRITER_LOGIN } from "../db/lake-testkit.ts";
 import { putLakeWait } from "../db/lake-maintenance.ts";
 import { deleteTable } from "./delete.ts";
-import { expiredRows, pruneLakeTrash } from "./lake-trash.ts";
+import { expiredRows, pruneLakeTrash, readLakeTrash } from "./lake-trash.ts";
 import type { LakeTrashRow } from "./lake-trash-mirror.ts";
 import { closeAllWarehouses, openWarehouse } from "../db/warehouse.ts";
 import { ProjectEnv } from "../project/env.ts";
@@ -506,6 +506,42 @@ describe("a pass that was cut off", () => {
     expect(await count(l, "main.orders")).toBe(20);
   }, 240_000);
 
+  maybe("a pass that slept between two of its commits drops no copy made meanwhile under a name it listed", async () => {
+    const l = await lakeProject("local", { extensionDir: ready.dir, files: TALLY, build: ["orders", "tally"] });
+    await agreed(l, ["delete", "tally"]);
+    await agreed(l, ["delete", "orders"]);
+    await longAgo(l);
+    let name = "";
+    const pruned = await asPass(l, async (sql) => {
+      // The one the pass comes to second: the older.
+      const [, second] = await readLakeTrash(sql);
+      let begins = 0;
+      const meanwhile = async () => {
+        // Another machine's pass let that one go, and a delete since took the free name.
+        name = second!.kept;
+        const table = `main."${name}"`;
+        await sql.exec(`DELETE FROM _croft.trash WHERE id = $1`, [second!.id]);
+        await sql.exec(`DROP TABLE ${table}`);
+        await sql.exec(`CREATE TABLE ${table} AS SELECT 1 AS n`);
+        await sql.exec(`INSERT INTO _croft.trash SELECT 'a-new-one', $1, $1, now()::VARCHAR, 'delete', NULL, 'table', NULL, 1, $2, true, now()::VARCHAR, 'x', 'x', NULL`, [second!.asset, second!.kept]);
+      };
+      return await pruneLakeTrash(new Proxy(sql, {
+        get(target, key) {
+          const v = Reflect.get(target, key, target);
+          if (typeof v !== "function") return v;
+          if (key !== "exec") return v.bind(target);
+          return async (query: string, params?: unknown[]) => {
+            if (query.startsWith("BEGIN") && ++begins === 2) await meanwhile();
+            return await v.call(target, query, params);
+          };
+        },
+      }), new Date());
+    });
+    expect(pruned).toBe(1);
+    expect(await rows(l, "SELECT id FROM _croft.trash")).toEqual(["a-new-one"]);
+    expect(await count(l, `main."${name}"`)).toBe(1);
+  }, 240_000);
+
   maybe("tables left with no version do not stop a delete, a restore or a rebuild of their asset", async () => {
     const l = await lakeProject("local", { extensionDir: ready.dir });
     // What a drop cut off after the row and the rows' table left.
@@ -614,6 +650,19 @@ describe("the word before the first removal (D224)", () => {
       expect(Date.parse(details!.imported!.from) - Date.now()).toBeGreaterThan(7 * DAY);
     }
     expect(retention(pass)!.message).toContain("1 version of orders");
+  }, 240_000);
+});
+
+describe("a lake restored into another folder", () => {
+  maybe("waits again before it removes anything: the wait it holds was of the folder it was backed up from", async () => {
+    const l = await lakeProject("local", { extensionDir: ready.dir });
+    await agreed(l, ["delete", "orders"]);
+    await longAgo(l);
+    await lake(l, (sql) => putLakeWait(sql, { from: "2026-01-01T00:00:00.000Z", history: false, folder: "s3://before/the-restore/" }));
+    const first = await exec(l, ["maintain"]);
+    expect(first.exit, first.stdout).toBe(0);
+    expect(await count(l, "_croft.trash")).toBe(1);
+    expect(retention(await exec(l, ["status"]))).toBeDefined();
   }, 240_000);
 });
 

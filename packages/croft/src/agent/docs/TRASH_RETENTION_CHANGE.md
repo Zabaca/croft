@@ -6,9 +6,11 @@ or in this lake, nothing is removed for 7 days, and this warning says meanwhile 
 once; after that, what is 30 days old goes without a word. details has `from`, the versions of each asset, and
 `history`: whether a lake's history older than 30 days goes too.
 
-It comes back in two cases:
+It comes back in three cases:
 - A file warehouse's clock is more than 30 days past where croft last pruned the trash, or was put back after that
-  (a clock that jumped, or a machine left unused that long): nothing is removed for 7 days again. Check the clock.
+  (a clock that jumped, or a machine left unused that long): nothing is removed for 7 days again. Check the clock. A
+  warehouse that goes on being used that seldom is not made to wait again, until it is used within 30 days once more.
+- A lake was restored from a backup into another folder: it waits 7 days again before it removes anything.
 - A lake took versions in from a machine's trash files (a move into the lake, or a machine that came later). Older
   croft kept those however old, so while the lake holds them the warning says when they go: 30 days after they came
   in. details.imported has that `from` and the versions of each asset.

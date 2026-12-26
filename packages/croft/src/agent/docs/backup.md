@@ -105,6 +105,13 @@ croft docs lake: a writer and a read-only login, a writer and a read-only key). 
    Files that were written after the dump are in lake-data/ and not in the catalog; `croft maintain --orphans` lists them (a day
    after they were written), and nothing else: a restored lake with the stored folder changed has no other file it does not own.
 
+Two things a restored lake does that the old one did not:
+- For up to 2 minutes it can refuse a maintenance pass ("a backup of the lake is copying its bucket"): the backup's own
+  mark is in the dump. It runs out by itself.
+- It waits 7 days again before it removes anything by the 30 days, since the wait it holds was of the old folder:
+  croft status says what will go and from when (croft docs TRASH_RETENTION_CHANGE). In a backup more than 30 days old
+  that can be every undo copy, so restore what is wanted from the trash within those days.
+
 A backup test does exactly these steps into a fresh catalog and bucket and compares every table and every bookkeeping
 row.
 
