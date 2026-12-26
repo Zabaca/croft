@@ -96,7 +96,7 @@ describe("which workflows can publish", () => {
     }
     // The log run sets CROFT_BOOKKEEPING and nothing that reaches a registry; it needs the extension files like the matrix does.
     const log = doc.jobs["test-log"];
-    expect(log.needs).toBe("changes");
+    expect(log.needs).toContain("changes");
     expect(JSON.stringify(log)).toContain("fetch-extensions.ts");
     expect(JSON.stringify(log)).toContain("CROFT_EXTENSION_DIR");
   });
@@ -169,17 +169,18 @@ describe("which workflows can publish", () => {
     for (const name of ["alpine", "windows"]) expect([inRun(doc.jobs[name], "quick"), inRun(doc.jobs[name], "platforms")], name).toEqual([false, true]);
   });
 
-  test("the log run is the whole suite with the bookkeeping as a log, in the full set (D132, D226)", () => {
+  test("the log run is the bookkeeping's tests with the bookkeeping as a log, in the full set (D132, D227)", () => {
     const { doc } = load("ci.yml");
     const log = doc.jobs["test-log"];
     const steps: { run?: string }[] = log.steps.filter((st: any) => /\bbun test\b/.test(st.run ?? ""));
-    expect(steps.map((st) => st.run)).toEqual(["files=$(bun scripts/shard-files.ts ${{ matrix.shard }} 2)\nbun test --timeout 60000 $files\n"]);
+    // The files are listed first, so that a failing script stops the step and does not leave `bun test` with no filter (D196).
+    expect(steps.map((st) => st.run)).toEqual(["files=$(bun scripts/bookkeeping-tests.ts)\nbun test --timeout 60000 $files\n"]);
     expect(JSON.stringify(log)).toContain('"CROFT_BOOKKEEPING":"log"');
   });
 
   test("the jobs of the suite run in shards: the matrix lists 1 to N, the name says which, and the test step runs that one of N (DESIGN.md §10)", () => {
     const { doc } = load("ci.yml");
-    for (const name of ["test", "test-log", "test-lake-postgres"]) {
+    for (const name of ["test", "test-lake-postgres"]) {
       const job = doc.jobs[name];
       const shards: number[] = job.strategy.matrix.shard;
       expect(shards.length, name).toBeGreaterThan(1);
@@ -188,13 +189,13 @@ describe("which workflows can publish", () => {
       expect(job.name, name).toContain(`\${{ matrix.shard }}/${shards.length}`);
       const steps: { name?: string; run?: string; if?: string }[] = job.steps;
       // The runs of the whole suite deal their files by the seconds each took (scripts/shard-files.ts and quick-set.ts, D196); the journeys are Bun's own `--shard`.
-      const dealt = name === "test" || name === "test-log";
+      const dealt = name === "test";
       const sharded = steps.filter((st) => (dealt ? /shard-files\.ts|quick-set\.ts/ : /--shard=/).test(st.run ?? ""));
       // One step runs the shard; the suite has two, one for the quick set and one for the full.
-      expect(sharded.length, `${name}: one step runs the shard`).toBe(name === "test" ? 2 : 1);
+      expect(sharded.length, `${name}: one step runs the shard`).toBe(dealt ? 2 : 1);
       for (const st of sharded) {
         expect(st.run, name).toContain(dealt ? `.ts \${{ matrix.shard }} ${shards.length}` : `--shard=\${{ matrix.shard }}/${shards.length}`);
-        if (name !== "test") expect(st.run, name).toContain("--timeout 60000");
+        if (!dealt) expect(st.run, name).toContain("--timeout 60000");
       }
       // What does not depend on the shard (the typecheck, the run against an older DuckDB) is done once, by shard 1.
       for (const st of steps.filter((x) => !sharded.includes(x) && /\bbun (test|run typecheck)\b/.test(x.run ?? ""))) expect(st.if, `${name}: ${st.name}`).toBe("matrix.shard == 1");
@@ -480,7 +481,7 @@ describe("which workflows can publish", () => {
       const suite = (n: string) => /^ubuntu-24\.04 · bun 1\.3\.14 · shard \d+\/7$/.test(n);
       refused(without(suite), "the suite's shards (0 of 7)");
       refused(without((n) => n === "ubuntu-24.04 · bun 1.3.14 · shard 7/7"), "the suite's shards (6 of 7)");
-      refused(without((n) => n.includes("bookkeeping as a log")), "the log run (0 of 2)");
+      refused(without((n) => n.includes("bookkeeping as a log")), "the log run (0 of 1)");
       refused(without((n) => n.includes("journeys on a Postgres lake")), "the journeys on a Postgres lake (0 of 5)");
       refused(without((n) => n.endsWith("· smoke")), "the platform smokes (0 of 3)");
       refused(without((n) => n === "alpine smoke"), "the Alpine smoke (0 of 1)");
