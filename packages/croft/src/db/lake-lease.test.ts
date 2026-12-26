@@ -640,7 +640,8 @@ describe("the fence at the commit", () => {
     await a.w.write("make", (tx) => tx.exec("CREATE TABLE t (a INTEGER)"), { runId: "r_a" });
     forgetLostLeases();
     armed = true;
-    const load = (o: { loadsAgain?: boolean } = {}) => a.w.write("load", (tx) => tx.exec("INSERT INTO t VALUES (1)"), { runId: "r_a", asset: "t", ...o });
+    const load = ({ before, ...o }: { loadsAgain?: boolean; before?: () => Promise<void> } = {}) =>
+      a.w.write("load", async (tx) => { await before?.(); await tx.exec("INSERT INTO t VALUES (1)"); }, { runId: "r_a", asset: "t", ...o });
     /** What the command's later errors are told it wrote. */
     const told = () => writtenSoFar(a.stateDir);
     const close = async () => {
@@ -673,9 +674,28 @@ describe("the fence at the commit", () => {
 
   maybe("a commit cut once, and made by the next try, is written", async () => {
     const c = await cutting(({ attempt }) => { if (attempt === 0) c.proxy.cut("COMMIT"); });
-    await c.load({ loadsAgain: true });
+    await c.load();
     expect(await c.values()).toEqual([1]);
-    expect(c.told()).toEqual({ written: "yes", writes: ["load"], loadsAgain: ["t"] });
+    expect(c.told()).toEqual({ written: "yes", writes: ["load"] });
+    await c.close();
+  }, 120_000);
+
+  // A second try that began after the first had landed after all would load an append with no saved position twice.
+  maybe("a commit croft did not find is not tried again where a second load adds its rows twice", async () => {
+    let held: { release(): void } | null = null;
+    let bodies = 0;
+    const c = await cutting(({ attempt }) => { if (attempt === 0) held = c.proxy.hold("COMMIT"); });
+    const deliver = async () => {
+      const before = await snapshots(c.lake);
+      held!.release();
+      await until(async () => (await snapshots(c.lake)) > before, 30_000);
+    };
+    // Were there a second try, the first's commit would land just before it reads anything.
+    const err = (await c.load({ loadsAgain: true, before: async () => { if (++bodies === 2) await deliver(); } }).catch((e: unknown) => e)) as { problem?: Record<string, any> };
+    // It lands afterwards, as it may.
+    if (bodies === 1) await deliver();
+    expect(await c.values()).toEqual([1]);
+    expect(err.problem).toMatchObject({ code: "LAKE_CONNECTION_LOST", retryable: false, details: { written: "unknown", writes: ["load"], loadsAgain: ["t"] } });
     await c.close();
   }, 120_000);
 
