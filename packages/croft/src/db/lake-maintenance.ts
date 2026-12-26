@@ -178,12 +178,17 @@ export async function readLakeWait(sql: Sql): Promise<LakeWait | null> {
   const [row] = await sql.all<{ value: string }>(`SELECT value FROM _croft.meta WHERE key = '${WAIT_KEY}'`);
   if (!row) return null;
   try {
-    const w = JSON.parse(row.value) as { from?: unknown; history?: unknown } | null;
-    return typeof w?.from === "string" && !Number.isNaN(Date.parse(w.from)) ? { from: w.from, history: w.history === true } : null;
+    const w = JSON.parse(row.value) as { from?: unknown; history?: unknown; folder?: unknown } | null;
+    return typeof w?.from === "string" && !Number.isNaN(Date.parse(w.from))
+      ? { from: w.from, history: w.history === true, ...(typeof w.folder === "string" ? { folder: w.folder } : {}) } : null;
   } catch {
     return null;
   }
 }
+
+/** The wait as it holds in the lake whose folder is `folder`: one started in another folder was copied here with a
+ *  backup, and is over for that lake, not for this one. */
+export const waitHere = (wait: LakeWait | null, folder: string): LakeWait | null => (wait?.folder !== undefined && wait.folder !== folder ? null : wait);
 
 /** The wait a pass would start now (`at`, by the lake's clock), where the 30 days would for the first time remove
  *  something: `versions` of the trash, or snapshots of the history. Null where there is nothing. Nothing is written. */

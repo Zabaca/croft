@@ -52,10 +52,19 @@ export function expiredRows(rows: readonly LakeTrashRow[], now: Date): LakeTrash
  * names, in a commit of their own.
  */
 export async function pruneLakeTrash(sql: Sql, now: Date): Promise<number> {
-  const gone = expiredRows(await readLakeTrash(sql), now);
-  for (const r of gone) await committed(sql, () => dropVersions(sql, [r]));
+  let pruned = 0;
+  for (const r of expiredRows(await readLakeTrash(sql), now)) {
+    await committed(sql, async () => {
+      // Read again in the commit that removes it: a pass that slept since its list was read may find the version gone,
+      // and its tables' names taken by one made since.
+      const [there] = await sql.all<{ kept: string; added_at: string }>(`SELECT kept, added_at FROM _croft.${TABLE} WHERE id = $1`, [r.id]);
+      if (there?.kept !== r.kept || there.added_at !== r.added_at) return;
+      await dropVersions(sql, [r]);
+      pruned++;
+    });
+  }
   await committed(sql, () => dropUnnamed(sql));
-  return gone.length;
+  return pruned;
 }
 
 /** `fn` in a transaction of its own, for a write that begins none (maintenance). */
