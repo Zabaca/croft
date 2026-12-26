@@ -307,8 +307,9 @@ export interface LakeWait {
 }
 /** <state>/trash/30-days.json: from when this machine's trash files go by age, and its lake's wait as last read. Two, since a
  *  machine that comes to the lake late has files of its own, and its own week to be told. `seen`: the clock when the files
- *  were last pruned; `told`: the end of the wait whose warning named what goes (namedBy), none after the clock was put
- *  back; `clock`: the files' wait was started for the clock, which the warning says. */
+ *  were last pruned; `told`: the end of the last wait a long gap started, whose warning named what goes at a later one
+ *  (namedBy); the first wait sets none, and a clock put back clears it. `clock`: the files' wait was started for the
+ *  clock, which the warning says. */
 interface Waits { files?: string; seen?: string; told?: string; clock?: boolean; lake?: LakeWait }
 
 const waitFile = (stateDir: string) => join(stateDir, TRASH_DIR, "30-days.json");
@@ -434,7 +435,7 @@ export function pruneTrash(stateDir: string, o: { asset?: string; now?: Date; ke
   // A clock put back proves that it was wrong: what was told by it is told again.
   if (putBack(waits, now)) waits = { ...waits, files: end, told: undefined, clock: true };
   else if (longSince(waits, now) && old.some((e) => !namedBy(waits, now, e))) waits = { ...waits, files: end, told: end, clock: true };
-  else if (!waits.files && old.length) waits = { ...waits, files: end, told: end };
+  else if (!waits.files && old.length) waits = { ...waits, files: end };
   // The clock is noted from when the wait is started: before that, the first wait is still to come.
   if (waits.files) writeWaits(stateDir, { ...waits, seen: now.toISOString() });
   for (const e of pruned) for (const f of [e.path, `${e.path}.wal`, e.path.replace(/\.duckdb$/, ".json")]) rmSync(f, { force: true });

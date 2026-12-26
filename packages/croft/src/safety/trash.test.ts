@@ -272,6 +272,16 @@ describe("retention: a version goes at 30 days, however few there are", () => {
     expect(existsSync(young)).toBe(true);
   });
 
+  test("the first wait covers nothing for a long gap: the clock ahead a day after it takes nothing", () => {
+    const state = tempState();
+    const both = [35, 27].map((d) => fakeVersion(state, "a", daysAgo(d)));
+    pruneTrash(state, { now: NOW });
+    // The next day, with the clock 40 days ahead: one of the two is 28 days old.
+    expect(pruneTrash(state, { now: later(41) })).toEqual([]);
+    expect(both.filter((p) => existsSync(p))).toHaveLength(2);
+    expect(retentionNotice(state, later(41))).toMatchObject({ from: later(48).toISOString(), clock: true });
+  });
+
   test("a wait that a long gap started lets go of what it said it would remove, and of nothing younger", () => {
     const state = settled();
     const named = fakeVersion(state, "a", daysAgo(5));
