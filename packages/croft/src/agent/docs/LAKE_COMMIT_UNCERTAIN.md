@@ -3,7 +3,9 @@
 A write step to a lake ends with one commit to the catalog (a Postgres). If the connection drops during that commit, the
 step may have landed without the answer reaching croft. croft marks every commit with a tag and, after a drop, asks
 the lake whether that tag is there: if it is, the step is done; if not, it runs the step again. This code means the
-question itself could not be answered, because the catalog stayed unreachable. details.step names the step and
+question itself could not be answered, because the catalog stayed unreachable. An append with no saved position whose
+tag is not there yet ends as LAKE_CONNECTION_LOST instead, not retryable: the commit may still land, so croft does not
+try it again. details.step names the step and
 details.database the lake. details.written is "unknown", or "yes" where the commit was found and only its answer was
 lost (details.landed). retryable is true, and a run tries the step again by itself, except for an append with no saved
 position: a second load would add its rows twice, so it is false there and details.loadsAgain names the asset.

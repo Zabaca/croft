@@ -233,20 +233,66 @@ describe("retention: a version goes at 30 days, however few there are", () => {
   });
 
   for (const gap of [31, 91]) {
-    test(`a warehouse used every ${gap} days clears its trash, after its waits have been told`, () => {
+    test(`a warehouse used every ${gap} days clears its trash, each version one use after its wait was told`, () => {
       const state = tempState();
+      const made: string[] = [];
       let warned = 0;
       for (let k = 1; k <= 12; k++) {
         const now = later(k * gap);
-        fakeVersion(state, "a", now.toISOString());
+        made.push(fakeVersion(state, "a", now.toISOString()));
         pruneTrash(state, { now });
         if (retentionNotice(state, now)) warned++;
       }
-      expect(listTrash(state, "a")).toHaveLength(1);
-      // The first removal's wait, and one for the long gap; none after.
-      expect(warned).toBe(2);
+      expect(listTrash(state, "a").map((e) => e.path).sort()).toEqual(made.slice(-2));
+      // Every use but the first has one more version to tell of.
+      expect(warned).toBe(11);
     });
   }
+
+  test("a clock wrong twice in one week takes nothing: put back, then ahead again", () => {
+    const state = settled();
+    const young = fakeVersion(state, "a", daysAgo(1));
+    pruneTrash(state, { now: NOW });
+    pruneTrash(state, { now: later(40) });
+    pruneTrash(state, { now: later(2) });
+    pruneTrash(state, { now: later(4) });
+    expect(pruneTrash(state, { now: later(44) })).toEqual([]);
+    expect(existsSync(young)).toBe(true);
+    expect(retentionNotice(state, later(44))).toMatchObject({ from: later(51).toISOString(), clock: true });
+  });
+
+  test("a machine used less often than every 30 days is still safe from a clock that goes ahead", () => {
+    const state = tempState();
+    fakeVersion(state, "a", daysAgo(0));
+    for (const d of [35, 70, 105]) pruneTrash(state, { now: later(d) });
+    // Made by a delete, which prunes nothing.
+    const young = fakeVersion(state, "a", later(105).toISOString());
+    // The next day, with the clock 40 days ahead: the version is a day old.
+    expect(pruneTrash(state, { now: later(146) })).toEqual([]);
+    expect(existsSync(young)).toBe(true);
+  });
+
+  test("the first wait covers nothing for a long gap: the clock ahead a day after it takes nothing", () => {
+    const state = tempState();
+    const both = [35, 27].map((d) => fakeVersion(state, "a", daysAgo(d)));
+    pruneTrash(state, { now: NOW });
+    // The next day, with the clock 40 days ahead: one of the two is 28 days old.
+    expect(pruneTrash(state, { now: later(41) })).toEqual([]);
+    expect(both.filter((p) => existsSync(p))).toHaveLength(2);
+    expect(retentionNotice(state, later(41))).toMatchObject({ from: later(48).toISOString(), clock: true });
+  });
+
+  test("a wait that a long gap started lets go of what it said it would remove, and of nothing younger", () => {
+    const state = settled();
+    const named = fakeVersion(state, "a", daysAgo(5));
+    pruneTrash(state, { now: NOW });
+    // It was a day old when the wait began, so the warning did not name it.
+    const unnamed = fakeVersion(state, "a", later(39).toISOString());
+    pruneTrash(state, { now: later(40) });
+    expect(retentionNotice(state, later(40))).toMatchObject({ versions: { a: 1 } });
+    expect(pruneTrash(state, { now: later(87) }).map((e) => e.path)).toEqual([named]);
+    expect(existsSync(unnamed)).toBe(true);
+  });
 
   test("a clock put back after a jump does not leave the wait years ahead", () => {
     const state = settled();

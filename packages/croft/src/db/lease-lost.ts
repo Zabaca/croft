@@ -43,7 +43,8 @@ export function commitRefused(stateDir: string, sent: Written): void {
   commitsOf(stateDir).pending.delete(sent);
 }
 
-/** The write is in the lake: an earlier try of it that was never answered can no longer land beside it. */
+/** The write is in the lake, so an earlier try of it that was never answered no longer leaves it unknown. That earlier try
+ *  may have landed as well: db/warehouse.ts tries again only where a second copy adds nothing. */
 export function commitLanded(stateDir: string, write: Written): void {
   const of = commitsOf(stateDir);
   for (const p of of.pending) if (p.label === write.label) of.pending.delete(p);
