@@ -59,7 +59,7 @@ export interface MoveToLakeData {
   bookkeeping: { table: string; rows: number }[];
   /** What the file holds that a lake project has no place for; it stays in the file. */
   notMoved: NotMoved[];
-  /** The trash stays where it is, and restores into the lake; these versions hold columns a lake cannot store, or would store inexactly (D174), and would not restore as they are. */
+  /** The trash files stay where they are, and restore into the lake, until a maintenance pass imports them (D222); these versions hold columns a lake cannot store, or would store inexactly (D174), and would not restore as they are. */
   trash: { versions: number; cannotRestore: { asset: string; trashedAt: string; columns: string[] }[] };
   /** The backup made first (the file, run history and the trash), and what a move needs of it; null before the move runs. */
   backup: { path: string; bytes: number } | null;
@@ -175,7 +175,7 @@ function words(d: MoveToLakeData, backups: string): { head: string; first: strin
     : `croft backs the file up (${backups}), copies it into the lake in one step, proves every table and record equal to the file's from the lake's read-only login, and only then sets "lake.enabled": true in croft.json`;
   const then: string[] = [
     `the file stays exactly as it is, not one byte changed, and is the way back: set "lake.enabled" to false and the project is on the file again; what is written in the lake after the move is not carried back`,
-    `stays where it is: the trash${d.trash.versions ? ` (${plural(d.trash.versions, "version")}, local files; croft restore works into the lake)` : ""}, run history, schedules and approvals (runs.sqlite), the asset files and .env`,
+    `stays where it is: the trash${d.trash.versions ? ` (${plural(d.trash.versions, "version")}, local files that croft restore brings back into the lake, until the lake's maintenance moves them there)` : ""}, run history, schedules and approvals (runs.sqlite), the asset files and .env`,
     `does not come along: time travel (a file keeps none, so the lake's history starts with the move) and the file's own earlier states${d.notMoved.length ? `; ${notMovedWords(d.notMoved)} stay${d.notMoved.length === 1 ? "s" : ""} in the file` : ""}`,
   ];
   if (d.trash.cannotRestore.length) {

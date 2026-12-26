@@ -11,7 +11,8 @@
 // own. Each step is run by name instead, in this order:
 //   0. prune    croft's own bookkeeping log loses the rows a newer row of the same key has superseded (D154), and croft's bookkeeping that an
 //               older pass moved into files is brought back into the catalog (D179);
-//   1. flush    the rows DuckLake held inside the catalog become files, for the assets' schema only: croft's own bookkeeping (`_croft`)
+//   1. flush    the rows DuckLake held inside the catalog become files, for the assets' schema and the trash's copies (D222: a copy
+//               of a few rows would otherwise sit whole in the catalog for as long as it is kept). croft's own bookkeeping (`_croft`)
 //               stays in the catalog, because each read of it from a store costs a request or three once it is files (D162);
 //   2. expire   the snapshots outside the promise, by an explicit list of ids croft computes (planExpiry);
 //   3. merge    small files become fewer, larger ones (time travel is kept: the merged file remembers each row's snapshot);
@@ -19,15 +20,17 @@
 //   5. cleanup  the files nothing refers to are deleted at once (`cleanup_all`; DuckLake waits 2 days by default).
 // Deleting files that are not the lake's own (`orphans`) is a step of its own, never part of a pass: a person confirms the list first.
 //
-// The promise (safety/trash.ts TRASH_RETENTION): every version is kept for 30 days, and each asset's 5 newest versions however old. A
-// version of an asset is a snapshot in which its table changed. So a snapshot is kept when it is in the last 30 days, or is the newest
-// before them (the state at the start of the window), or is among the 5 newest versions of any asset, or is one the trash pins (the
-// snapshot a trashed version was taken from), or is the newest snapshot. Everything else is expired.
+// The promise (safety/trash.ts TRASH_RETENTION; D222): 30 days, however little is left. A snapshot is kept when it is in the last
+// 30 days, or is the newest before them (the state at the start of the window), or is one a trash file of this machine pins, or
+// is the newest snapshot. Everything else is expired. The first time that would remove something from a lake, nothing is
+// removed for 7 days, and croft says what will go (lakeWait).
 import { CroftError } from "../core/errors.ts";
 import type { Sql } from "../core/types.ts";
-import { TRASH_RETENTION } from "../safety/trash.ts";
+import { KEPT_SCHEMA } from "../safety/aside.ts";
+import type { TrashHeld } from "../safety/lake-trash.ts";
+import { type LakeWait, retentionEnd, TRASH_RETENTION } from "../safety/trash.ts";
 import { lakeNow, pruneHistory } from "../history/lake-history.ts";
-import { ASSET_TABLES, INLINE_MAX_ROWS, inliningLimit, kindOfObjects, STATE_SPECS, stateObjects } from "./bookkeeping.ts";
+import { ASSET_TABLES, bookkeepingOf, INLINE_MAX_ROWS, inliningLimit, kindOfObjects, STATE_SPECS, stateObjects } from "./bookkeeping.ts";
 import { isConnectionError } from "./lake.ts";
 import { METADATA_ALIAS } from "./lake-alias.ts";
 import { LAKE_ALIAS } from "./modes.ts";
@@ -43,59 +46,14 @@ export const WINDOW_SKEW_MS = 3_600_000;
 
 // ---- The plan: which snapshots the promise lets go ---------------------------------------------------------------
 
-/** A snapshot of the lake: its id, its time (epoch milliseconds), and what it changed (`ducklake_snapshots()`'s `changes`, as JSON). */
-export interface SnapshotInfo { id: number; ms: number; changes: string; tag?: string | null }
-/** A table of the lake, as the catalog names it (including tables dropped since). */
-export interface LakeTable { id: number; schema: string; name: string }
-
-/** The kinds of change that leave a table as it was. They are not versions of it (and not worth a place among its 5 newest). */
-const NOT_A_VERSION = /^(?:schemas_|views_|tables_dropped$|flushed_inlined$|merge_adjacent$|compacted|rewrite|partial_)/;
+/** A snapshot of the lake: its id and its time (epoch milliseconds). */
+export interface SnapshotInfo { id: number; ms: number }
 
 /**
- * The commit message of a pass's flush. A flush of rows deleted from a file is recorded as a delete from the table, which
- * leaves it as it was: only the message tells the two apart.
+ * The commit message of a pass's flush. croft before the 30 days (D222) counted a table's newest versions, and a flush of
+ * rows deleted from a file is recorded as a delete from it: an older croft's pass beside this one reads the message.
  */
 export const FLUSH_TAG = "croft:flush";
-
-/** `ducklake_snapshots()`'s `changes` as it comes from `to_json`: an object of change kinds, each with the ids or names it touched. */
-export function parseChanges(json: string | null | undefined): Record<string, string[]> {
-  if (!json) return {};
-  try {
-    const v = JSON.parse(json) as unknown;
-    if (Array.isArray(v)) {
-      // A list of {key, value} pairs, the other way DuckDB prints a MAP.
-      return Object.fromEntries(v.flatMap((e) => (e && typeof e === "object" && typeof (e as { key?: unknown }).key === "string"
-        ? [[(e as { key: string }).key, ((e as { value?: unknown[] }).value ?? []).map(String)] as const] : [])));
-    }
-    if (!v || typeof v !== "object") return {};
-    return Object.fromEntries(Object.entries(v as Record<string, unknown>).map(([k, x]) => [k, Array.isArray(x) ? x.map(String) : []]));
-  } catch {
-    return {};
-  }
-}
-
-/**
- * The tables of the schema `main` (croft's assets) that a snapshot changed, by name: a table created, written to, deleted from or altered. A
- * drop is not a change of the table's contents. A table is named by its id in most kinds of change and by "schema.name" in the one that
- * creates it. An id the catalog no longer names (its table and every snapshot that saw it are gone) is no asset of the lake's.
- */
-export function assetsChanged(changes: Record<string, string[]>, tables: ReadonlyMap<number, LakeTable>): string[] {
-  const out = new Set<string>();
-  for (const [kind, values] of Object.entries(changes)) {
-    if (NOT_A_VERSION.test(kind)) continue;
-    for (const v of values) {
-      if (kind === "tables_created") {
-        const dot = v.indexOf(".");
-        if (dot > 0 && v.slice(0, dot) === ASSET_SCHEMA) out.add(v.slice(dot + 1));
-        continue;
-      }
-      const id = Number(v);
-      const t = Number.isInteger(id) ? tables.get(id) : undefined;
-      if (t && t.schema === ASSET_SCHEMA) out.add(t.name);
-    }
-  }
-  return [...out];
-}
 
 export interface ExpiryPlan {
   /** The snapshots to expire, oldest first. */
@@ -103,38 +61,28 @@ export interface ExpiryPlan {
   /** How many snapshots the lake has, and how many stay. */
   total: number;
   kept: number;
-  /** Why the kept ones stay (a snapshot can have several reasons): the last 30 days, the state at their start, an asset's newest
-   *  versions, a snapshot the trash pins, the newest snapshot. */
-  because: { window: number; windowStart: number; versions: number; pinned: number; latest: number };
-  /** The assets that have versions, and how many versions each keeps. */
-  assets: Record<string, number>;
+  /** Why the kept ones stay (a snapshot can have several reasons): the last 30 days, the state at their start, a snapshot a
+   *  trash file pins, the newest snapshot. */
+  because: { window: number; windowStart: number; pinned: number; latest: number };
 }
 
 export interface PlanInput {
   /** The time the promise is measured from (CROFT_NOW-aware). */
   now: Date;
-  /** Snapshots the trash pins (safety/trash.ts: the snapshot each trashed version was taken from). */
+  /** Snapshots this machine's trash files pin (safety/trash.ts: the snapshot a 0.7.0 version was taken from). */
   pins?: readonly number[];
-  days?: number;
-  versions?: number;
 }
 
 /**
- * Which snapshots the promise lets go. Pure: the lake's snapshots (`ducklake_snapshots()`), the lake's tables, the trash's pins and the
- * time, nothing else, so the promise is tested with literal rows.
+ * Which snapshots the promise lets go: every one older than 30 days, but the newest before them and the newest of all. Pure:
+ * the lake's snapshots, the pins and the time, so the promise is tested with literal rows.
  */
-export function planExpiry(snapshots: readonly SnapshotInfo[], tables: readonly LakeTable[], o: PlanInput): ExpiryPlan {
-  const days = o.days ?? TRASH_RETENTION.days;
-  const perAsset = o.versions ?? TRASH_RETENTION.versions;
-  const byId = new Map(tables.map((t) => [t.id, t]));
+export function planExpiry(snapshots: readonly SnapshotInfo[], o: PlanInput): ExpiryPlan {
   const sorted = [...snapshots].sort((a, b) => a.id - b.id);
-  const cutoff = o.now.getTime() - days * DAY_MS - WINDOW_SKEW_MS;
-  const keep = new Map<number, Set<"window" | "windowStart" | "versions" | "pinned" | "latest">>();
-  const mark = (id: number, why: "window" | "windowStart" | "versions" | "pinned" | "latest") => {
-    const s = keep.get(id) ?? new Set();
-    s.add(why);
-    keep.set(id, s);
-  };
+  const cutoff = o.now.getTime() - TRASH_RETENTION.days * DAY_MS - WINDOW_SKEW_MS;
+  type Why = keyof ExpiryPlan["because"];
+  const keep = new Map<number, Set<Why>>();
+  const mark = (id: number, why: Why) => keep.set(id, (keep.get(id) ?? new Set()).add(why));
   const latest = sorted[sorted.length - 1];
   if (latest) mark(latest.id, "latest");
   let before: SnapshotInfo | undefined;
@@ -142,28 +90,17 @@ export function planExpiry(snapshots: readonly SnapshotInfo[], tables: readonly 
     if (s.ms >= cutoff) mark(s.id, "window");
     else before = s;
   }
-  // The newest snapshot before the window is the state of every table when the window began: time travel to "30 days ago" lands on it.
+  // The newest snapshot before the window is the state of every table when the window began: time travel to "30 days ago"
+  // lands on it, and a reader that began before the window's edge may still be reading its files.
   if (before) mark(before.id, "windowStart");
-  const versionsOf = new Map<string, number[]>();
-  for (const s of sorted) {
-    if (s.tag === FLUSH_TAG) continue;
-    for (const a of assetsChanged(parseChanges(s.changes), byId)) versionsOf.set(a, [...(versionsOf.get(a) ?? []), s.id]);
-  }
-  const assets: Record<string, number> = {};
-  for (const [asset, ids] of versionsOf) {
-    const newest = ids.slice(-perAsset);
-    assets[asset] = newest.length;
-    for (const id of newest) mark(id, "versions");
-  }
   const present = new Set(sorted.map((s) => s.id));
   for (const id of o.pins ?? []) if (present.has(id)) mark(id, "pinned");
-  const count = (why: "window" | "windowStart" | "versions" | "pinned" | "latest") => [...keep.values()].filter((s) => s.has(why)).length;
+  const count = (why: Why) => [...keep.values()].filter((s) => s.has(why)).length;
   return {
     expire: sorted.filter((s) => !keep.has(s.id)).map((s) => s.id),
     total: sorted.length,
     kept: keep.size,
-    because: { window: count("window"), windowStart: count("windowStart"), versions: count("versions"), pinned: count("pinned"), latest: count("latest") },
-    assets,
+    because: { window: count("window"), windowStart: count("windowStart"), pinned: count("pinned"), latest: count("latest") },
   };
 }
 
@@ -222,30 +159,41 @@ export async function lakeStats(sql: Sql): Promise<LakeStats> {
   };
 }
 
-/**
- * The name each table id goes by. A table that was renamed has a row of `ducklake_table` for each name it had, under one id, and the table is
- * the asset of the name it has now: the row that begins last wins. (A `CREATE OR REPLACE` or a new table of an old name has an id of its own.)
- */
-export function tablesByLatestName(rows: readonly (LakeTable & { begin: number })[]): LakeTable[] {
-  const byId = new Map<number, LakeTable & { begin: number }>();
-  for (const r of rows) {
-    const seen = byId.get(r.id);
-    if (!seen || r.begin >= seen.begin) byId.set(r.id, r);
-  }
-  return [...byId.values()].map(({ id, schema, name }) => ({ id, schema, name }));
+/** The lake's snapshots, as planExpiry reads them. */
+export async function readSnapshots(sql: Sql): Promise<SnapshotInfo[]> {
+  const snaps = await sql.all<{ id: unknown; ms: unknown }>(
+    `SELECT snapshot_id AS id, epoch_ms(snapshot_time::TIMESTAMPTZ) AS ms FROM ducklake_snapshots('${LAKE_ALIAS}') ORDER BY snapshot_id`);
+  return snaps.map((s) => ({ id: num(s.id), ms: num(s.ms) }));
 }
 
-/** The lake's snapshots and tables, as planExpiry reads them. */
-export async function readPlanInput(sql: Sql): Promise<{ snapshots: SnapshotInfo[]; tables: LakeTable[] }> {
-  const snaps = await sql.all<{ id: unknown; ms: unknown; changes: unknown; tag: string | null }>(
-    `SELECT snapshot_id AS id, epoch_ms(snapshot_time::TIMESTAMPTZ) AS ms, to_json(changes)::VARCHAR AS changes, commit_message AS tag FROM ducklake_snapshots('${LAKE_ALIAS}') ORDER BY snapshot_id`);
-  const tables = await sql.all<{ id: unknown; name: unknown; schema: unknown; begin: unknown }>(
-    `SELECT t.table_id AS id, t.table_name AS name, s.schema_name AS schema, t.begin_snapshot AS begin
-     FROM ${M}.ducklake_table t JOIN ${M}.ducklake_schema s ON s.schema_id = t.schema_id`);
-  return {
-    snapshots: snaps.map((s) => ({ id: num(s.id), ms: num(s.ms), changes: typeof s.changes === "string" ? s.changes : "", tag: s.tag })),
-    tables: tablesByLatestName(tables.map((t) => ({ id: num(t.id), name: String(t.name), schema: String(t.schema), begin: num(t.begin) }))),
-  };
+// ---- The first 30 days --------------------------------------------------------------------------------------------
+
+/** The row of _croft.meta that says from when this lake removes by the 30 days. */
+const WAIT_KEY = "retention.from";
+
+/** The lake's wait, or null: none was started, or the row is not one (damaged), and then a new one is started as for
+ *  none, so that nothing is removed on the word of a row that says nothing. */
+export async function readLakeWait(sql: Sql): Promise<LakeWait | null> {
+  if (!(await stateObjects(sql)).has("meta")) return null;
+  const [row] = await sql.all<{ value: string }>(`SELECT value FROM _croft.meta WHERE key = '${WAIT_KEY}'`);
+  if (!row) return null;
+  try {
+    const w = JSON.parse(row.value) as { from?: unknown; history?: unknown } | null;
+    return typeof w?.from === "string" && !Number.isNaN(Date.parse(w.from)) ? { from: w.from, history: w.history === true } : null;
+  } catch {
+    return null;
+  }
+}
+
+/** The wait a pass would start now (`at`, by the lake's clock), where the 30 days would for the first time remove
+ *  something: `versions` of the trash, or snapshots of the history. Null where there is nothing. Nothing is written. */
+export async function lakeWait(sql: Sql, at: Date, versions: boolean, pins: readonly number[] = []): Promise<LakeWait | null> {
+  const history = planExpiry(await readSnapshots(sql), { now: at, pins }).expire.length > 0;
+  return versions || history ? { from: retentionEnd(at), history } : null;
+}
+
+export async function putLakeWait(sql: Sql, wait: LakeWait): Promise<void> {
+  await (await bookkeepingOf(sql)).upsert("meta", { key: "$1", value: "$2" }, [WAIT_KEY, JSON.stringify(wait)]);
 }
 
 // ---- croft's bookkeeping log ----------------------------------------------------------------------------------------
@@ -468,8 +416,12 @@ export interface PassReport {
   steps: StepReport[];
   before: LakeStats;
   after: LakeStats;
+  /** What the trash holds after the pass, for a pass `croft maintain` made. Absent when it could not be read. */
+  trash?: TrashHeld;
   /** What the promise kept, and what it let go. */
   plan: Omit<ExpiryPlan, "expire"> & { expired: number };
+  /** Nothing is expired before this: the wait before the 30 days first remove something from a lake. */
+  waitingUntil?: string;
 }
 
 export interface PassOptions {
@@ -477,6 +429,8 @@ export interface PassOptions {
   /** The catalog is a Postgres, whose clock is every machine's. */
   postgres?: boolean;
   pins?: readonly number[];
+  /** Expire nothing: the lake waits until then (lakeWait). */
+  waitingUntil?: string;
   retry?: RetryPolicy;
   /** Called as each step starts (progress for a person waiting). */
   onStep?: (step: StepName) => void | Promise<void>;
@@ -498,7 +452,7 @@ export async function runPass(sql: Sql, o: PassOptions): Promise<PassReport> {
   const before = await lakeStats(sql);
   const steps: StepReport[] = [];
   let failed = false;
-  let plan: ExpiryPlan = { expire: [], total: before.snapshots, kept: before.snapshots, because: { window: 0, windowStart: 0, versions: 0, pinned: 0, latest: 0 }, assets: {} };
+  let plan: ExpiryPlan = { expire: [], total: before.snapshots, kept: before.snapshots, because: { window: 0, windowStart: 0, pinned: 0, latest: 0 } };
   let expired = 0;
   const step = async (name: StepName, fn: (attempt: number) => Promise<Record<string, number>>): Promise<void> => {
     if (failed) {
@@ -526,11 +480,14 @@ export async function runPass(sql: Sql, o: PassOptions): Promise<PassReport> {
   await step("flush", async () => {
     // The assets' schema alone (D162): the rows of `_croft` are a few at a time, and read on every run, so they are kept where a read of them is
     // one round trip to the catalog, not a list and a range read of a Parquet file for each table in the store.
-    let rows: { rows_flushed: unknown }[];
+    // The trash's copies are read by a restore alone, and are flushed too (D222); a lake with none has no such schema.
+    const [copies] = await sql.all<{ n: unknown }>(`SELECT count(*) AS n FROM duckdb_schemas() WHERE database_name = '${LAKE_ALIAS}' AND schema_name = '${KEPT_SCHEMA}'`);
+    const schemas = num(copies?.n) > 0 ? [ASSET_SCHEMA, KEPT_SCHEMA] : [ASSET_SCHEMA];
+    const rows: { rows_flushed: unknown }[] = [];
     await sql.exec("BEGIN");
     try {
       await sql.exec(`CALL ${LAKE_ALIAS}.set_commit_message('croft', '${FLUSH_TAG}')`);
-      rows = await sql.all<{ rows_flushed: unknown }>(`CALL ducklake_flush_inlined_data('${LAKE_ALIAS}', schema_name => '${ASSET_SCHEMA}')`);
+      for (const schema of schemas) rows.push(...(await sql.all<{ rows_flushed: unknown }>(`CALL ducklake_flush_inlined_data('${LAKE_ALIAS}', schema_name => '${schema}')`)));
       await sql.exec("COMMIT");
     } catch (e) {
       await sql.exec("ROLLBACK").catch(() => {});
@@ -540,10 +497,11 @@ export async function runPass(sql: Sql, o: PassOptions): Promise<PassReport> {
   });
   await step("expire", async () => {
     // Planned again on every try: a try that failed halfway may have expired some, and the list must name snapshots that exist.
-    const { snapshots, tables } = await readPlanInput(sql);
+    const snapshots = await readSnapshots(sql);
     // Judged by the lake's clock: a machine far ahead would take the whole history of the data for old.
     const now = await lakeNow(sql, o.now, o.postgres ?? false);
-    plan = planExpiry(snapshots, tables, { now, ...(o.pins ? { pins: o.pins } : {}) });
+    plan = planExpiry(snapshots, { now, ...(o.pins ? { pins: o.pins } : {}) });
+    if (o.waitingUntil) plan = { ...plan, expire: [], kept: plan.total };
     let n = 0;
     const chunk = o.expireChunk ?? 2000;
     for (let i = 0; i < plan.expire.length; i += chunk) {
@@ -580,7 +538,8 @@ export async function runPass(sql: Sql, o: PassOptions): Promise<PassReport> {
     steps,
     before,
     after,
-    plan: { total: plan.total, kept: plan.kept, because: plan.because, assets: plan.assets, expired },
+    plan: { total: plan.total, kept: plan.kept, because: plan.because, expired },
+    ...(o.waitingUntil ? { waitingUntil: o.waitingUntil } : {}),
   };
 }
 

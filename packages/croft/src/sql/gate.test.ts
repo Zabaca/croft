@@ -6,7 +6,7 @@ import { CroftError } from "../core/errors.ts";
 import { connect, instanceConfig, openMemory } from "../db/connect.ts";
 import { closeAllWarehouses, openWarehouse } from "../db/warehouse.ts";
 import { cleanup, makeProject, seed, spawnHolder, type TempProject } from "../read/testkit.ts";
-import { assertOneSelect } from "./gate.ts";
+import { assertOneSelect, gateSelect } from "./gate.ts";
 import { findFunctions, type GateOptions, lineColumn, TABLE_FUNCTIONS } from "./gate-core.ts";
 
 let db: Awaited<ReturnType<typeof openMemory>>;
@@ -642,4 +642,42 @@ test("lineColumn", () => {
   expect(lineColumn("abc", 0)).toEqual({ line: 1, column: 1 });
   expect(lineColumn("ab\ncd", 4)).toEqual({ line: 2, column: 2 });
   expect(lineColumn("a", 99)).toEqual({ line: 1, column: 2 });
+});
+
+describe("the tables a lake's trash sets aside (D222)", () => {
+  let lake: Awaited<ReturnType<typeof openMemory>>;
+  let c: DuckDBConnection;
+  beforeAll(async () => {
+    lake = await openMemory({ timezone: "UTC" });
+    c = await lake.connect();
+    await c.run("CREATE TABLE orders (a INTEGER)");
+    await c.run("CREATE TABLE _croft_trash__orders__1 (a INTEGER)");
+    await c.run("CREATE SCHEMA _croft_trash");
+    await c.run("CREATE TABLE _croft_trash.kept_x (a INTEGER)");
+    await c.run("CREATE TABLE _croft_trash._croft_trash__orders__1__assets (a INTEGER)");
+  });
+  afterAll(() => lake.close());
+
+  /** The names a listing shows: what the gate hands back is what runs. */
+  async function listed(sql: string, o: GateOptions): Promise<string[]> {
+    const verdict = await gateSelect(c, sql, o);
+    return (await c.runAndReadAll(verdict.sql)).getRowObjectsJS().map((r) => String(r.name));
+  }
+
+  test("croft query leaves them out of its listings, and reads one asked for by name", async () => {
+    const query: GateOptions = { profile: "query", lake: true };
+    for (const sql of ["show tables", "SHOW TABLES;", "show tables from main -- note", "show all tables", "describe"]) {
+      expect(await listed(sql, query), sql).toEqual(["orders"]);
+    }
+    await assertOneSelect(c, "from _croft_trash__orders__1", { profile: "query" });
+  });
+
+  test("over HTTP they are no tables of the project: refused by name, and not listed", async () => {
+    for (const sql of ["from _croft_trash__orders__1", "describe _croft_trash__orders__1", "summarize main._croft_trash__orders__1",
+      `select * from orders where a in (select a from "_CROFT_TRASH__orders__1")`]) {
+      expect((await code(sql, { profile: "serve" }, c)).code, sql).toBe("QUERY_PATH_DENIED");
+    }
+    expect(await listed("show tables", { profile: "serve" })).toEqual(["orders"]);
+    expect(await listed("show tables", { profile: "serve", shared: ["orders", "_croft_trash__orders__1"] })).toEqual(["orders"]);
+  });
 });

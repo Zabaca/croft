@@ -85,7 +85,7 @@ import { CroftError, exitCodeFor, problem } from "../core/errors.ts";
 import type { Confirmation, CursorType, Fix, Hold, LockHolder, Problem, Reason, StepResult } from "../core/types.ts";
 import type { ExampleResult } from "../project/init.ts";
 import { Confirmations } from "../safety/confirm.ts";
-import { deletedByCroft } from "../safety/trash.ts";
+import { deletedByCroft, keptNoCopy, pruneTrash, retentionProblem } from "../safety/trash.ts";
 import { canonicalPath } from "../db/connect.ts";
 import { lakeOption } from "../db/lake.ts";
 import { giveUpLease, openWarehouse, type DuckWarehouse } from "../db/warehouse.ts";
@@ -602,6 +602,9 @@ async function afterRun(o: RunnerOptions, out: RunOutcome): Promise<void> {
       // The run's result stands; a hook's trouble is the hook's.
     }
   };
+  // A file warehouse has no daily pass: a run is where its trash goes by age (D222). First, so that whoever follows the
+  // run finds the wait it started (cli/commands/run.ts).
+  if (!o.project.config.lake) await quietly(async () => pruneTrash(o.project.paths.stateDir, { now: (o.now ?? clockNow)() }));
   if (out.data.steps.some((s) => s.status === "ok")) {
     await quietly(() => (o.hooks?.refreshReadCopy ?? refreshReadCopy)(root));
   }
@@ -644,6 +647,10 @@ async function afterRun(o: RunnerOptions, out: RunOutcome): Promise<void> {
       : notifyScheduledFailure(root, failure, { env: o.env }));
   }
   await maintain();
+  await quietly(async () => {
+    const notice = retentionProblem(o.project.paths.stateDir, (o.now ?? clockNow)(), o.project.timezone);
+    if (notice) out.problems.push(notice);
+  });
 }
 
 /**
@@ -1557,7 +1564,7 @@ export async function holdAtStart(step: PlannedStep, runs: RunsDb, project: Pick
   } catch {
     // Gone: the hold says it does not load.
   }
-  const h = scheduleHeld({ asset: step.asset, file: step.file, approved, editedAt, loads: current !== undefined, now, deleted });
+  const h = scheduleHeld({ asset: step.asset, file: step.file, approved, editedAt, loads: current !== undefined, now, deleted, noCopy: deleted && keptNoCopy(runs, step.asset) });
   return { why: `held (SCHEDULE_HELD): ${h.reason}`, problem: h.problem };
 }
 

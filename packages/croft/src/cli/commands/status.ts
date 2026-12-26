@@ -74,7 +74,7 @@ import { bucketPath } from "../../project/lake-config.ts";
 import type { ResolvedAsset, ResolvedProject } from "../../project/resolve.ts";
 import { type Project, settingsWords, stateDirProblem, warehouseExists } from "../../project/root.ts";
 import { readServeRecord } from "../../read/locate.ts";
-import { deletedByCroft } from "../../safety/trash.ts";
+import { deletedByCroft, keptNoCopy, retentionProblem } from "../../safety/trash.ts";
 import { afterFor, afterRecord } from "../../run/after.ts";
 import { type EngineChange, engineWords } from "../../run/engine-change.ts";
 import { lastGoodAt, sourceFailed, usingLastGoodOf } from "../../run/last-good.ts";
@@ -146,6 +146,8 @@ export interface StatusAsset {
    *  scheduled run since): `croft restore <asset>` brings it back, and the scheduler holds it until a person restores
    *  it or runs it by hand. */
   deleted?: true;
+  /** With `deleted`: the delete kept no copy (--no-undo), so nothing brings the table back. */
+  keptNoCopy?: true;
   /** Drift its runs of the last 7 days reported (§7), newest first, one per code and column; `at` in the project zone. */
   drift?: { code: DriftEntry["code"]; column: string | null; text: string; at: string; runId: string }[];
   /** status "unknown" because the lake was never read here. */
@@ -731,7 +733,10 @@ export async function collectStatus(project: Project, now: Date, o: { resolved?:
       }
       const engine = view && reasons.includes("code_changed") ? engineChangeOf(view) : null;
       if (engine) out.engineChanged = engine;
-      if (file && deleted && (status === "never_run" || status === "skipped")) out.deleted = true;
+      if (file && deleted && (status === "never_run" || status === "skipped")) {
+        out.deleted = true;
+        if (db && keptNoCopy(db, name)) out.keptNoCopy = true;
+      }
       // §6 "Restore": an incremental TS transform processes new input rows only, so a replaced input's older rows
       // are redone by `--rebuild` alone; the row says which input, and whether a restore replaced it.
       if (view?.incremental && reasons.includes("input_replaced")) {
@@ -977,6 +982,8 @@ export async function runStatus(ctx: Ctx, deps: StatusDeps = {}): Promise<Comman
     ...(deps.scheduleView ? { scheduleView: deps.scheduleView } : {}),
   });
   if (memory.problem) state.problems.unshift(memory.problem);
+  const notice = retentionProblem(project.paths.stateDir, ctx.now(), project.timezone);
+  if (notice) state.problems.push(notice);
   const check = ctx.values.check === true;
   const unhealthy = !state.data.healthy;
   const next = statusNext(state.data.assets);
@@ -1051,8 +1058,8 @@ export function statusText(a: StatusAsset, now: Date, renamed?: RenamedRow, conf
       head = "ok";
   }
   if (a.usingLastGood) notes.push(`it may fail: using data from ${ago(a.usingLastGood.loadedAt, now)}`);
-  // A table croft delete removed: the trash has it back; a run would build it from scratch (§6).
-  if (a.deleted) head = `deleted (croft restore ${a.asset} brings it back)`;
+  // A table croft delete removed: the trash has it back, unless none was kept; a run would build it from scratch (§6).
+  if (a.deleted) head = a.keptNoCopy ? "deleted (no copy was kept)" : `deleted (croft restore ${a.asset} brings it back)`;
   if (renamed) {
     const words = renamed.unfinished ? `the rename of ${renamed.from} to ${renamed.to} did not finish`
       : a.asset === renamed.to ? `looks like ${renamed.from} renamed` : `looks renamed to ${renamed.to}`;

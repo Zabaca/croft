@@ -131,7 +131,7 @@ describe("journey 27: behavior and pin changes, partial commits, EMPTY_EXTRACT",
     expect(stepOf(asked.json, "events")).toMatchObject({ status: "skipped", reason: "needs confirmation" });
     expect(destructiveNext(asked.json)).toEqual([]);
     expect(await p.rows("select count(*)::INT AS n from events")).toEqual([{ n: 4 }]);
-    expect(trashVersions(p, "events")).toEqual([]);
+    expect(await trashVersions(p, "events")).toEqual([]);
 
     const done = await p.json(["confirm", c.token]);
     expect(done.code, show(done)).toBe(0);
@@ -140,7 +140,7 @@ describe("journey 27: behavior and pin changes, partial commits, EMPTY_EXTRACT",
     expect(s).toMatchObject({ status: "ok", trashed: { rows: 4 }, rows: { total: 3 } });
     expect(s.reason).toContain("converted in place");
     expect(await p.rows("select id::INT AS id, v from events order by id")).toEqual([{ id: 1, v: "a2" }, { id: 2, v: "b" }, { id: 3, v: "c" }]);
-    expect(trashVersions(p, "events")).toHaveLength(1);
+    expect(await trashVersions(p, "events")).toHaveLength(1);
     expect(stepOf(done.json, "event_count")).toMatchObject({ status: "ok" });
     const d = await p.json(["describe", "events"]);
     expect(d.json.data.behavior).toMatchObject({ write: "merge", key: ["id"] });
@@ -186,7 +186,7 @@ describe("journey 27: behavior and pin changes, partial commits, EMPTY_EXTRACT",
     expect(await p.rows("select id::INT AS id, zip, typeof(zip) AS t from people order by id")).toEqual([
       { id: 1, zip: null, t: "BIGINT" }, { id: 2, zip: 2134, t: "BIGINT" }, { id: 3, zip: 12345, t: "BIGINT" },
     ]);
-    expect(trashVersions(p, "people")).toHaveLength(1);
+    expect(await trashVersions(p, "people")).toHaveLength(1);
     const list = await p.json(["restore"]);
     expect(list.json.data.versions).toEqual([expect.objectContaining({ asset: "people", kind: "table", rows: 3 })]);
   }, 180_000);

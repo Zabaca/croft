@@ -137,8 +137,8 @@ describe("deleteTable", () => {
     // What daily has seen of orders is daily's state, kept: a rebuilt orders makes it stale again.
     expect(await w.read((db) => db.all(`SELECT asset, input FROM _croft.inputs WHERE input = 'orders'`))).toEqual([{ asset: "daily", input: "orders" }]);
     await closeAllWarehouses();
-    expect(await readTrash(r.trashed.path, `SELECT count(*)::INT n FROM orders`)).toEqual([{ n: 5 }]);
-    expect(await readTrash(r.trashed.path, `SELECT name FROM _croft.assets`)).toEqual([{ name: "orders" }]);
+    expect(await readTrash(r.trashed!.path, `SELECT count(*)::INT n FROM orders`)).toEqual([{ n: 5 }]);
+    expect(await readTrash(r.trashed!.path, `SELECT name FROM _croft.assets`)).toEqual([{ name: "orders" }]);
   });
 
   test("a table that is gone is UNKNOWN_TABLE and nothing goes to the trash", async () => {
@@ -178,7 +178,7 @@ describe("deleteWhere", () => {
     // The numbers croft recorded agree with the table: no OUT_OF_BAND_CHANGE later.
     expect(await w.read((db) => detectOutOfBand(db, "orders"))).toBeNull();
     await closeAllWarehouses();
-    expect(await readTrash(r.trashed.path, `SELECT id::INT id FROM orders ORDER BY id`)).toEqual([{ id: 3 }, { id: 4 }]);
+    expect(await readTrash(r.trashed!.path, `SELECT id::INT id FROM orders ORDER BY id`)).toEqual([{ id: 3 }, { id: 4 }]);
   });
 
   test("a predicate that matches nothing deletes nothing and trashes nothing", async () => {
@@ -225,7 +225,7 @@ describe("deleteWhere deletes exactly the rows it trashed (R41-01)", () => {
     expect(r).toMatchObject({ rows: 1, rowsAfter: 4 });
     expect(await idsNow(w)).toEqual([0, 2, 3, 4]);
     await closeAllWarehouses();
-    expect(await trashIds(r.trashed.path)).toEqual([1]);
+    expect(await trashIds(r.trashed!.path)).toEqual([1]);
   });
 
   test("rows that match the condition but were written between the commits stay; so do extra copies of a trashed row", async () => {
@@ -270,7 +270,7 @@ describe("deleteWhere deletes exactly the rows it trashed (R41-01)", () => {
     const { w, state } = warehouse();
     await seed(w);
     const r = await deleteWhere(w, "orders", "id < 2", { now: new Date("2026-09-22T18:40:00Z"), expectRows: 2 });
-    expect(r.trashed.applied).toBeUndefined();
+    expect(r.trashed!.applied).toBeUndefined();
     expect(listTrash(state, "orders")[0]!.applied).toBeUndefined();
   });
 

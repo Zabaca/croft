@@ -46,7 +46,7 @@ croft's own records of each asset, column, input position, file and write, kept 
 The local `runs.sqlite` in the **State folder**: runs, steps, leases, schedule state and settings. In a file project it stays on its machine. In a **Lake** project the runs, their steps, pending confirmations, **Request budget** counts and the maintenance clock are also in the **Lake history**.
 
 **Lake history**:
-The records of a **Lake** project's runs in the lake itself, one per run, written as the run ends, so that any machine can list a run, read its error and the last lines of its log, confirm what another asked and count the requests another made. The rest of a log, schedules and the trash stay on their machine, and so does a confirmation whose command holds a secret: the lake is sent none. A run whose end the lake was not told (its **After command** had not ended, or its machine stopped holding the lake first) is listed as that, never as good.
+The records of a **Lake** project's runs in the lake itself, one per run, written as the run ends, so that any machine can list a run, read its error and the last lines of its log, confirm what another asked and count the requests another made. The rest of a log and schedules stay on their machine, and so does a confirmation whose command holds a secret: the lake is sent none. A run whose end the lake was not told (its **After command** had not ended, or its machine stopped holding the lake first) is listed as that, never as good.
 _Avoid_: Shared history, remote logs
 
 **Overdue**:
@@ -124,11 +124,11 @@ _Avoid_: Fixture run, dry run (`run --dry-run` is a plan)
 What `croft validate` knows of an ingest or transform never built from its `columns` alone, and of SQL that passes those on with a star or an unnest: the built table may have more columns, so a column missing from it is no error.
 
 **Trash**:
-Where anything croft replaces or deletes goes first: a standalone DuckDB file per **Version**, kept 30 days and each asset's 5 newest. `croft restore` brings one back ([ADR 0002](docs/adr/0002-nothing-croft-does-on-its-own-destroys-ingested-data.md)).
+What keeps anything croft replaces or deletes undoable (but for a `delete --no-undo`, agreed to as such), a **Version** kept 30 days, however few there are. In a file warehouse it is a standalone DuckDB file written first; in a **Lake** it is kept in the lake itself, by the change that replaces or deletes: a table it throws away is set aside under another name, and what it rewrites is copied first. `croft restore` brings one back ([ADR 0002](docs/adr/0002-nothing-croft-does-on-its-own-destroys-ingested-data.md)).
 _Avoid_: Recycle bin, archive, snapshot
 
 **Version** (of a table in the trash):
-One trashed copy: a whole table or the rows a `delete --where` removed.
+What one destructive change can be undone from: a whole table or the rows a `delete --where` removed.
 
 **Confirmation**:
 The one-use token a destructive command prints, with the impact it counted, when no person is at a terminal. Only `croft confirm <token>` carries it out, after recounting the impact; a changed impact is `CONFIRMATION_STALE`.

@@ -137,14 +137,10 @@
               "properties": {
                 "days": {
                   "type": "number"
-                },
-                "versions": {
-                  "type": "number"
                 }
               },
               "required": [
-                "days",
-                "versions"
+                "days"
               ],
               "additionalProperties": false
             },
@@ -349,6 +345,9 @@
           "type": "number"
         },
         "files": {
+          "type": "number"
+        },
+        "versions": {
           "type": "number"
         },
         "asOf": {

@@ -210,7 +210,7 @@ describe("croft backup of a lake", () => {
     const asked = await run(l, ["delete", "big"]);
     rmSync(join(data, file));
     const commands = [["query", "select sum(i) from big"], ["run", "big", "--foreground"], ["run", "big", "--rebuild", "--foreground"],
-      ["delete", "big", "--where", "i < 3"], ["confirm", asked.json.confirmation.token]];
+      ["delete", "big", "--where", "i < 3"]];
     for (const argv of commands) {
       const r = await run(l, argv);
       const p = r.json.problems.find((x: { severity: string }) => x.severity === "error");
@@ -218,6 +218,11 @@ describe("croft backup of a lake", () => {
       expect(p.message).toContain(file);
       expect(p.docs).toBe("croft docs LAKE_FILE_MISSING");
     }
+    // Dropping the whole table reads no file, so it goes (D222); the version it keeps holds the hole the table had.
+    expect((await run(l, ["confirm", asked.json.confirmation.token])).exit).toBe(0);
+    const back = await run(l, ["restore", "big"]);
+    const confirmed = back.exit === 5 ? await run(l, ["confirm", back.json.confirmation.token]) : back;
+    expect(confirmed.json.problems.find((x: { severity: string }) => x.severity === "error")?.code, confirmed.stdout.slice(0, 600)).toBe("LAKE_FILE_MISSING");
   }, 240_000);
 
   // A file that is there and not whole, and a store that says no, are not faults of the statement that met them either.

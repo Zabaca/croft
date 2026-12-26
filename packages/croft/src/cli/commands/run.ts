@@ -34,6 +34,7 @@ import type { ProjectEnv } from "../../project/env.ts";
 import { isRunId, RunsDb } from "../../history/runs-db.ts";
 import { discoverAssets } from "../../project/discover.ts";
 import type { Project } from "../../project/root.ts";
+import { retentionProblem } from "../../safety/trash.ts";
 import { CONFIRM_GRANT_ENV, Confirmations, grantDetached, redeemGrant } from "../../safety/confirm.ts";
 import { DEFAULT_FOLLOW_MS, followRun, parseWait, pickRunId, spawnDetachedRun } from "../../run/detach.ts";
 import { dryRun, formatDryRun, refuseToken } from "../../run/dry-run.ts";
@@ -301,7 +302,11 @@ export const run: CommandImpl<RunData | DryRunData> = {
         });
         if (res.kind === "not_started") throw croftFrom(res.problem);
         if (confirmToken !== undefined) settleConfirmation(ctx, confirmToken, res.summary);
-        return toResult(res.summary);
+        // What the trash is about to remove (D224): the run stored its result before it pruned or passed, so this is
+        // said here, from what it left on this machine.
+        const notice = retentionProblem(project.paths.stateDir, ctx.now(), project.timezone);
+        const said = res.summary.problems.some((p) => p.code === notice?.code);
+        return toResult(notice && !said ? { ...res.summary, problems: [...res.summary.problems, notice] } : res.summary);
       }
     }
 

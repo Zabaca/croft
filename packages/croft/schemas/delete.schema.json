@@ -103,6 +103,18 @@
                 }
               ]
             },
+            "keptNoCopy": {
+              "type": "object",
+              "properties": {
+                "versions": {
+                  "type": "number"
+                }
+              },
+              "required": [
+                "versions"
+              ],
+              "additionalProperties": false
+            },
             "runId": {
               "type": [
                 "null",
@@ -320,6 +332,9 @@
           "type": "number"
         },
         "files": {
+          "type": "number"
+        },
+        "versions": {
           "type": "number"
         },
         "asOf": {

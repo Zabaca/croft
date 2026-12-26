@@ -265,7 +265,7 @@
               "default": true
             },
             "everyHours": {
-              "description": "lake mode: how many hours after the last pass the next one is due (1 to 720); what a pass keeps is the trash's promise, 30 days or 5 versions per asset, and is not a setting",
+              "description": "lake mode: how many hours after the last pass the next one is due (1 to 720); what a pass keeps is the trash's promise, 30 days, and is not a setting",
               "type": "integer",
               "minimum": 1,
               "maximum": 720,

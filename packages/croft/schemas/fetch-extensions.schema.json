@@ -285,6 +285,9 @@
         "files": {
           "type": "number"
         },
+        "versions": {
+          "type": "number"
+        },
         "asOf": {
           "type": "string"
         },

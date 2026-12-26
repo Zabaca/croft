@@ -54,6 +54,7 @@ export function impactHash(impact: HashedImpact): string {
     downstream: [...impact.downstream].sort(),
     estimatedRequests: impact.estimatedRequests ?? null,
     ...(impact.files !== undefined ? { files: impact.files } : {}),
+    ...(impact.versions !== undefined ? { versions: impact.versions } : {}),
     ...(impact.asOf !== undefined ? { asOf: impact.asOf } : {}),
     ...(impact.generation !== undefined ? { generation: impact.generation } : {}),
   };

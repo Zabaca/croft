@@ -1,7 +1,7 @@
 # MAINTAIN_NEEDS_LAKE: croft maintain is for a project whose warehouse is a lake
 
 `croft maintain` runs the housekeeping of a lake: it flushes the rows DuckLake keeps inside its catalog into files,
-expires the snapshots outside the trash's promise (30 days or 5 versions per asset), merges small files, rewrites files
+expires the snapshots outside the trash's promise (30 days), merges small files, rewrites files
 that are mostly deleted rows, and deletes the files nothing refers to. This project names no `lake` in croft.json: its
 warehouse is one DuckDB file, which has none of that to do. Nothing was changed.
 
