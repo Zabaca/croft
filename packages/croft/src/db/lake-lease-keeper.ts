@@ -54,7 +54,8 @@ export type Command =
   | { cmd: "release"; clean: boolean }
   | { cmd: "others"; prefix: string }
   | { cmd: "dead" }
-  | { cmd: "buried" };
+  | { cmd: "buried" }
+  | { cmd: "grant" };
 
 export type Reply =
   | { ok: true; fence?: number; others?: number; clean?: boolean; dead?: DeadHolder[]; nowMs?: number }
@@ -180,8 +181,8 @@ class Keeper {
 
   /** Give the reader logins what they lack to read the lake: without it, pg_dump (croft backup) and a reader's own
    *  commands are refused the tables a writer makes, where no one set default privileges. croft sets none itself: they
-   *  would cover whatever else the writer's login ever makes there. So this runs as the lease is taken, at each renewal
-   *  and as it is given up, for DuckLake makes a table for each new table of the lake. One question when nothing is
+   *  would cover whatever else the writer's login ever makes there. So this runs as the lease is taken, at each renewal,
+   *  after a commit that made or altered a table and as it is given up, for DuckLake makes a table for each new table of the lake. One question when nothing is
    *  lacking. A login that is not there fails no command: who reads says it. */
   private async letRead(): Promise<void> {
     for (const reader of this.start.readers) {
@@ -321,6 +322,10 @@ class Keeper {
       if (!rows.length) return { ok: false, why: "lost", holder: await this.holder(command.name) };
       this.holdNow({ name: command.name, holder: command.holder, fence: command.fence }, sent);
       return { ok: true, fence: command.fence, nowMs: Number(rows[0]!.now) };
+    }
+    if (command.cmd === "grant") {
+      await this.letRead();
+      return { ok: true };
     }
     if (command.cmd === "others") {
       const [r] = await this.query(`SELECT count(*)::text AS n FROM ${LEASE_TABLE} WHERE name LIKE $1 AND expires_at > clock_timestamp()`, [`${command.prefix}%`]);

@@ -46,7 +46,7 @@ import { LAKE_ALIAS, modeSecrets, scrub, scrubThrown, catalogDenied, DENIED, den
 import { storeTlsError } from "./store-tls.ts";
 import { now as clockNow } from "../core/time.ts";
 import { checkFormat, ensureState, hasState } from "./state.ts";
-import { TxGuard } from "./tx-guard.ts";
+import { makesTable, TxGuard } from "./tx-guard.ts";
 import { type ColumnInfo, type RenderContext, type RenderMode, renderRows, resultColumns } from "./values.ts";
 
 export interface WaitPolicy {
@@ -176,6 +176,8 @@ export class LeaseSql implements Sql {
    *  included, aborts the transaction, and a COMMIT after it ends the transaction without writing anything and
    *  without an error [V]; write() refuses to commit then. */
   failed: Error | null = null;
+  /** A lake statement made or altered a table (tx-guard.ts makesTable). */
+  madeTable = false;
   /** A lake write whose body begins and commits its own transactions (`transaction: false`): what croft does as it begins one (forget the
    *  log numbers of an earlier one) and just before it commits (tag the commit, record the machine). */
   hooks: { begin?: () => Promise<void>; commit?: () => Promise<void> } | null = null;
@@ -243,6 +245,7 @@ export class LeaseSql implements Sql {
         throw (this.lake && lakeFileMissing(e)) || e;
       }
       this.guard?.record(type, sql);
+      if (this.lake && makesTable(type, sql)) this.madeTable = true;
       return out;
     } finally {
       stmt.destroySync();
@@ -830,6 +833,8 @@ export class DuckWarehouse implements Warehouse {
             await conn.run("COMMIT");
           }
           if (lease) lease.stamped = true;
+          // What this commit made is the reader's from now on, not from the next renewal (D221). One that made nothing asks nothing.
+          if (tx.madeTable) await lease?.letRead();
           await this.o.afterLakeCommit?.();
           return result as T;
         } catch (e) {
@@ -855,6 +860,7 @@ export class DuckWarehouse implements Warehouse {
             }
             if (landed) {
               if (lease) lease.stamped = true;
+              if (tx.madeTable) await lease?.letRead();
               if (!own) return maybe.find((m) => m.tag === landed)!.result as T;
               throw uncertain(`write "${label}" landed (its commit was found in the lake by its tag), but croft lost the answer and cannot report what it did`, { landed: true });
             }

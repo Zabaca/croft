@@ -131,7 +131,7 @@ export async function backupLake(project: Project, env: ProjectEnv, o: LakeBacku
   const secrets = readMode.kind === "lake" ? [readMode.lake.catalog.password, readMode.lake.data.keyId, readMode.lake.data.secretKey, ...(readMode.lake.data.sessionToken ? [readMode.lake.data.sessionToken] : [])] : [];
   let unmark: (() => void) | null = null;
   /** The same mark for maintenance on another machine (D215), in the catalog. */
-  let row: (() => Promise<void>) | null = null;
+  let row: Awaited<ReturnType<typeof holdBackupRow>> | null = null;
   try {
     mkdirSync(staging);
     const { openWarehouse } = await import("./warehouse.ts");
@@ -161,7 +161,7 @@ export async function backupLake(project: Project, env: ProjectEnv, o: LakeBacku
         const before = await namedFiles(sql);
         let catalogTool: string;
         if (readMode.kind === "lake") {
-          catalogTool = await pgDumpTo(pgDump!, readMode.lake.catalog, join(staging, CATALOG_DUMP), { processEnv, secrets, ...(o.signal ? { signal: o.signal } : {}) });
+          catalogTool = await pgDumpTo(pgDump!, readMode.lake.catalog, join(staging, CATALOG_DUMP), { processEnv, secrets, letRead: async () => row?.letRead(), ...(o.signal ? { signal: o.signal } : {}) });
         } else if (readMode.kind === "lake-local") {
           const { Database } = await import("bun:sqlite");
           const db = new Database(readMode.lake.catalog.path, { readonly: true });
@@ -251,7 +251,7 @@ export async function backupLake(project: Project, env: ProjectEnv, o: LakeBacku
     throw notWritten(parent, e);
   } finally {
     (unmark as (() => void) | null)?.();
-    await (row as (() => Promise<void>) | null)?.();
+    await (row as Awaited<ReturnType<typeof holdBackupRow>> | null)?.release();
   }
 }
 
@@ -393,7 +393,7 @@ function pgDumpMissing(): CroftError {
 /** Dump the catalog database to `to`, as the read-only login, in a child process with a fixed environment (the password is in it, never in
  *  an argument). Returns the tool's own version line. */
 export async function pgDumpTo(pgDump: string, catalog: { host: string; port: number; database: string; user: string; password: string; sslMode?: string; sslRootCert?: string }, to: string,
-  o: { processEnv: Record<string, string | undefined>; secrets: string[]; signal?: AbortSignal }): Promise<string> {
+  o: { processEnv: Record<string, string | undefined>; secrets: string[]; signal?: AbortSignal; letRead?: () => Promise<void> }): Promise<string> {
   const env: Record<string, string> = { PATH: "/usr/bin:/bin", LC_ALL: "C", PGPASSWORD: catalog.password };
   for (const k of ["PGSSLMODE", "PGSSLROOTCERT", "PGSSLCERT", "PGSSLKEY", "PGCONNECT_TIMEOUT"]) if (o.processEnv[k]) env[k] = o.processEnv[k]!;
   // The catalog's own TLS, as the attach has it (D159): the project's setting wins over the user's environment, so a dump is checked as the lake is.
@@ -404,24 +404,42 @@ export async function pgDumpTo(pgDump: string, catalog: { host: string; port: nu
   // -Fc: the custom format; -O: no owners; -x: no privileges (the restore's setup grants them again). Short flags, as pg_dump has them.
   const args = ["-Fc", "-O", "-x", "-h", catalog.host, "-p", String(catalog.port), "-U", catalog.user, "-d", catalog.database, "-f", to];
   const version = (await run(pgDump, ["-V"], { PATH: "/usr/bin:/bin", LC_ALL: "C" })).stdout.trim() || "pg_dump";
-  const r = await run(pgDump, args, env, o.signal);
+  let r = await run(pgDump, args, env, o.signal);
+  // A run beside the backup made a table between the grant and the dump (D221): given what it lacks, and dumped again.
+  for (let tries = 1; tries < DUMP_TRIES && r.code !== 0 && !o.signal?.aborted && lakeTableDenied(r.stderr); tries++) {
+    rmSync(to, { force: true });
+    await o.letRead?.();
+    r = await run(pgDump, args, env, o.signal);
+  }
   if (r.code !== 0) {
     if (o.signal?.aborted) throw aborted(o.signal, "dumping the lake's catalog");
     rmSync(to, { force: true });
     const text = scrub(r.stderr.trim(), o.secrets);
     const mismatch = /server version mismatch/i.test(text);
     const denied = DENIED.exec(text);
+    const table = lakeTableDenied(text);
+    const reader = `"${catalog.user.replaceAll('"', '""')}"`;
     throw new CroftError("LAKE_BACKUP_FAILED", {
       message: `pg_dump could not dump the lake's catalog: ${text.split("\n").slice(0, 3).join(" ").slice(0, 400)}`,
       hint: mismatch ? "this pg_dump is older than the catalog's Postgres: install the client tools of the server's version (or newer) and name it in CROFT_PG_DUMP"
         : TLS_REFUSED.test(text) ? `the catalog's certificate did not check out (or the catalog offers no TLS) with lake.catalog.sslMode "${catalog.sslMode ?? "prefer"}": check lake.catalog.sslMode and lake.catalog.sslRootCert (croft docs lake); trying again will not help`
         : denied && !deniedTheLake(text) ? `the catalog's database holds the ${denied[1]} ${denied[2]}, which is not the lake's, and pg_dump dumps the whole database: give the lake a database of its own (croft docs lake)`
-        : denied ? `the read-only login ${catalog.user} may not read the ${denied[1]} ${denied[2]}. croft gives it the catalog tables the writer's login owns, so this is likely another login's: ask whoever runs the Postgres to run, once, as its owner or a superuser: GRANT SELECT ON ALL TABLES IN SCHEMA public TO "${catalog.user.replaceAll('"', '""')}"; (croft docs lake)`
+        : table ? `the read-only login ${catalog.user} may not read the table ${table}, also after croft gave it the tables the writer's login owns: run croft backup again. If it is refused again, the table is likely another login's: ask its owner to run, once: GRANT SELECT ON public."${table}" TO ${reader}; (croft docs lake)`
+        : denied ? `the read-only login ${catalog.user} may not read the ${denied[1]} ${denied[2]}: ask whoever runs the Postgres to run, once: GRANT USAGE ON SCHEMA public TO ${reader}; (croft docs lake)`
           : "check that the catalog is reachable from this machine and that the read-only login works (croft doctor), then run croft backup again",
-      retryable: !mismatch && !TLS_REFUSED.test(text) && !denied, effect: "nothing was written: no partial backup is left",
+      retryable: !mismatch && !TLS_REFUSED.test(text) && (!denied || table !== null), effect: "nothing was written: no partial backup is left",
     });
   }
   return version;
+}
+
+/** How often pg_dump is run while it is refused a table of the lake's. */
+const DUMP_TRIES = 5;
+
+/** The table of the lake's that a refusal names, without its schema, or null. */
+function lakeTableDenied(text: string): string | null {
+  const [, kind, name] = DENIED.exec(text) ?? [];
+  return kind && name && kind.toLowerCase() !== "schema" && deniedTheLake(text) ? name.replace(/^public\./, "") : null;
 }
 
 function run(cmd: string, args: string[], env: Record<string, string>, signal?: AbortSignal): Promise<{ code: number | null; stdout: string; stderr: string }> {

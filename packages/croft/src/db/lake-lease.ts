@@ -386,6 +386,12 @@ class Held {
     return r.ok ? r.others ?? 0 : 0;
   }
 
+  async letRead(): Promise<void> {
+    if (this.signal.aborted || !this.spec.readers.length) return;
+    // Not through ask(): what fails here is asked again at the next renewal, and fails nothing.
+    await this.keeper.send({ cmd: "grant" });
+  }
+
   /** A commit of this command may still land: the next holder must put its number into the lake before it reads it. */
   unsettle(): void {
     this.unsettled = true;
@@ -436,6 +442,8 @@ export interface Lease {
   dead(): Promise<DeadHolder[]>;
   buried(): Promise<void>;
   backups(): Promise<number>;
+  /** Give the reader logins what they lack now, rather than at the next renewal (D221). Never fails. */
+  letRead(): Promise<void>;
   release(): Promise<void>;
 }
 
@@ -465,6 +473,7 @@ function use(h: Held): Lease {
     dead: () => h.dead(),
     buried: () => h.buried(),
     backups: () => h.backups(),
+    letRead: () => h.letRead(),
     async release() {
       if (released) return;
       released = true;
@@ -572,8 +581,9 @@ async function take(spec: LeaseSpec, o: HoldOptions): Promise<Held> {
   }
 }
 
-/** Mark that a backup of the lake is copying, for maintenance on any machine (db/lake-pass.ts). Returns what removes it. */
-export async function holdBackupRow(spec: LeaseSpec): Promise<() => Promise<void>> {
+/** Mark that a backup of the lake is copying, for maintenance on any machine (db/lake-pass.ts). `release` removes the mark;
+ *  `letRead` is Lease.letRead, on the row's own connection. */
+export async function holdBackupRow(spec: LeaseSpec): Promise<{ letRead(): Promise<void>; release(): Promise<void> }> {
   const keeper = new KeeperClient(spec, false);
   const id = randomUUID();
   const r = await keeper.send({ cmd: "take", name: `${BACKUP_PREFIX}${id}`, holder: id, what: "croft backup", host: hostname(), runId: null });
@@ -581,8 +591,13 @@ export async function holdBackupRow(spec: LeaseSpec): Promise<() => Promise<void
     keeper.close();
     throw r.why === "error" ? refused(spec, r) : new CroftError("INTERNAL_ERROR", { message: "a new backup row was held already", hint: "report this croft bug" });
   }
-  return async () => {
-    await keeper.send({ cmd: "release", clean: true }).catch(() => {});
-    keeper.close();
+  return {
+    letRead: async () => {
+      await keeper.send({ cmd: "grant" });
+    },
+    release: async () => {
+      await keeper.send({ cmd: "release", clean: true }).catch(() => {});
+      keeper.close();
+    },
   };
 }

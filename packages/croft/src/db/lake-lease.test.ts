@@ -6,13 +6,17 @@ import { cpSync, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } fr
 import { join } from "node:path";
 import { cleanupProjects, until } from "../run/testkit.ts";
 import { delayProxy } from "./delay-proxy-testkit.ts";
-import { codes, croft, killRunning, leaseRow as leaseRowOf, type Machine, machine as makeMachine, rows, run, signal, start, tree } from "./lease-machines-testkit.ts";
+import { codes, croft, frozenAt, killRunning, leaseRow as leaseRowOf, type Machine, machine as makeMachine, rows, run, signal, start, tree } from "./lease-machines-testkit.ts";
 import { paidApi } from "./lease-testkit.ts";
 import { lakeRigReady, type LakeRig, READER_LOGIN, rigConnection, type RigLake, startLakeRig, WRITER_LOGIN } from "./lake-testkit.ts";
+import { findPgDump } from "./lake-backup.ts";
+import { lakeConnection } from "./lake.ts";
 import { LEASE_TIMES } from "./lake-lease.ts";
 import { forgetLostLeases } from "./lease-lost.ts";
 import { closeAllWarehouses, type DuckWarehouse, openWarehouse } from "./warehouse.ts";
 import { testDir } from "../core/temp-testkit.ts";
+import { ProjectEnv } from "../project/env.ts";
+import { loadProject } from "../project/root.ts";
 
 const ready = lakeRigReady();
 if (!ready.ready) console.warn(`[lake-lease.test] SKIPPING the lease tests: ${ready.skipReason}`);
@@ -313,9 +317,10 @@ globalThis.Date = class extends Real { constructor(...a: any[]) { if (a.length) 
     expect((await run(a).done).code).toBe(0);
     const dump = await croft(a, "backup");
     expect(dump.code, dump.stdout).toBe(1);
-    expect(dump.json!.problems[0]).toMatchObject({ code: "LAKE_BACKUP_FAILED", retryable: false });
-    expect(dump.json!.problems[0].hint).toContain(`the read-only login ${READER_LOGIN.user} may not read the table ducklake_not_the_writers.`);
-    expect(dump.json!.problems[0].hint).toContain(`GRANT SELECT ON ALL TABLES IN SCHEMA public TO "${READER_LOGIN.user}";`);
+    expect(dump.json!.problems[0]).toMatchObject({ code: "LAKE_BACKUP_FAILED", retryable: true });
+    expect(dump.json!.problems[0].hint).toContain(`the read-only login ${READER_LOGIN.user} may not read the table ducklake_not_the_writers,`);
+    expect(dump.json!.problems[0].hint).toContain(`GRANT SELECT ON public."ducklake_not_the_writers" TO "${READER_LOGIN.user}";`);
+    expect(dump.json!.problems[0].hint).not.toContain("ALL TABLES");
     const config = JSON.parse(readFileSync(join(a.root, "croft.json"), "utf8"));
     config.lake.catalog.reader.user = "nobody_by_this_name";
     writeFileSync(join(a.root, "croft.json"), JSON.stringify(config));
@@ -344,12 +349,88 @@ globalThis.Date = class extends Real { constructor(...a: any[]) { if (a.length) 
     }
   }, 180_000);
 
+  maybe("a backup that meets a table made after its grant is given it and dumps again (D221)", async () => {
+    const lake = await rig.lake();
+    api.feed("spring", { total: 2 });
+    const a = machine(lake, "a", ["spring"]);
+    expect((await run(a).done).code).toBe(0);
+    // No default privileges: the reader reads only what croft gives it.
+    await rig.pg.sql(`ALTER DEFAULT PRIVILEGES FOR ROLE "${WRITER_LOGIN.user}" IN SCHEMA public REVOKE SELECT ON TABLES FROM "${READER_LOGIN.user}"`, lake.db);
+    // A pg_dump before which, the first time, a run makes a table of the lake.
+    const made = join(a.root, "made-late");
+    const wrapper = join(a.root, "pg_dump");
+    writeFileSync(wrapper, `#!${process.execPath}
+const { existsSync, writeFileSync } = require("node:fs");
+const args = process.argv.slice(2);
+if (args[0] !== "-V" && !existsSync(${JSON.stringify(made)})) {
+  writeFileSync(${JSON.stringify(made)}, "");
+  const sql = new Bun.SQL(${JSON.stringify(`postgres://${WRITER_LOGIN.user}:${encodeURIComponent(WRITER_LOGIN.password)}@127.0.0.1:${rig.pg.port}/${lake.db}`)});
+  await sql.unsafe("CREATE TABLE public.ducklake_made_late (x int)");
+  await sql.close();
+}
+const r = Bun.spawnSync([${JSON.stringify(findPgDump(process.env))}, ...args], { env: process.env, stdout: "inherit", stderr: "inherit" });
+process.exit(r.exitCode);
+`, { mode: 0o755 });
+    const dump = await croft({ ...a, env: { ...a.env, CROFT_PG_DUMP: wrapper } }, "backup");
+    expect(dump.code, dump.stdout).toBe(0);
+    expect(existsSync(made)).toBe(true);
+    expect(await unread(lake)).toBe("");
+  }, 180_000);
+
+  maybe("a commit that made a table gives it to the reader at once, and one that made none asks nothing (D221)", async () => {
+    const lake = await rig.lake();
+    api.feed("neap", { total: 2 });
+    const a = machine(lake, "a", ["neap"]);
+    expect((await run(a).done).code).toBe(0);
+    // Held by this process, with no renewal for as long as the test takes.
+    const project = loadProject({ root: a.root });
+    const warehouse = openWarehouse({
+      path: project.paths.database, mode: "read_write", timezone: project.timezone, root: a.root, stateDir: a.stateDir, isTTY: false, register: false,
+      lake: lakeConnection(project, ProjectEnv.load(a.root, a.env), { extensionDir: ready.dir })!,
+    });
+    const lease = await warehouse.holdLease({ what: "a test" });
+    try {
+      expect(lease).not.toBeNull();
+      await warehouse.write("rows", async (tx) => { await tx.exec("CREATE TEMP TABLE scratch (x INTEGER)"); });
+      await leftUnread(lake, "false");
+      await warehouse.write("rows", async (tx) => { await tx.exec("INSERT INTO neap SELECT * FROM neap LIMIT 0"); });
+      expect(await unread(lake)).toContain("ducklake_metadata");
+      await warehouse.write("a table", async (tx) => { await tx.exec("CREATE TABLE later (x INTEGER)"); });
+      expect(await unread(lake)).toBe("");
+      await leftUnread(lake, "false");
+      await warehouse.write("a column", async (tx) => { await tx.exec("ALTER TABLE later ADD COLUMN y INTEGER"); });
+      expect(await unread(lake)).toBe("");
+    } finally {
+      await lease?.release();
+      await warehouse.close();
+    }
+  }, 180_000);
+
+  maybe("a catalog gone silent after a delete has committed holds the command no longer than its read of the table", async () => {
+    const lake = await rig.lake();
+    api.feed("tide", { total: 4 });
+    const proxy = delayProxy(rig.pg.port);
+    const block = structuredClone(lake.block) as { catalog: { port: number } };
+    block.catalog.port = proxy.port;
+    try {
+      const a = machine({ ...lake, block } as RigLake, "a", ["tide"], { CROFT_TEST_CATALOG_READ_MS: "2000" });
+      expect((await run(a).done).code).toBe(0);
+      const asked = await croft(a, "delete", "tide", "--where", "id = 1");
+      expect(asked.code, asked.stdout).toBe(5);
+      const gone = await frozenAt(a, "committed", ["confirm", asked.json!.confirmation.token], async () => proxy.drop());
+      expect(gone.code, gone.stdout).toBe(0);
+      expect(gone.json!.data.result).toMatchObject({ status: "deleted", rows: 1 });
+    } finally {
+      proxy.stop();
+    }
+  }, 180_000);
+
   maybe("a catalog that refuses a login is said as that, with the login, the table and the fix, not as a lost connection", async () => {
     const lake = await rig.lake();
     api.feed("surge", { total: 2 });
     const a = machine(lake, "a", ["surge"]);
     expect((await run(a).done).code).toBe(0);
-    const refusal = (denied: string, login: string) => ({ code: "LAKE_ATTACH_FAILED", retryable: false, details: { refused: true, login, denied } });
+    const refusal = (denied: string, login: string) => ({ code: "LAKE_ATTACH_FAILED", retryable: true, details: { refused: true, login, denied } });
 
     // Refused while the lake is read (a table that is asked for after the attach), and at the attach.
     for (const [keeps, denied] of [["relname <> 'ducklake_table_stats'", "table ducklake_table_stats"], ["false", "table ducklake_metadata"]] as const) {
@@ -358,7 +439,10 @@ globalThis.Date = class extends Real { constructor(...a: any[]) { if (a.length) 
       expect(read.code, read.stdout).toBe(2);
       expect(read.json!.problems[0]).toMatchObject(refusal(denied, READER_LOGIN.user));
       expect(read.json!.problems[0].message).toContain(`refused the login ${READER_LOGIN.user} the ${denied}: permission denied`);
-      expect(read.json!.problems[0].hint).toContain(`GRANT SELECT ON ALL TABLES IN SCHEMA public TO "${READER_LOGIN.user}";`);
+      // A table a run has just made is the usual one: try again, and no grant that would open an app's tables.
+      expect(read.json!.problems[0].hint).toContain("up to 20 s: try again");
+      expect(read.json!.problems[0].hint).toContain(`GRANT SELECT ON public."${denied.split(" ")[1]}" TO "${READER_LOGIN.user}";`);
+      expect(read.json!.problems[0].hint).not.toContain("ALL TABLES");
       expect(codes(read)).not.toContain("LAKE_CONNECTION_LOST");
     }
     // The writing machine's next run gives it back.
@@ -373,7 +457,7 @@ globalThis.Date = class extends Real { constructor(...a: any[]) { if (a.length) 
     const wrote = await run(a).done;
     expect(wrote.code, wrote.stdout).not.toBe(0);
     const problem = wrote.json!.problems.find((p: { code: string }) => p.code === "LAKE_ATTACH_FAILED");
-    expect(problem, wrote.stdout).toMatchObject(refusal("schema public", WRITER_LOGIN.user));
+    expect(problem, wrote.stdout).toMatchObject({ ...refusal("schema public", WRITER_LOGIN.user), retryable: false });
     expect(problem!.hint).toContain(`GRANT CREATE ON SCHEMA public TO "${WRITER_LOGIN.user}";`);
     expect(codes(wrote)).not.toContain("LAKE_CONNECTION_LOST");
   }, 180_000);

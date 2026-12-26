@@ -37,6 +37,7 @@ import { refreshReadCopy } from "../../db/readcopy.ts";
 import { type DuckWarehouse, openWarehouse } from "../../db/warehouse.ts";
 import { type Lease, lakeWaitText } from "../../db/lake-lease.ts";
 import { baseFrom, type CatalogAsset, getCatalog, putCatalog, readCatalogEntry } from "../../history/catalog.ts";
+import { testPause } from "../../db/test-pause.ts";
 import { syncHistory } from "../../history/lake-history.ts";
 import { fillMirror } from "../../history/lake-mirror.ts";
 import { acquire, release } from "../../history/leases.ts";
@@ -339,15 +340,26 @@ export async function carryOut<T>(ctx: Ctx, s: Session, a: CarryOut<T>): Promise
 /** The asset's catalog mirror entry as the warehouse has it now (after a delete --where or a restore). `prev`
  *  supplies what only the definition knows (behavior words, the cursor field). The change has committed: a mirror
  *  that cannot be read now keeps its old entry until the asset's next run, rather than fail the command. */
-export async function refreshCatalog(s: Session, asset: string, runId: string, prev: CatalogAsset | null): Promise<void> {
+export async function refreshCatalog(s: Session, asset: string, runId: string, prev: CatalogAsset | null, env: Record<string, string | undefined>): Promise<void> {
+  // A lake is no longer held by here, and a catalog that has gone silent answers nothing ever: DuckDB asks a connection it kept
+  // `SELECT 1` with no limit of its own. So this read is ended as a stop ends one (db/warehouse.ts unlessUnanswered).
+  const late = new AbortController();
+  const ms = (env.CROFT_TEST_HARNESS === "1" ? Number(env.CROFT_TEST_CATALOG_READ_MS) : 0) || CATALOG_READ_MS;
+  await testPause("committed", s.warehouse);
+  const timer = setTimeout(() => late.abort(new CroftError("INTERRUPTED", { message: `the catalog entry of ${asset} was not read in time`, hint: "the next run of it reads it again" })), ms);
   try {
-    const entry = await s.warehouse.read((sql) => readCatalogEntry(sql, baseFrom(prev, asset, runId)), { purpose: `catalog of ${asset}` });
+    const entry = await s.warehouse.read((sql) => readCatalogEntry(sql, baseFrom(prev, asset, runId)), { purpose: `catalog of ${asset}`, signal: late.signal });
     if (entry) putCatalog(s.runs, entry, "run");
     else s.runs.catalogDelete(asset);
   } catch {
     // See above.
+  } finally {
+    clearTimeout(timer);
   }
 }
+
+/** How long a delete or a restore that has committed waits for the lake to tell it about the table. */
+const CATALOG_READ_MS = 60_000;
 
 /** The read copy (readCopy: true) after a write, as the runner refreshes it; never fails the command. */
 export async function afterWrite(project: Project): Promise<void> {
@@ -565,7 +577,7 @@ export const del: CommandImpl<DeleteData> = {
         if (prev || approved !== null) annotateVersion(r.trashed.path, { ...(prev ? { catalog: prev } : {}), ...(approved !== null ? { approvedCodeHash: approved } : {}) });
         s.runs.catalogDelete(asset);
       } else {
-        await refreshCatalog(s, asset, runId, prev);
+        await refreshCatalog(s, asset, runId, prev, ctx.processEnv);
       }
       problems.push(...r.problems);
       const readers = await rebuildOf(r.downstream);

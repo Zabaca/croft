@@ -14,12 +14,13 @@ Which kind it is shows in details and in `retryable`:
   writer key that may not list the lake's folder). Trying again will not change it. The
   secret is the user's to fix: ask for the right one. Never print a secret to look at it, and never write one into a
   file the project commits.
-- `details.denied` (`retryable: false`, with `details.refused`): the catalog let the login in and refused it
+- `details.denied` (with `details.refused`): the catalog let the login in and refused it
   something: `details.login`, and `details.denied` (`table ducklake_metadata`, `schema public`). It can come from a
   command that had already attached, at the read or the write that met it: a refused write committed nothing, and what
-  was written before it stands. The hint holds the statement for whoever runs the Postgres. Where the login is the
-  read-only one, run `croft run` on the machine that writes the lake first: croft newer than 0.7.0 gives it what it
-  lacks (`croft docs lake`).
+  was written before it stands. The hint holds the statement for whoever runs the Postgres. It is `retryable: true`
+  where the read-only login was refused one of the lake's tables: that is most often a table a run has just made, so
+  try again after 20 s. Still refused with no run going, run `croft run` on the machine that writes the lake: croft
+  newer than 0.7.0 gives the login what it lacks (`croft docs lake`). Every other refusal is `retryable: false`.
 - `details.tls: true` (`retryable: false`): the catalog's TLS check failed. Its certificate is not signed by a CA in
   the file `lake.catalog.sslRootCert` names (or this machine's CA bundle, else Bun's own roots), was not issued for
   the name in `lake.catalog.host`, or the catalog offers no TLS and `lake.catalog.sslMode` requires it; the message

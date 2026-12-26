@@ -450,16 +450,18 @@ export function catalogDenied(e: unknown, catalog: { host: string; port: number;
   const login = catalog.user;
   const role = `"${login.replaceAll('"', '""')}"`;
   const what = `${kind.toLowerCase()} ${name}`;
+  // A table of the lake's that the reader may not read is most often one that a run has only now made: the writer gives it (D221).
+  const soon = access === "read" && kind.toLowerCase() !== "schema" && deniedTheLake(text);
   const fix = kind.toLowerCase() === "schema" ? `GRANT ${access === "write" ? "CREATE" : "USAGE"} ON SCHEMA ${name} TO ${role};`
-    : access === "read" ? `GRANT SELECT ON ALL TABLES IN SCHEMA public TO ${role};` : null;
-  const hint = fix === null ? `the lake's writer login must own the catalog's tables: ask whoever runs the Postgres to see who owns ${name} (croft docs lake)`
-    : access === "write" ? `ask whoever runs the Postgres to run, once: ${fix} (croft docs lake)`
-    : `the machine that writes the lake gives the reader login what it lacks while it writes and as it ends (if a run is going there, try again after it; else croft run there, on a croft newer than 0.7.0). If it is still refused, ask whoever runs the Postgres to run, once: ${fix} (croft docs lake)`;
+    : soon ? `GRANT SELECT ON public."${name.replace(/^public\./, "")}" TO ${role};` : null;
+  const hint = soon ? `a table a run has just made, or first deleted from, can be refused to the reader for up to 20 s: try again. If it is refused with no run going, croft run on the machine that writes the lake (a croft newer than 0.7.0) gives it; if it still is, the table is likely another login's: ask its owner to run, once: ${fix} (croft docs lake)`
+    : fix === null ? `the lake's writer login must own the catalog's tables: ask whoever runs the Postgres to see who owns ${name} (croft docs lake)`
+    : `ask whoever runs the Postgres to run, once: ${fix} (croft docs lake)`;
   return new CroftError("LAKE_ATTACH_FAILED", {
     message: scrub(`the catalog ${catalog.host}:${catalog.port}/${catalog.database} refused the login ${login} the ${what}: permission denied`, secrets),
     hint,
-    retryable: false,
-    fix: { kind: "manual", description: fix ? `whoever runs the Postgres runs: ${fix}` : `give ${name} to the writer's login`, requiresHuman: true },
+    retryable: soon,
+    fix: { kind: "manual", description: soon ? `if trying again does not help, the table's owner runs: ${fix}` : fix ? `whoever runs the Postgres runs: ${fix}` : `give ${name} to the writer's login`, requiresHuman: true },
     details: { refused: true, login, denied: what },
   });
 }

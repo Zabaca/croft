@@ -121,6 +121,12 @@ for (const kind of ["local", "postgres"] as const) {
       }
     }, 60_000);
 
+    test("a query's own \"permission denied\" is its own error, not a refusal of the catalog", async () => {
+      const x = await serve.call(TOKEN, "SELECT error('permission denied for table orders_of_mine') AS n");
+      expect(JSON.stringify(x.json)).toContain("permission denied for table orders_of_mine");
+      expect(JSON.stringify(x.json)).not.toContain("LAKE_ATTACH_FAILED");
+    });
+
     test("a key is refused: it works in server mode only, and this engine says so", async () => {
       const key = serve.key("somebody");
       const x = await serve.call(key, "SELECT 1 AS n");
