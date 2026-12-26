@@ -494,6 +494,25 @@ describe("a warehouse that is a lake", () => {
     expect(await count(r)).toBe(4);
   }, 120_000);
 
+  maybe("a catalog that is gone as a write begins, before its body, is LAKE_CONNECTION_LOST and no bug of croft's", async () => {
+    const { w } = await fresh();
+    await w.write("make t", (tx) => tx.exec("CREATE TABLE t (a INTEGER)"), { runId: "r1" });
+    // Not awaited: restart() returns once Postgres is back, and the write is to meet it gone.
+    const back = rig.pg.restart(8000);
+    await until(() => rig.pg.sql("SELECT 1").then(() => false, () => true));
+    let ran = false;
+    const err = await w.write("insert", async (tx) => {
+      ran = true;
+      await tx.exec("INSERT INTO t VALUES (1)");
+    }, { runId: "r2" }).catch((e: unknown) => e);
+    expect(err).toBeInstanceOf(CroftError);
+    expect((err as CroftError).code).toBe("LAKE_CONNECTION_LOST");
+    expect(ran, "the body never began").toBe(false);
+    await back;
+    await w.write("insert", (tx) => tx.exec("INSERT INTO t VALUES (2)"), { runId: "r3" });
+    expect(await count(w)).toBe(1);
+  }, 120_000);
+
   maybe("an error never carries the password or a key: a wrong password, a store that refuses the key, a host nobody listens on", async () => {
     const bad = async (over: Parameters<LakeRig["lake"]>[0] & { stateDir?: string }) => {
       const lake = await rig.lake();

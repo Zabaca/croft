@@ -36,7 +36,7 @@ import { type LakeConnection, lakeOption, markBackupRunning } from "./lake.ts";
 import { holdBackupRow } from "./lake-lease.ts";
 import { METADATA_ALIAS } from "./lake-alias.ts";
 import { lakeExists } from "./lake-pass.ts";
-import { DENIED, type ModeSpec, scrub, TLS_REFUSED } from "./modes.ts";
+import { DENIED, deniedTheLake, type ModeSpec, scrub, TLS_REFUSED } from "./modes.ts";
 import { downloadObject, listObjects, objectSize, type S3Access, S3Failure } from "./s3-mirror.ts";
 import { CROFT_VERSION } from "./state.ts";
 import { testPause } from "./test-pause.ts";
@@ -415,6 +415,7 @@ export async function pgDumpTo(pgDump: string, catalog: { host: string; port: nu
       message: `pg_dump could not dump the lake's catalog: ${text.split("\n").slice(0, 3).join(" ").slice(0, 400)}`,
       hint: mismatch ? "this pg_dump is older than the catalog's Postgres: install the client tools of the server's version (or newer) and name it in CROFT_PG_DUMP"
         : TLS_REFUSED.test(text) ? `the catalog's certificate did not check out (or the catalog offers no TLS) with lake.catalog.sslMode "${catalog.sslMode ?? "prefer"}": check lake.catalog.sslMode and lake.catalog.sslRootCert (croft docs lake); trying again will not help`
+        : denied && !deniedTheLake(text) ? `the catalog's database holds the ${denied[1]} ${denied[2]}, which is not the lake's, and pg_dump dumps the whole database: give the lake a database of its own (croft docs lake)`
         : denied ? `the read-only login ${catalog.user} may not read the ${denied[1]} ${denied[2]}. croft gives it the catalog tables the writer's login owns, so this is likely another login's: ask whoever runs the Postgres to run, once, as its owner or a superuser: GRANT SELECT ON ALL TABLES IN SCHEMA public TO "${catalog.user.replaceAll('"', '""')}"; (croft docs lake)`
           : "check that the catalog is reachable from this machine and that the read-only login works (croft doctor), then run croft backup again",
       retryable: !mismatch && !TLS_REFUSED.test(text) && !denied, effect: "nothing was written: no partial backup is left",

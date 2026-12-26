@@ -135,6 +135,10 @@ describe("a shared lake", () => {
     // The reader cannot be the writer: not the same login, not the same secret.
     expect(messages({ lake: shared({ catalog: { reader: { user: "croft_writer", passwordSecret: "OTHER" } } }) })).toEqual([expect.stringContaining("reader with the writer's login could write")]);
     expect(messages({ lake: shared({ catalog: { reader: { user: "r", passwordSecret: "LAKE_WRITER_PASSWORD" } } }) })).toEqual([expect.stringContaining("names the same secret as the writer's")]);
+    // "public" is every login to Postgres, quoted or not: a grant to it would be a grant to all of them.
+    for (const role of ["reader", "writer"]) {
+      expect(messages({ lake: shared({ catalog: { [role]: { user: "public", passwordSecret: "OTHER" } } }) }), role).toEqual([expect.stringContaining(`"lake.catalog.${role}.user" is "public", which to Postgres means every login`)]);
+    }
     expect(messages({ lake: shared({ bucket: { reader: { keyIdSecret: "LAKE_WRITER_KEY_ID", secretKeySecret: "X" } } }) })).toEqual([expect.stringContaining("names a secret the writer's key uses")]);
   });
 

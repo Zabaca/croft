@@ -239,15 +239,21 @@ again). What is left is LAKE_CONNECTION_LOST or LAKE_COMMIT_UNCERTAIN.
 
 `croft query`, `status` and `serve` read the catalog's tables with the lake block's reader login, and `croft backup`
 dumps them with it. A command that writes the lake or backs it up gives that login what it lacks of this, with the
-writer's: SELECT on the lease's table and on the catalog tables the writer owns, and default privileges in `public` for
-what the writer makes from then on (every table it makes there, so keep the database croft's own). So a setup that
-granted SELECT by hand needs nothing more. croft 0.7.0 grants the lease's table only: with it, whoever runs the Postgres
-sets the default privileges (`ALTER DEFAULT PRIVILEGES FOR ROLE <writer> IN SCHEMA public GRANT SELECT ON TABLES TO
-<reader>`) and, for tables made before them, `GRANT SELECT ON ALL TABLES IN SCHEMA public TO <reader>`.
+writer's: SELECT on the lease's table and on DuckLake's tables that the writer owns. So a setup that granted SELECT by
+hand needs nothing more. DuckLake makes tables as a lake grows (a new table, a new column), so croft grants as it takes
+its hold on the lake, every 20 s while it holds it, and as it gives it up: during a run, a table the run has just made
+or changed can be refused to the reader for a moment; try again. croft sets no default privileges and grants no other
+table, so an app's tables in the same database stay closed to the reader (`croft backup` dumps the whole database,
+though, so give the lake one of its own).
+
+croft 0.7.0 grants the lease's table only: with it, whoever runs the Postgres sets the default privileges (`ALTER
+DEFAULT PRIVILEGES FOR ROLE <writer> IN SCHEMA public GRANT SELECT ON TABLES TO <reader>`) and, for tables made before
+them, `GRANT SELECT ON ALL TABLES IN SCHEMA public TO <reader>`. Default privileges cover everything the writer's login
+makes in `public` from then on, so set them only where that login makes nothing but the lake.
 
 croft does not give a table that another login owns, and no other login (an analyst's, below). A SELECT taken from the
 reader by hand comes back at the next write: to shut the reader out, remove its login or change its password. What the
-catalog refuses a login is LAKE_ATTACH_FAILED, naming the login and the table.
+catalog refuses a login of the lake's is LAKE_ATTACH_FAILED, naming the login and the table.
 
 ## Maintenance: croft keeps the lake short, and keeps the trash's promise
 
