@@ -51,7 +51,7 @@ croft restore orders             # bring back the newest version of orders
 croft restore orders --at <time> # or another one
 ```
 
-A restore puts the current table in the trash first, so a restore can itself be undone, and the transforms that read it rebuild. Versions are kept for 30 days, however few there are: the only copy of a table goes at 30 days too. What must be kept longer goes into a table of its own, or a [backup](#backups). croft 0.7.0 and older also kept each table's 5 newest versions, so the first time the 30 days would remove something, croft waits 7 days and says what goes, and from when, in `croft status`, `run`, `restore`, `maintain` and `doctor`.
+A restore puts the current table in the trash first, so a restore can itself be undone, and the transforms that read it rebuild. Versions are kept for 30 days, however few there are: the only copy of a table goes at 30 days too. What must be kept longer goes into a table of its own, or a [backup](#backups). croft 0.7.0 and older also kept each table's 5 newest versions, so the first time the 30 days would remove something, croft waits 7 days and says what goes, and from when, in `croft status`, `run`, `restore`, `maintain` and `doctor`. So on a new project too, the first clearing comes at about 37 days; after it each version goes at 30.
 
 A [lake](/docs/guides/lake/) keeps its trash in the lake itself, so what one machine deleted any machine restores. The destructive change writes the version in its own transaction: a table it throws away is set aside under another name, and rows it removes or rewrites are copied first. croft 0.7.0 and 0.6.0 go on using such a lake, but they neither list nor restore these versions, and their maintenance leaves them; upgrade every machine of a lake.
 

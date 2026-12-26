@@ -20,7 +20,8 @@ must be kept longer goes into a table of its own, or into a croft backup.
 
 croft 0.7.0 and older also kept each table's 5 newest versions whatever their age. So that nothing goes unsaid, the
 first time the 30 days would remove something, on a machine or in a lake, it is removed 7 days later instead, and
-croft status, run, restore, maintain and doctor say until then what goes and from when (TRASH_RETENTION_CHANGE).
+croft status, run, restore, maintain and doctor say until then what goes and from when (TRASH_RETENTION_CHANGE). That
+holds for a new project too: its first clearing comes at about 37 days, and after it each version goes at 30.
 
 ## Deleting
 
