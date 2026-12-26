@@ -9,7 +9,7 @@ import { DuckDBInstance } from "@duckdb/node-api";
 import { cli as spawnCli, cliEnv } from "../run/testkit.ts";
 import { extensionPath, hostPlatform } from "../db/extension-files.ts";
 import { METADATA_ALIAS } from "../db/lake-alias.ts";
-import { type LakeRig, lakeRigReady, sqliteLakeClock, startLakeRig, WRITER_KEY, WRITER_LOGIN } from "../db/lake-testkit.ts";
+import { type LakeRig, lakeRigReady, sqliteLakeClock, startLakeRig, READER_LOGIN, WRITER_KEY, WRITER_LOGIN } from "../db/lake-testkit.ts";
 import { deleteTable } from "./delete.ts";
 import { expiredRows } from "./lake-trash.ts";
 import type { LakeTrashRow } from "./lake-trash-mirror.ts";
@@ -164,6 +164,15 @@ describe("the trash of a lake", () => {
     await sqliteLakeClock(join(l.p.root, "lake", "catalog.sqlite")).setOption("expire_older_than", "2 days");
     await agreed(l, ["delete", "orders"]);
     expect(await count(l, "main._croft_trash__orders__1")).toBe(20);
+  }, 240_000);
+
+  maybe("a whole-table delete leaves a reader without default privileges able to be backed up (D221)", async () => {
+    const lake = await rig.lake();
+    await rig.pg.sql(`ALTER DEFAULT PRIVILEGES FOR ROLE "${WRITER_LOGIN.user}" IN SCHEMA public REVOKE SELECT ON TABLES FROM "${READER_LOGIN.user}"`, lake.db);
+    const l = await lakeProject("postgres", { extensionDir: ready.dir, rig, lake });
+    await agreed(l, ["delete", "orders"]);
+    const backup = await exec(l, ["backup"]);
+    expect(backup.exit, backup.stdout).toBe(0);
   }, 240_000);
 
   maybe("a version retention lets go takes its tables with it, at the next pass", async () => {
