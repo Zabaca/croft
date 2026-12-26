@@ -86,7 +86,7 @@ for (const kind of ["local", "postgres"] as const) {
       expect(again.json.data.steps.map((s: { rows: { added: number; updated: number } }) => [s.rows.added, s.rows.updated])).toEqual([[0, 0], [0, 0]]);
     }, 240_000);
 
-    test("b. a CSV file of the same is DECIMAL(38,0) too, and a fraction arriving in such a column is not rounded into it", async () => {
+    test("b. a CSV file of the same is DECIMAL(38,0) too, and a fraction arriving in such a column is not rounded into it [slow]", async () => {
       p.write("files/big.csv", `id,amount\n${Array.from({ length: 450 }, (_, i) => `${i + 1},${big(i + 1)}`).join("\n")}\n`);
       p.write("assets/big_csv.ts", `import { ingest } from "@zabaca/croft";\nexport default ingest({ description: "a csv of integers past 64 bits", file: "files/big.csv", key: "id" });\n`);
       const r = await run(p, ["run", "big_csv"]);
