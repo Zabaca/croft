@@ -31,7 +31,7 @@ What to do:
 - croft status shows what each asset holds. With details.written "no", run the command again. Otherwise look first.
   Running it again starts from what was committed where an asset has a saved position (incremental), merges by key,
   replaces its table, or is a SQL transform. An append with no saved position loads its rows again, so run it only if
-  its load is not there. A schedule runs it again by itself, and the alert says when.
+  its load is not there. A schedule runs it again by itself, and an alert of the failure says so.
   A delete, restore or other confirmed change shows its impact again: ask the user again, the tables may have changed.
 - If another machine holds the lake, wait for it to end, or stop it there.
 - A laptop that sleeps in the middle of long runs should not be the machine that writes: keep it awake, or run the

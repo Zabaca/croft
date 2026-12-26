@@ -600,7 +600,6 @@ describe("an unattended run that lost the lake and left no result", () => {
     expect(hook.hits[0]!.body).toContain("See it with: croft logs r_0924_0900_cd34");
   });
 
-  // Cron's next run is not croft's to know: it says that it comes, not when.
   test("an append with no saved position: it says first that the next run loads it again", async () => {
     const hook = mockHook([ok()]);
     project({ webhook: hook.url(), webhookFormat: "text" });
