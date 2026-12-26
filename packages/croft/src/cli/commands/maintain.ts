@@ -102,7 +102,7 @@ async function maintainCommand(ctx: Ctx): Promise<CommandResult<MaintainData>> {
 export const maintain: CommandImpl<MaintainData> = {
   async run(ctx): Promise<CommandResult<MaintainData>> {
     const result = await maintainCommand(ctx);
-    // What the pass just found, or found earlier, that goes once the wait is over (D223).
+    // What the pass just found, or found earlier, that goes once the wait is over (D224).
     const notice = ctx.project.config.lake ? retentionProblem(ctx.project.paths.stateDir, ctx.now(), ctx.project.timezone) : null;
     return notice ? { ...result, problems: [...result.problems, notice] } : result;
   },

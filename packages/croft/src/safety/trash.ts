@@ -42,7 +42,7 @@ export const TRASH_DIR = "trash";
 /** How long croft keeps what a change replaced or deleted (§6, D222): 30 days, however few versions there are. A lake's
  *  history goes by the same days (db/lake-maintenance.ts). */
 export const TRASH_RETENTION = { days: 30 } as const;
-/** The first time the 30 days would remove something, on a machine or in a lake, nothing is removed for this long (D223). */
+/** The first time the 30 days would remove something, on a machine or in a lake, nothing is removed for this long (D224). */
 export const RETENTION_WAIT_DAYS = 7;
 const DAY_MS = 86_400_000;
 

@@ -161,7 +161,7 @@ if (!LAKE) {
       // Nothing was expired by anything so far: every version still reads back.
       for (let k = 1; k <= 8; k++) expect(await ordersAt(so[k]!), `orders v${k} before the pass`).toBe(k);
       expect(await rowsdelAt(sRowsdel)).toBe(40);
-      // The first pass that would remove something by the 30 days removes nothing, and says from when it will (D223).
+      // The first pass that would remove something by the 30 days removes nothing, and says from when it will (D224).
       const first = golden("maintain", await p.croft(["maintain", "--json"], { env: { CROFT_NOW: iso(ago(8)) } }));
       expect(first.data.report.plan.expired).toBe(0);
       expect(first.data.report.waitingUntil).toBe(iso(ago(1)));

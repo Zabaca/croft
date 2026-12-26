@@ -115,7 +115,7 @@ describe("restoreVersion: a whole-table version", () => {
     const { w, state } = warehouse();
     await seed(w);
     const old = (await trashTable(w, "orders", "old", { now: new Date("2026-05-01T00:00:00Z") }))!;
-    // This machine's one wait (D223) is long over.
+    // This machine's one wait (D224) is long over.
     writeFileSync(join(state, "trash", "30-days.json"), JSON.stringify({ files: "2026-05-01T00:00:00.000Z" }));
     // Newer versions, older than 30 days by T2 as `old` is: the restore's own trash prunes them, and not `old`.
     for (const d of ["2026-06-01", "2026-06-02"]) {

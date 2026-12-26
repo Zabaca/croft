@@ -68,7 +68,7 @@ const waited = (l: LakeProject) => lake(l, (sql) => putLakeWait(sql, { from: "20
 /** Forty days pass, with newer writes than the trash's versions and a maintenance pass after them: only what is pinned stays. */
 async function aged(l: LakeProject, writes: (sql: Sql, n: number) => Promise<void>): Promise<void> {
   const clock = sqliteLakeClock(join(l.p.root, "lake", "catalog.sqlite"));
-  // The lake's one wait (D223) is long over.
+  // The lake's one wait (D224) is long over.
   await waited(l);
   for (let n = 0; n < 7; n++) await lake(l, (sql) => writes(sql, n));
   await clock.mark(new Date(Date.now() - 40 * DAY));
@@ -192,7 +192,7 @@ describe("the trash of a lake", () => {
     expect(await count(l, "_croft.trash")).toBe(0);
   }, 240_000);
 
-  maybe("the first pass that would remove something waits 7 days, and says what goes (D223)", async () => {
+  maybe("the first pass that would remove something waits 7 days, and says what goes (D224)", async () => {
     const l = await lakeProject("local", { extensionDir: ready.dir });
     await agreed(l, ["delete", "orders"]);
     const clock = sqliteLakeClock(join(l.p.root, "lake", "catalog.sqlite"));
