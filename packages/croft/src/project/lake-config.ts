@@ -195,6 +195,8 @@ function login(c: LakeChecks, parent: Record<string, unknown>, path: string, rol
   const user = raw.user;
   let okUser: string | undefined;
   if (user === undefined) c.add(joinPath(p, "user"), `"${joinPath(p, "user")}" is required: the Postgres login`, `add "user": "croft_${role}"`);
+  // Postgres reads "public", quoted or not, as every login: a grant to it would open the lake to all of them.
+  else if (user === "public") c.add(joinPath(p, "user"), `"${joinPath(p, "user")}" is "public", which to Postgres means every login and is no login of its own`, `make a login for the ${role}, e.g. "croft_${role}", and name it here (croft docs lake)`);
   else if (typeof user === "string" && LOGIN_NAME.test(user)) okUser = user;
   else c.add(joinPath(p, "user"), `"${joinPath(p, "user")}" must be a Postgres login name; found ${c.show(user)}`, `use letters, digits and underscores, e.g. "croft_${role}"`);
   const pw = secretName(c, raw, joinPath(p, "passwordSecret"), "passwordSecret");

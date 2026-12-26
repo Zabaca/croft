@@ -42,7 +42,7 @@ import {
   isCommitFailure, isConflict, isConnectionError, LAKE_RETRY, type LakeConnection, lakeBackoffMs, landedTag, LakeWriteLock, newCommitTag, TX_VARIABLE, WRITER_PREFIX, writerKey, writerRecord, type Crossing,
 } from "./lake.ts";
 import { lakeFileMissing } from "./lake-file-missing.ts";
-import { LAKE_ALIAS, modeSecrets, scrub, scrubThrown, catalogDenied, DENIED } from "./modes.ts";
+import { LAKE_ALIAS, modeSecrets, scrub, scrubThrown, catalogDenied, DENIED, deniedTheLake } from "./modes.ts";
 import { storeTlsError } from "./store-tls.ts";
 import { now as clockNow } from "../core/time.ts";
 import { checkFormat, ensureState, hasState } from "./state.ts";
@@ -621,11 +621,12 @@ export class DuckWarehouse implements Warehouse {
     this.formatChecked = false;
   }
 
-  /** A statement the catalog refused this process's login, said as that (catalogDenied), else the error as it is. */
+  /** A statement the catalog refused this process's login something of the lake's, said as that (catalogDenied), else
+   *  the error as it is: a query may be refused a table that is not croft's or DuckLake's, and no grant here mends it. */
   private refusal(e: unknown): unknown {
     const m = this.spec.mode;
     if (m?.kind !== "lake" || (e instanceof CroftError && e.code !== "QUERY_FAILED" && e.code !== "INTERNAL_ERROR")) return e;
-    return catalogDenied(e, m.lake.catalog, m.lake.access) ?? e;
+    return (deniedTheLake(e) ? catalogDenied(e, m.lake.catalog, m.lake.access) : null) ?? e;
   }
 
   /** The lake's error with its credentials taken out: the password, the key id and secret and the session token. */
@@ -648,8 +649,9 @@ export class DuckWarehouse implements Warehouse {
 
   /**
    * A lease on the lake: a connection (the first one attaches the lake, retried when the catalog was unreachable for a moment), working in
-   * the lake, and the body. A read whose catalog or store connection dropped is tried again; a write does its own retrying
-   * (lakeWrite), because it must check its commit first. Every error that leaves is scrubbed.
+   * the lake, and the body. A read whose catalog or store connection dropped is tried again, as is a write before its body
+   * begins; from there on a write does its own retrying (lakeWrite), because it must check its commit first. Every error
+   * that leaves is scrubbed.
    *
    * A read is one transaction from `USE lake` to the end of its body (D176). Every statement outside a transaction is a DuckLake
    * transaction of its own, and each of those costs the catalog's round trips (a snapshot lookup, and for each table the files, the stats and
@@ -698,6 +700,7 @@ export class DuckWarehouse implements Warehouse {
     };
     let used = false;
     for (let attempt = 0; ; attempt++) {
+      let entered = false;
       try {
         if (whole) await conn.run("BEGIN TRANSACTION");
         if (whole || !used) {
@@ -709,13 +712,17 @@ export class DuckWarehouse implements Warehouse {
           await checkFormat(this.sqlOver(conn, null));
           this.formatChecked = true;
         }
+        entered = true;
         const out = await body(conn);
         if (whole) await endRead();
         return out;
       } catch (e) {
         if (whole) await endRead();
-        if (kind === "read" && isConnectionError(e)) {
-          if (attempt < LAKE_RETRY.connection) {
+        // A write's body does its own retrying. What gets to the lake before it (`USE lake`, the format check) has written nothing and is
+        // tried again as a read is; what a body let through unnamed is a lost connection all the same, and no bug.
+        const named = e instanceof CroftError && e.code !== "QUERY_FAILED" && e.code !== "INTERNAL_ERROR";
+        if (isConnectionError(e) && (kind === "read" || !named)) {
+          if ((kind === "read" || !entered) && attempt < LAKE_RETRY.connection) {
             await sleep(lakeBackoffMs(attempt));
             continue;
           }

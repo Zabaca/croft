@@ -81,17 +81,11 @@ export const LEASE_UPGRADE = `ALTER TABLE ${LEASE_TABLE} ADD COLUMN IF NOT EXIST
 /** The database's time, asked along with what takes the lease, so that nothing asks the catalog for it on its own. */
 const NOW_MS = "(extract(epoch FROM clock_timestamp()) * 1000)::bigint::text AS now";
 
-/** What the reader login `$1` lacks of what reading the lake takes, of the things the writer may give: SELECT on the
- *  lease's table and on DuckLake's tables the writer owns, and default privileges for the tables it makes from now on
- *  (its own, in public or everywhere, to the login, to a role it takes its rights from or to everyone). */
-const WRITER_OID = "(SELECT oid FROM pg_roles WHERE rolname = current_user)";
-const READER_LACKS = `SELECT has_table_privilege($1, '${LEASE_TABLE}', 'SELECT')::text AS lease,
-  EXISTS (SELECT 1 FROM pg_default_acl d, aclexplode(d.defaclacl) a
-    WHERE d.defaclrole = ${WRITER_OID} AND d.defaclobjtype = 'r' AND d.defaclnamespace IN (0, 'public'::regnamespace)
-      AND a.privilege_type = 'SELECT' AND CASE WHEN a.grantee = 0 THEN true ELSE pg_has_role($1, a.grantee, 'USAGE') END)::text AS later,
-  (SELECT string_agg('public.' || quote_ident(relname), ', ') FROM pg_class
-    WHERE relnamespace = 'public'::regnamespace AND relkind = 'r' AND starts_with(relname, 'ducklake_')
-      AND relowner = ${WRITER_OID} AND NOT has_table_privilege($1, oid, 'SELECT')) AS unread`;
+/** The tables of what reading the lake takes that the reader login `$1` may not read, of those the writer gives: the
+ *  lease's, and DuckLake's that the writer owns. Never another table: the database may hold an app's too (D221). */
+const UNREAD = `SELECT string_agg(format('public.%I', relname), ', ') AS unread FROM pg_class
+  WHERE relnamespace = 'public'::regnamespace AND relkind = 'r' AND NOT has_table_privilege($1, oid, 'SELECT')
+    AND (relname = 'croft_lease' OR starts_with(relname, 'ducklake_') AND relowner = (SELECT oid FROM pg_roles WHERE rolname = current_user))`;
 
 const EXPIRES = (param: number) => `clock_timestamp() + $${param}::float8 * interval '1 millisecond'`;
 
@@ -181,19 +175,19 @@ class Keeper {
         if (!["23505", "42P07", "42710"].includes(sqlState(e))) throw e;
       }
     }
-    for (const reader of this.start.readers) await this.letRead(reader);
+    await this.letRead();
   }
 
-  /** Give a reader login what it lacks to read the lake: without it, pg_dump (croft backup) and the reader's own
-   *  commands are refused the tables a writer makes, where no one set default privileges. One question when nothing is
-   *  lacking. A login that is not there, or a table another login owns, fails no command: who reads says it. */
-  private async letRead(reader: string): Promise<void> {
-    const to = `"${reader.replaceAll('"', '""')}"`;
-    const [lacks] = await this.ifAllowed(READER_LACKS, [reader]);
-    if (!lacks) return;
-    if (lacks.lease !== "true") await this.ifAllowed(`GRANT SELECT ON ${LEASE_TABLE} TO ${to}`);
-    if (lacks.later !== "true") await this.ifAllowed(`ALTER DEFAULT PRIVILEGES IN SCHEMA public GRANT SELECT ON TABLES TO ${to}`);
-    if (lacks.unread) await this.ifAllowed(`GRANT SELECT ON ${lacks.unread} TO ${to}`);
+  /** Give the reader logins what they lack to read the lake: without it, pg_dump (croft backup) and a reader's own
+   *  commands are refused the tables a writer makes, where no one set default privileges. croft sets none itself: they
+   *  would cover whatever else the writer's login ever makes there. So this runs as the lease is taken, at each renewal
+   *  and as it is given up, for DuckLake makes a table for each new table of the lake. One question when nothing is
+   *  lacking. A login that is not there fails no command: who reads says it. */
+  private async letRead(): Promise<void> {
+    for (const reader of this.start.readers) {
+      const [lacks] = await this.ifAllowed(UNREAD, [reader]);
+      if (lacks?.unread) await this.ifAllowed(`GRANT SELECT ON ${lacks.unread} TO "${reader.replaceAll('"', '""')}"`);
+    }
   }
 
   /** A statement whose refusal by the server is no failure: it then has no rows. */
@@ -294,6 +288,8 @@ class Keeper {
       }
       this.say({ event: "beat" });
       this.schedule(renewMs);
+      // A backup's row writes nothing. What fails here is asked again at the next beat.
+      if (!mine.name.startsWith(BACKUP_PREFIX)) await this.letRead().catch(() => {});
     } catch {
       if (this.mine !== mine) return;
       // Given up before the row's time runs out, so that this croft stops before another may start.
@@ -363,6 +359,9 @@ class Keeper {
     // once and not clean, so the next holder puts its number into the lake before it reads it.
     await this.query(mine.name.startsWith(BACKUP_PREFIX) ? `DELETE FROM ${LEASE_TABLE} ${MINE}`
       : `UPDATE ${LEASE_TABLE} SET expires_at = ${command.clean ? "'-infinity'" : "clock_timestamp()"} ${MINE}`, key);
+    // What this command made is readable when it ends. Only once the row is given up: a silent catalog has thrown above,
+    // and no command waits for it twice.
+    if (!mine.name.startsWith(BACKUP_PREFIX)) await this.letRead().catch(() => {});
     return { ok: true };
   }
 }

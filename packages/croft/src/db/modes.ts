@@ -434,6 +434,13 @@ export const REFUSED = /password authentication failed|authentication failed|no 
  *  prepare COPY", "Failed to read inlined data"), and it is none: the same statement is refused again. */
 export const DENIED = /permission denied for (table|relation|schema|sequence|database) "?([\w$.]+)"?/i;
 
+/** Whether a refusal is of something the lake is made of: the schema `public`, the lease's table or a table of DuckLake's. */
+export function deniedTheLake(e: unknown): boolean {
+  const [, kind, name] = DENIED.exec(e instanceof Error ? e.message : String(e)) ?? [];
+  if (!kind || !name) return false;
+  return kind.toLowerCase() === "schema" ? name === "public" : /^(public\.)?(ducklake_\w+|croft_lease)$/.test(name);
+}
+
 /** That refusal as croft says it, or null for any other error. `catalog.user` is the login that asked, `access` which of the lake block's two. */
 export function catalogDenied(e: unknown, catalog: { host: string; port: number; database: string; user: string }, access: "write" | "read", secrets: readonly string[] = []): CroftError | null {
   const text = e instanceof Error ? e.message : String(e);
@@ -447,7 +454,7 @@ export function catalogDenied(e: unknown, catalog: { host: string; port: number;
     : access === "read" ? `GRANT SELECT ON ALL TABLES IN SCHEMA public TO ${role};` : null;
   const hint = fix === null ? `the lake's writer login must own the catalog's tables: ask whoever runs the Postgres to see who owns ${name} (croft docs lake)`
     : access === "write" ? `ask whoever runs the Postgres to run, once: ${fix} (croft docs lake)`
-    : `the machine that writes the lake gives the reader login what it lacks when it next writes (croft run there, on a croft newer than 0.7.0). If it is still refused, ask whoever runs the Postgres to run, once: ${fix} (croft docs lake)`;
+    : `the machine that writes the lake gives the reader login what it lacks while it writes and as it ends (if a run is going there, try again after it; else croft run there, on a croft newer than 0.7.0). If it is still refused, ask whoever runs the Postgres to run, once: ${fix} (croft docs lake)`;
   return new CroftError("LAKE_ATTACH_FAILED", {
     message: scrub(`the catalog ${catalog.host}:${catalog.port}/${catalog.database} refused the login ${login} the ${what}: permission denied`, secrets),
     hint,
