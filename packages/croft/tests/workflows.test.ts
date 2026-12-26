@@ -137,6 +137,7 @@ describe("which workflows can publish", () => {
     expect(quick.if).toBe("needs.changes.outputs.full != 'true'");
     expect(quick.run).toBe(`bun scripts/quick-set.ts \${{ matrix.shard }} ${n}`);
     expect(quick.env.CROFT_CHANGED_TESTS, "the changed files run whole").toBe("${{ needs.changes.outputs.changed }}");
+    expect(quick.env.CROFT_EVALS, "the evals' tests run where evals/ changed").toBe("${{ needs.changes.outputs.evals }}");
     expect(job.name).toContain(`\${{ matrix.shard }}/${n}`);
     expect(job["timeout-minutes"], "a quick shard that hangs or has grown is ended").toBe(`\${{ ${WHEN("full")} && 45 || 15 }}`);
   });
@@ -171,8 +172,8 @@ describe("which workflows can publish", () => {
   test("the log run is the whole suite with the bookkeeping as a log, in the full set (D132, D226)", () => {
     const { doc } = load("ci.yml");
     const log = doc.jobs["test-log"];
-    const steps: { run?: string }[] = log.steps.filter((st: any) => /--shard=/.test(st.run ?? ""));
-    expect(steps.map((st) => st.run)).toEqual(["bun test --timeout 60000 --shard=${{ matrix.shard }}/2"]);
+    const steps: { run?: string }[] = log.steps.filter((st: any) => /\bbun test\b/.test(st.run ?? ""));
+    expect(steps.map((st) => st.run)).toEqual(["files=$(bun scripts/shard-files.ts ${{ matrix.shard }} 2)\nbun test --timeout 60000 $files\n"]);
     expect(JSON.stringify(log)).toContain('"CROFT_BOOKKEEPING":"log"');
   });
 
@@ -186,14 +187,14 @@ describe("which workflows can publish", () => {
       expect(job.strategy["fail-fast"], `${name}: one shard failing must not hide the other's result`).toBe(false);
       expect(job.name, name).toContain(`\${{ matrix.shard }}/${shards.length}`);
       const steps: { name?: string; run?: string; if?: string }[] = job.steps;
-      // The run of the whole suite deals its files by the seconds each took (scripts/shard-files.ts and quick-set.ts, D196); the others are Bun's own `--shard`.
-      const dealt = name === "test";
+      // The runs of the whole suite deal their files by the seconds each took (scripts/shard-files.ts and quick-set.ts, D196); the journeys are Bun's own `--shard`.
+      const dealt = name === "test" || name === "test-log";
       const sharded = steps.filter((st) => (dealt ? /shard-files\.ts|quick-set\.ts/ : /--shard=/).test(st.run ?? ""));
       // One step runs the shard; the suite has two, one for the quick set and one for the full.
-      expect(sharded.length, `${name}: one step runs the shard`).toBe(dealt ? 2 : 1);
+      expect(sharded.length, `${name}: one step runs the shard`).toBe(name === "test" ? 2 : 1);
       for (const st of sharded) {
         expect(st.run, name).toContain(dealt ? `.ts \${{ matrix.shard }} ${shards.length}` : `--shard=\${{ matrix.shard }}/${shards.length}`);
-        if (!dealt) expect(st.run, name).toContain("--timeout 60000");
+        if (name !== "test") expect(st.run, name).toContain("--timeout 60000");
       }
       // What does not depend on the shard (the typecheck, the run against an older DuckDB) is done once, by shard 1.
       for (const st of steps.filter((x) => !sharded.includes(x) && /\bbun (test|run typecheck)\b/.test(x.run ?? ""))) expect(st.if, `${name}: ${st.name}`).toBe("matrix.shard == 1");
@@ -335,8 +336,9 @@ describe("which workflows can publish", () => {
         return Object.fromEntries(readFileSync(out, "utf8").trim().split("\n").map((l) => [l.slice(0, l.indexOf("=")), l.slice(l.indexOf("=") + 1).trim()]));
       };
       const plain = { "packages/croft/src/a.ts": "2" };
-      expect(outputs("pull_request", plain)).toEqual({ croft: "true", full: "false", platforms: "false", changed: "" });
-      expect(outputs("push", plain)).toEqual({ croft: "true", full: "false", platforms: "false", changed: "" });
+      expect(outputs("pull_request", plain)).toEqual({ croft: "true", full: "false", platforms: "false", evals: "false", changed: "" });
+      expect(outputs("push", plain)).toEqual({ croft: "true", full: "false", platforms: "false", evals: "false", changed: "" });
+      for (const event of ["pull_request", "push"]) expect(outputs(event, { "packages/croft/evals/tasks/shop.ts": "x" }), event).toMatchObject({ croft: "true", evals: "true" });
       expect(outputs("pull_request", { "docs/x.md": "x", "packages/site/p": "x" })).toMatchObject({ croft: "false", full: "false" });
       expect(outputs("pull_request", { "packages/croft/src/a.test.ts": "t", "packages/croft/tests/e2e/j.test.ts": "t" }).changed).toBe("src/a.test.ts tests/e2e/j.test.ts");
       expect(outputs("push", { "packages/croft/src/a.test.ts": "t" }).changed, "only a pull request runs its files whole").toBe("");
@@ -344,7 +346,7 @@ describe("which workflows can publish", () => {
       expect(outputs("pull_request", { "packages/croft/src/db/extension-pins.ts": "x" }).platforms).toBe("true");
       expect(outputs("pull_request", { "packages/croft/src/a.ts": "if (process.platform === 'linux') {}" }).platforms).toBe("true");
       expect(outputs("pull_request", { "packages/croft/src/a.test.ts": "process.platform" }).platforms, "a test that asks is no change to croft").toBe("false");
-      expect(outputs("schedule", {})).toMatchObject({ croft: "true", full: "true", platforms: "true" });
+      expect(outputs("schedule", {})).toMatchObject({ croft: "true", full: "true", platforms: "true", evals: "false" });
       expect(outputs("schedule", {}, "1"), "a full run has passed on this commit").toMatchObject({ croft: "false", full: "false" });
       expect(outputs("schedule", {}, "down"), "no answer is no reason to skip").toMatchObject({ croft: "true", full: "true" });
       expect(outputs("workflow_dispatch", {}, "1"), "a manual run is always the full set").toMatchObject({ croft: "true", full: "true", platforms: "true" });

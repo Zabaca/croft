@@ -1,5 +1,5 @@
 # Two sets of tests (DESIGN.md D226). The QUICK set runs on every pull request and every push to main: each test file once, without the
-# tests marked slow (scripts/quick-set.ts), one smoke on the other Bun, and the site. The FULL set is every test on every kind of lake, the
+# tests marked slow (scripts/quick-set.ts), one smoke on the other Bun, and the site; the agent evals' tests with it where evals/ changed. The FULL set is every test on every kind of lake, the
 # log run, both Buns, two machines and every platform's smoke: once a day when main has changed, by hand (`gh workflow run ci.yml --ref
 # main`), and before a release, since publish-npm.yml refuses a tag without a full green run on its commit (scripts/release-gate.ts).
 name: ci
@@ -31,7 +31,7 @@ concurrency:
 # Whether the run passed is one check, `all of CI`, the last job: merge on that one, by name.
 jobs:
   # What this run is: whether croft itself needs testing, whether it is the full set, whether the other platforms' smokes are worth running,
-  # and which test files a pull request changed. A push or pull request that touches only the website, the infrastructure (zbc), the
+  # whether the agent evals changed, and which test files a pull request changed. A push or pull request that touches only the website, the infrastructure (zbc), the
   # repository README or docs/ skips the suite and the smokes: croft's tests read none of those, and the site job runs for every change
   # anyway. So does the daily run when a full run has already passed on main's commit.
   # A job it skips shows its unexpanded name, because GitHub fills in a job's name from its matrix only when the job runs; a matrix
@@ -48,6 +48,7 @@ jobs:
       full: ${{ steps.diff.outputs.full }}
       platforms: ${{ steps.diff.outputs.platforms }}
       changed: ${{ steps.diff.outputs.changed }}
+      evals: ${{ steps.diff.outputs.evals }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -61,7 +62,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -eu
-          croft=true full=false platforms=false changed=""
+          croft=true full=false platforms=false evals=false changed=""
           if [ "$EVENT" = schedule ] || [ "$EVENT" = workflow_dispatch ]; then full=true platforms=true; fi
           if [ "$EVENT" = schedule ]; then
             # A daily or manual run that passed at this commit was full, or said that an earlier one was. No answer: run. An error's text is on
@@ -80,6 +81,8 @@ jobs:
             echo "outside the site and infra: ${rest:-nothing}"
             # What differs by platform: what is installed and started, the extension files, the smoke itself, and code that asks what it runs on.
             if echo "$files" | grep -qE '^(bun\.lock$|package\.json$|\.github/workflows/ci\.yml$|packages/croft/(package\.json$|bin/|src/db/extension|scripts/(smoke|fetch-extensions|check-mode-tools)\.ts$))'; then platforms=true; fi
+            # The agent evals' tests are of the eval harness and its tasks, not of croft: they run when those change.
+            if echo "$files" | grep -q '^packages/croft/evals/'; then evals=true; fi
             source=$(git diff --name-only --diff-filter=d "$base" "$GITHUB_SHA" -- packages/croft/src ':!*.test.ts')
             if [ -n "$source" ] && echo "$source" | xargs grep -qE 'process\.(platform|arch)'; then platforms=true; fi
             if [ "$EVENT" = pull_request ]; then changed=$(git diff --name-only --diff-filter=d "$base" "$GITHUB_SHA" -- 'packages/croft/*.test.ts' | sed 's|^packages/croft/||' | tr '\n' ' '); fi
@@ -87,8 +90,8 @@ jobs:
             # Nothing to compare with (a tag, a first push): every smoke.
             platforms=true
           fi
-          { echo "croft=$croft"; echo "full=$full"; echo "platforms=$platforms"; echo "changed=$changed"; } >> "$GITHUB_OUTPUT"
-          echo "croft=$croft full=$full platforms=$platforms changed=$changed"
+          { echo "croft=$croft"; echo "full=$full"; echo "platforms=$platforms"; echo "evals=$evals"; echo "changed=$changed"; } >> "$GITHUB_OUTPUT"
+          echo "croft=$croft full=$full platforms=$platforms evals=$evals changed=$changed"
 
   # The suite, on Linux x64 glibc and the Bun floor, split in shards so each runs about as long as the others (DESIGN.md §10 "Test
   # strategy", D196: the files are dealt by the seconds each took, not in turn), with the typecheck in shard 1: the quick set of it, or all of
@@ -174,6 +177,7 @@ jobs:
           CROFT_CI: "1"
           CROFT_EXTENSION_DIR: ${{ runner.temp }}/croft-extensions
           CROFT_CHANGED_TESTS: ${{ needs.changes.outputs.changed }}
+          CROFT_EVALS: ${{ needs.changes.outputs.evals }}
         run: bun scripts/quick-set.ts ${{ matrix.shard }} 7
       # A test's temp folder goes when its file has run (packages/croft/src/core/temp-testkit.ts). The runner's /tmp starts with none.
       - name: the tests left no temp folder
@@ -331,7 +335,9 @@ jobs:
           CROFT_CI: "1"
           CROFT_BOOKKEEPING: log
           CROFT_EXTENSION_DIR: ${{ runner.temp }}/croft-extensions
-        run: bun test --timeout 60000 --shard=${{ matrix.shard }}/2
+        run: |
+          files=$(bun scripts/shard-files.ts ${{ matrix.shard }} 2)
+          bun test --timeout 60000 $files
       # A test's temp folder goes when its file has run (packages/croft/src/core/temp-testkit.ts). The runner's /tmp starts with none.
       - name: the tests left no temp folder
         run: |

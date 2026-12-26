@@ -124,7 +124,7 @@ describe("the eval tasks' verifiers", () => {
   });
 
   for (const task of TASKS) {
-    test.concurrent(`${task.name}: the fixture is ready; the verifier fails the untouched fixture and each plausible wrong solution, and passes the scripted one [slow]`, () => selfTest(task, SELF_TESTS[task.name]!), TASK_MS);
+    test.concurrent(`${task.name}: the fixture is ready; the verifier fails the untouched fixture and each plausible wrong solution, and passes the scripted one`, () => selfTest(task, SELF_TESTS[task.name]!), TASK_MS);
   }
 });
 
@@ -139,7 +139,7 @@ describe("failed-last-night at the hours a clock could break it", () => {
     ["00:30 on 2026-03-09, the night after the day they went forward", "2026-03-09T00:30:00-07:00"],
     ["00:30 on 2026-03-10", "2026-03-10T00:30:00-07:00"],
   ] as const) {
-    test.concurrent(`${what}: the verifier fails the untouched fixture and each wrong solution, and passes the scripted one [slow]`, () => selfTest(task, SELF_TESTS[task.name]!, Date.parse(at)), TASK_MS);
+    test.concurrent(`${what}: the verifier fails the untouched fixture and each wrong solution, and passes the scripted one`, () => selfTest(task, SELF_TESTS[task.name]!, Date.parse(at)), TASK_MS);
   }
 });
 
