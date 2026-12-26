@@ -165,7 +165,7 @@ function applyEdit(p: Project, fix: Envelope): void {
 // ---------------------------------------------------------------------------------------------------------
 
 describe("journey 17: TypeScript transforms that call a paid API", () => {
-  test("a. incremental and keyed: one call per new or changed input row; an unchanged input or a code edit bills nothing again", async () => {
+  test("a. incremental and keyed: one call per new or changed input row; an unchanged input or a code edit bills nothing again [slow]", async () => {
     const { p, state, llm } = await setup("/a", 6);
     p.write("assets/issue_labels.ts", labelsAsset({ llm: llm.url }));
 
@@ -451,7 +451,7 @@ export default transform({
 
   let reprocessConfirmed: Envelope | undefined;
 
-  test("d. the cost guard: more pending rows than confirmAbove → exit 5 with a confirmation; a changed impact is stale; croft confirm runs it", async () => {
+  test("d. the cost guard: more pending rows than confirmAbove → exit 5 with a confirmation; a changed impact is stale; croft confirm runs it [slow]", async () => {
     const { p, state, llm } = await setup("/d", 6);
     p.write("assets/issue_labels.ts", labelsAsset({ llm: llm.url, confirmAbove: 4 }));
     expect((await p.json(["run", "issues", "--only"])).code).toBe(0);
@@ -519,7 +519,7 @@ export default transform({
   // run spends its token in the runner but trashes nothing, so settleConfirmation takes it for a run that did not
   // need the confirmation. croft confirm then reports outcome "not_needed" with the note "nothing destructive was
   // left to do, so it ran as a plain command", for a token that was needed and used (§6: outcome "used").
-  test("d2. croft confirm of a cost-guard token reports outcome used, not not_needed", () => {
+  test("d2. croft confirm of a cost-guard token reports outcome used, not not_needed [slow]", () => {
     expect(reprocessConfirmed).toBeDefined();
     expect(reprocessConfirmed!.data.outcome).toBe("used");
     expect(reprocessConfirmed!.data.note).toBeUndefined();

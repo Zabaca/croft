@@ -36,7 +36,7 @@ export default ingest({${extra}
 `;
 
 describe("journey 20: croft schedule", () => {
-  scheduleTest("held until run by hand, hourly ticks with the transform in the same run, edits, pause, catch-up, off", async () => {
+  scheduleTest("held until run by hand, hourly ticks with the transform in the same run, edits, pause, catch-up, off [slow]", async () => {
     const state = { items: [{ id: 1, name: "a" }, { id: 2, name: "b" }] };
     api.route("/items", () => json(state.items));
     const fetches = () => api.requests("/items").length;

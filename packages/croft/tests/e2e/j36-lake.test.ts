@@ -100,7 +100,7 @@ for (const kind of ["local", "postgres"] as const) {
       expect(total).toBe(120);
     }, 120_000);
 
-    test("c. delete, then restore, round-trips the table exactly from the trash (acceptance 9)", async () => {
+    test("c. delete, then restore, round-trips the table exactly from the trash (acceptance 9) [slow]", async () => {
       const before = (await run(p, ["query", "select * from example_sales order by order_id", "--limit", "1000"])).json.data.rows;
       await confirmed(p, ["delete", "example_sales"]);
       const gone = await run(p, ["query", "select count(*) from example_sales"]);
@@ -131,7 +131,7 @@ for (const kind of ["local", "postgres"] as const) {
       expect((await run(p, ["query", "select count(*)::INT as n from _croft.writes"])).json.data.rows).toEqual(before);
     }, 180_000);
 
-    test("f. a column of a type a lake cannot hold (ENUM, UNION, VARINT) is refused before anything is written, with the cast that fixes it (acceptance 8)", async () => {
+    test("f. a column of a type a lake cannot hold (ENUM, UNION, VARINT) is refused before anything is written, with the cast that fixes it (acceptance 8) [slow]", async () => {
       const writes = async () => (await run(p, ["query", "select count(*)::INT as n from _croft.writes"])).json.data.rows;
       const before = await writes();
       for (const [kind, expr] of [["ENUM", "CAST('a' AS ENUM('a', 'b'))"], ["UNION", "union_value(num := 1)"], ["VARINT", "CAST(5 AS VARINT)"]] as const) {
@@ -185,7 +185,7 @@ for (const kind of ["local", "postgres"] as const) {
 }
 
 maybe("journey 36 (equal): a file and a lake given the same fixtures hold the same tables, row counts and bookkeeping counts (acceptance 2)", () => {
-  test("the example, a SQL asset on it, a second run and a delete and restore", async () => {
+  test("the example, a SQL asset on it, a second run and a delete and restore [slow]", async () => {
     const { project: file } = await initProject("equal-file");
     const lake = await lakeProject("postgres");
     const counts = async (p: Project) => {

@@ -25,7 +25,7 @@ afterAll(async () => {
 });
 
 describe("croft maintain against a store that fails a delete", () => {
-  maybe("the failure is reported everywhere, loses nothing and leaks nothing; the next pass finishes the cleanup (acceptance 6)", async () => {
+  maybe("the failure is reported everywhere, loses nothing and leaks nothing; the next pass finishes the cleanup (acceptance 6) [slow]", async () => {
     const l = await lakeProject("postgres", { extensionDir: ready.dir, rig });
     const run = async (args: string[], env: Record<string, string> = {}) => {
       const r = await cli([...args, "--json"], { cwd: l.p.root, env: { ...l.env, CROFT_MAINTAIN_RETRY_MS: "1", ...env } });
@@ -79,7 +79,7 @@ describe("croft maintain against a store that fails a delete", () => {
     expect((doctor2.json.data.checks as { id: string; status: string }[]).find((c) => c.id === "lake.maintenance")!.status).toBe("ok");
   }, 300_000);
 
-  maybe("a pass that fails after a run never fails the run: the run's result is as if there had been no pass, and the failure is kept", async () => {
+  maybe("a pass that fails after a run never fails the run: the run's result is as if there had been no pass, and the failure is kept [slow]", async () => {
     const l = await lakeProject("postgres", { extensionDir: ready.dir, rig });
     const exec = async (args: string[], later = false) => {
       // A run reads the project's clock and the retry knob from the process, as the real CLI's child does.

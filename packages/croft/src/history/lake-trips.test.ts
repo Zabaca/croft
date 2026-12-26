@@ -44,7 +44,7 @@ describe("round trips to a lake's catalog", () => {
     return proxy.trips();
   };
 
-  maybe("a run with nothing new, a delete that asks, and an unattended run with an after command", async () => {
+  maybe("a run with nothing new, a delete that asks, and an unattended run with an after command [slow]", async () => {
     const lake = await rig.lake();
     api.feed("pages", { total: 4 });
     proxy = delayProxy(rig.pg.port);

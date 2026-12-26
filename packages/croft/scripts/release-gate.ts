@@ -1,13 +1,12 @@
-// publish-npm.yml: refuses a release unless ci.yml ran croft's whole suite and passed on main at the commit the tag names (DESIGN.md D196). A
-// release publishes what main already tested, so the release does not run the suite again. This asks GitHub for ci.yml's runs at that commit
+// publish-npm.yml: refuses a release unless ci.yml's FULL set ran and passed on main at the commit the tag names (DESIGN.md D196, D226). A
+// release publishes what the full set tested, so the release does not run the suite again. This asks GitHub for ci.yml's runs at that commit
 // (read-only: the job's own token with `actions: read`) and waits, within a limit, for one still running; no run, or only failed, cancelled or
 // partly skipped ones, stops the release.
 //
-// Which runs count: a push to main, or a manual run (workflow_dispatch) on main, at exactly that commit. A tag run (ci.yml does not run on
-// croft-v* tags), a pull request's run and the daily run do not. And a run counts only if every job of it succeeded: a push whose change
-// detector found only the site, docs or infrastructure skips every croft job and still ends `success`, so a docs-only commit on top of a croft
-// commit whose own run failed or was cancelled (main cancels a run a newer push supersedes) would otherwise release untested code. A manual
-// run always runs everything, which is the way to get a full run at such a commit.
+// Which runs count: the daily run (schedule) or a manual run (workflow_dispatch) on main, at exactly that commit. A push to main and a pull
+// request run the quick set, which leaves tests out, so they never count, whatever their jobs are called. And a run counts only if every job
+// of it succeeded and every job of the full set is there: the daily run skips every croft job when a full run has already passed on its
+// commit, and still ends `success`. A manual run always runs the full set, which is the way to get one: `gh workflow run ci.yml --ref main`.
 //
 //   bun scripts/release-gate.ts      reads GITHUB_REPOSITORY, GITHUB_SHA and GH_TOKEN; exits 0 to go on and 1 to stop
 export interface CiRun {
@@ -28,10 +27,10 @@ export interface Verdict {
   why: string;
 }
 
-/** How long a run may be missing before that is an answer: GitHub makes the run when the push lands, so a minute or two is slack. */
+/** How long a run may be missing before that is an answer: GitHub lists a run a little after it is asked for, so a minute or two is slack. */
 export const GRACE_SECONDS = 150;
-/** How long to wait for a run still going: main's push run takes about 40 minutes and may first wait for machines, and a tag is often
- *  pushed with its merge. */
+/** How long to wait for a run still going: the full set takes about 40 minutes and may first wait for machines, and a tag is often
+ *  pushed just after the run is asked for. */
 export const LIMIT_SECONDS = 90 * 60;
 /** One kind of croft job a full run has: the jobs of ci.yml that share a name shape, and how many of them there are. */
 export interface JobKind {
@@ -40,6 +39,8 @@ export interface JobKind {
   name: RegExp;
   count: number;
 }
+/** The events whose run of ci.yml is the full set (ci.yml, `changes`). No other run counts, whatever its jobs say. */
+export const FULL_EVENTS = ["schedule", "workflow_dispatch"];
 /** Every kind of croft job a full run has, with the jobs of each counted (tests/workflows.test.ts expands ci.yml's matrices and checks that its jobs are exactly these). A skipped matrix job keeps its unexpanded name, so it matches none of them, and a run missing a shard, a platform or a whole job is short of its count. */
 export const JOB_KINDS: JobKind[] = [
   { label: "the suite's shards", name: /^ubuntu-24\.04 · bun 1\.3\.14 · shard \d+\/7$/, count: 7 },
@@ -64,7 +65,9 @@ export function fullRun(jobs: CiJob[]): { ok: true } | { ok: false; why: string 
 
 /** What the runs of ci.yml say about `sha`. `jobs` holds the jobs of each completed successful run, by run id. `waited` is the seconds since the first look. */
 export function judge(runs: CiRun[], jobs: Record<number, CiJob[]>, sha: string, waited: number): Verdict {
-  const here = runs.filter((r) => (r.event === "push" || r.event === "workflow_dispatch") && r.head_branch === "main" && r.head_sha === sha);
+  const here = runs.filter((r) => FULL_EVENTS.includes(r.event) && r.head_branch === "main" && r.head_sha === sha);
+  const how = "`gh workflow run ci.yml --ref main`";
+  const again = `\`gh workflow run publish-npm.yml --ref ${process.env.GITHUB_REF_NAME ?? "croft-v<version>"}\``;
   const notFull: string[] = [];
   for (const r of here.filter((x) => x.status === "completed" && x.conclusion === "success")) {
     const full = fullRun(jobs[r.id] ?? []);
@@ -72,17 +75,17 @@ export function judge(runs: CiRun[], jobs: Record<number, CiJob[]>, sha: string,
     notFull.push(`${r.event} run ${r.html_url}: ${full.why}`);
   }
   const running = here.find((r) => r.status !== "completed");
-  if (running) return { state: "wait", why: `ci.yml is still running on main at ${sha} (${running.event}, ${running.status}): ${running.html_url}` };
+  if (running) return { state: "wait", why: `ci.yml's full set is still running on main at ${sha} (${running.event}, ${running.status}): ${running.html_url}` };
   if (here.length === 0) {
     return waited < GRACE_SECONDS
-      ? { state: "wait", why: `no ci.yml run on main at ${sha} yet` }
-      : { state: "fail", why: `no ci.yml run on a push to main at ${sha}: tag a commit that main's CI ran on (the tip of a push to main), or run \`gh workflow run ci.yml --ref main\` while main's tip is ${sha}` };
+      ? { state: "wait", why: `no full run of ci.yml on main at ${sha} yet` }
+      : { state: "fail", why: `no full run of ci.yml on main at ${sha} (a push runs the quick set, which does not count): while main's tip is ${sha}, run ${how}, wait for it or not, then re-run this workflow with ${again}` };
   }
   if (notFull.length > 0) {
-    return { state: "fail", why: `ci.yml ended success on main at ${sha} but did not run croft's whole suite (${notFull.join("; ")}). Get a full run at this commit: while main's tip is ${sha}, run \`gh workflow run ci.yml --ref main\` (a manual run always runs everything), wait for it, then re-run this workflow with \`gh workflow run publish-npm.yml --ref ${process.env.GITHUB_REF_NAME ?? "croft-v<version>"}\`` };
+    return { state: "fail", why: `ci.yml ended success on main at ${sha} but did not run croft's whole suite (${notFull.join("; ")}). Get a full run at this commit: while main's tip is ${sha}, run ${how} (a manual run is always the full set), then re-run this workflow with ${again}` };
   }
   const ended = here.map((r) => `${r.event} ${r.conclusion} ${r.html_url}`).join(", ");
-  return { state: "fail", why: `ci.yml did not pass on main at ${sha} (${ended}); fix it or re-run it on main, then re-run this workflow from the tag's ref` };
+  return { state: "fail", why: `ci.yml's full set did not pass on main at ${sha} (${ended}); fix it or re-run it on main, then re-run this workflow from the tag's ref` };
 }
 
 const API = "https://api.github.com";
@@ -93,13 +96,13 @@ async function get<T>(path: string, token: string): Promise<T | "retry"> {
   return (await res.json()) as T;
 }
 
-/** Every run of ci.yml on main at `sha` (push and manual runs, and the daily run, which `judge` leaves out), and the jobs of the successful ones. */
+/** Every run of ci.yml on main at `sha` (push runs too, which `judge` leaves out), and the jobs of the successful full ones. */
 async function look(repo: string, sha: string, token: string): Promise<{ runs: CiRun[]; jobs: Record<number, CiJob[]> } | "retry"> {
   const listed = await get<{ workflow_runs: CiRun[] }>(`/repos/${repo}/actions/workflows/ci.yml/runs?head_sha=${sha}&branch=main&per_page=50`, token);
   if (listed === "retry") return "retry";
   const jobs: Record<number, CiJob[]> = {};
   for (const r of listed.workflow_runs) {
-    if (!((r.event === "push" || r.event === "workflow_dispatch") && r.status === "completed" && r.conclusion === "success")) continue;
+    if (!(FULL_EVENTS.includes(r.event) && r.status === "completed" && r.conclusion === "success")) continue;
     const got = await get<{ jobs: CiJob[] }>(`/repos/${repo}/actions/runs/${r.id}/jobs?per_page=100`, token);
     if (got === "retry") return "retry";
     jobs[r.id] = got.jobs;

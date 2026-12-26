@@ -115,7 +115,7 @@ for (const dotenv of [false, true]) {
     }, 30_000);
 
     // The alert's address never answers: what croft does here is all it can do in a service manager's stop grace.
-    test("while it alerts, to an endpoint that never answers: the post goes once, and the run keeps its exit code", async () => {
+    test("while it alerts, to an endpoint that never answers: the post goes once, and the run keeps its exit code [slow]", async () => {
       world.down = 400;
       world.holdHook = true;
       const run = start(project(dotenv));
@@ -129,7 +129,7 @@ for (const dotenv of [false, true]) {
   });
 }
 
-test("a run that never started, stopped while it alerts: the alert is not cut off", async () => {
+test("a run that never started, stopped while it alerts: the alert is not cut off [slow]", async () => {
   world.holdHook = true;
   const run = start(project(true, { concurency: 2 }));
   await until(() => posts.length > 0);

@@ -91,7 +91,7 @@ test("croft query refuses every statement", async () => {
   }
 }, 180_000);
 
-test("an SQL asset: validate refuses it, and run builds nothing", async () => {
+test("an SQL asset: validate refuses it, and run builds nothing [slow]", async () => {
   const t = targets();
   for (const sql of battery((n) => t[n]!)) {
     const before = fingerprint();
@@ -105,7 +105,7 @@ test("an SQL asset: validate refuses it, and run builds nothing", async () => {
   }
 }, 180_000);
 
-test("a -- check: rule and a TS check refuse it", async () => {
+test("a -- check: rule and a TS check refuse it [slow]", async () => {
   const t = targets();
   for (const sql of battery((n) => t[n]!)) {
     const before = fingerprint();
@@ -134,7 +134,7 @@ test("croft delete --where refuses it", async () => {
   }
 }, 180_000);
 
-test("ctx.query in a TS transform refuses it", async () => {
+test("ctx.query in a TS transform refuses it [slow]", async () => {
   const t = targets();
   for (const sql of battery((n) => t[n]!)) {
     const before = fingerprint();
@@ -193,4 +193,4 @@ async function serveRefuses(serverMode: boolean): Promise<void> {
 }
 
 test("croft serve refuses it over HTTP, with the app token", () => serveRefuses(false), 180_000);
-(ext.ready ? test : test.skip)("croft serve in server mode refuses it over HTTP, with the app token and with a key", () => serveRefuses(true), 180_000);
+(ext.ready ? test : test.skip)("croft serve in server mode refuses it over HTTP, with the app token and with a key [slow]", () => serveRefuses(true), 180_000);

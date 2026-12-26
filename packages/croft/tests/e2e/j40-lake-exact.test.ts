@@ -63,7 +63,7 @@ for (const kind of ["local", "postgres"] as const) {
     const amounts = async (table: string): Promise<string[]> =>
       (await run(p, ["query", `select amount::VARCHAR as a from ${table} order by id`, "--limit", "1000"])).json.data.rows.map((r: { a: string }) => r.a);
 
-    test("a. integers past 64 bits are DECIMAL(38,0) in a lake, with every digit, before and after the maintenance pass", async () => {
+    test("a. integers past 64 bits are DECIMAL(38,0) in a lake, with every digit, before and after the maintenance pass [slow]", async () => {
       for (const asset of ["many", "few"]) {
         const r = await run(p, ["run", asset]);
         expect(r.code, show(r)).toBe(0);
@@ -101,7 +101,7 @@ for (const kind of ["local", "postgres"] as const) {
       expect((await amounts("few")).slice(1)).toEqual(Array.from({ length: 4 }, (_, i) => big(i + 2)));
     }, 240_000);
 
-    test("c. a SQL transform with a column a lake would store inexactly is refused before anything is written, with the cast, and the fix runs", async () => {
+    test("c. a SQL transform with a column a lake would store inexactly is refused before anything is written, with the cast, and the fix runs [slow]", async () => {
       const writes = async () => (await run(p, ["query", "select count(*)::INT as n from _croft.writes"])).json.data.rows;
       const before = await writes();
       const cases: [string, string, string][] = [
@@ -128,7 +128,7 @@ for (const kind of ["local", "postgres"] as const) {
       expect((await run(p, ["query", "select v::VARCHAR as v from odd order by id"])).json.data.rows.map((r: { v: string }) => r.v)).toEqual(["0", big(1), big(2)]);
     }, 300_000);
 
-    test("c2. a HUGEINT result of a SQL transform (sum of integers) is stored as DECIMAL(38,0) with every digit, also after the maintenance pass", async () => {
+    test("c2. a HUGEINT result of a SQL transform (sum of integers) is stored as DECIMAL(38,0) with every digit, also after the maintenance pass [slow]", async () => {
       p.write("assets/sums.sql", `-- description: sums that are HUGEINT in DuckDB
 -- key: id
 SELECT range AS id, sum(range::BIGINT * 9000000000000000) OVER () AS total, (range::HUGEINT * 123456789012345678901) AS wide FROM range(450)`);
@@ -194,7 +194,7 @@ export default ingest({
       expect(await read()).toEqual(got);
     }, 240_000);
 
-    test("f. a BIGINT column that later receives integers past 64 bits is rewritten as DECIMAL(38,0), every stored value kept", async () => {
+    test("f. a BIGINT column that later receives integers past 64 bits is rewritten as DECIMAL(38,0), every stored value kept [slow]", async () => {
       state = { ...state, few: `{"rows":[{"id":1,"amount":7},{"id":2,"amount":9007199254740993}]}` };
       p.write("assets/grow.ts", bigAsset("/few"));
       expect((await run(p, ["run", "grow"])).code).toBe(0);

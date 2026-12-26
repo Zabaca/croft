@@ -47,7 +47,7 @@ function ageAll(dir: string, into: string[] = []): string[] {
 }
 
 describe("croft maintain --orphans on a folder of more than 1,000 objects", () => {
-  maybe("lists and deletes every stray file of the lake's folder and nothing outside it", async () => {
+  maybe("lists and deletes every stray file of the lake's folder and nothing outside it [slow]", async () => {
     const l = await lakeProject("postgres", { extensionDir: ready.dir, rig });
     const other = await lakeProject("postgres", { extensionDir: ready.dir, rig });
     const bucketDir = dirname(l.shared!.files);

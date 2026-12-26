@@ -88,7 +88,9 @@ function refused(r: CliResult): void {
 
 const STEPS = ["taken", "trash", "trashed"] as const;
 
-describe("frozen at each step while another machine loads, then woken", () => {
+// The sweep is slow (tests/quick-set.test.ts says what that means): one case of it, a run frozen at its commit, is in every
+// pull request's run; the rest runs in the full set.
+describe("frozen at each step while another machine loads, then woken [slow]", () => {
   describe("croft delete", () => {
     for (const point of [...STEPS, "commit:delete entries"]) {
       maybe(point, async () => {
@@ -140,7 +142,7 @@ describe("frozen at each step while another machine loads, then woken", () => {
   describe("croft run", () => {
     // While it reads, and at its write: exit 4 both ways, never "interrupted".
     for (const point of ["taken", "commit:ingest readings"]) {
-      maybe(point, async () => {
+      maybe(point === "taken" ? point : `${point} [kept]`, async () => {
         const { a, b } = await pair("readings");
         api.feed("readings", { total: 6 });
         const r = await frozenAt(a, point, ["run", "--foreground"], loads(b, "readings", 9));

@@ -101,7 +101,7 @@ for (const kind of ["local", "postgres"] as const) {
   maybe(`journey 37 (${kind} lake): faults of a run, a delete and a rebuild`, () => {
     endsItsGroup();
     for (const [fault, after] of [["after_stage", false], ["before_commit", false], ["after_commit_before_sqlite", true]] as const) {
-      test.concurrent(`a. kill -9 at ${fault}: the lake is as it was before the step${after ? " ended" : ""} or as it is after it, and the next run converges`, async () => {
+      test.concurrent(`a. kill -9 at ${fault}: the lake is as it was before the step${after ? " ended" : ""} or as it is after it, and the next run converges ${kind === "local" && fault !== "after_stage" ? "[kept]" : "[slow]"}`, async () => {
         const { p, state } = await shop(kind, [1, 2, 3].map(order));
         state.orders.push(order(4), order(5));
         // Long enough that a slow runner does not hand back the run still going (exit 6) before it has been killed.
@@ -123,7 +123,7 @@ for (const kind of ["local", "postgres"] as const) {
       }, 300_000);
     }
 
-    test.concurrent("b. kill -9 between the trash and the drop of a delete, and of a restore: the table is whole, and a second try finishes", async () => {
+    test.concurrent("b. kill -9 between the trash and the drop of a delete, and of a restore: the table is whole, and a second try finishes [slow]", async () => {
       const { p } = await shop(kind, [1, 2, 3, 4].map(order));
       const asked = await run(p, ["delete", "orders"]);
       expect(asked.code, show(asked)).toBe(5);
@@ -146,7 +146,7 @@ for (const kind of ["local", "postgres"] as const) {
       expect(await versions(p)).toBe(1); // the one delete that happened
     }, 300_000);
 
-    test.concurrent("e. kill -9 between the trash and the reset of a rebuild: the table is whole, and a new confirmation finishes it", async () => {
+    test.concurrent("e. kill -9 between the trash and the reset of a rebuild: the table is whole, and a new confirmation finishes it [slow]", async () => {
       const { p, state } = await shop(kind, [1, 2, 3].map(order));
       p.remove("assets/totals.sql");
       state.orders.push(order(4));
@@ -167,7 +167,7 @@ for (const kind of ["local", "postgres"] as const) {
   maybe(`journey 37 (${kind} lake): faults of a rename`, () => {
     endsItsGroup();
     for (const point of ["rename_before_commit", "rename_after_commit", "rename_after_state", "rename_after_earlier", "rename_after_trash"]) {
-      test.concurrent(`f. kill -9 at ${point} of a rename: nothing is lost, and the same rename finishes it`, async () => {
+      test.concurrent(`f. kill -9 at ${point} of a rename: nothing is lost, and the same rename finishes it [slow]`, async () => {
         const { p } = await shop(kind, [1, 2, 3].map(order));
         p.remove("assets/totals.sql");
         const killed = await p.croft(["rename", "orders", "sales", "--json"], { env: { ...EXT, CROFT_FAULT: point } });
@@ -189,7 +189,7 @@ for (const kind of ["local", "postgres"] as const) {
 }
 
 maybe("journey 37 (postgres lake): the catalog restarts mid-command", () => {
-  test("c. a run that waits on a slow API while Postgres restarts, and its connections are ended, completes with one write", async () => {
+  test("c. a run that waits on a slow API while Postgres restarts, and its connections are ended, completes with one write [slow]", async () => {
     const { p, state, path } = await shop("postgres", [1, 2, 3].map(order));
     state.orders.push(order(4), order(5), order(6));
     // Longer than the restart takes on a busy machine: Postgres is back before the answer is.
@@ -246,7 +246,7 @@ maybe("journey 37 (postgres lake): credentials never leave", () => {
     for (const s of [...RIG_SECRETS, ...extra]) expect(text, `a secret in output: ${s.slice(0, 6)}...`).not.toContain(s);
   };
 
-  test("d. a wrong password: attach fails with a code and a fix, and nothing printed or recorded has the password", async () => {
+  test("d. a wrong password: attach fails with a code and a fix, and nothing printed or recorded has the password [slow]", async () => {
     const wrong = "test-wrong-password";
     const lake = await rig!.lake({ writerPassword: wrong });
     const { project: p } = await initProject();
@@ -260,7 +260,7 @@ maybe("journey 37 (postgres lake): credentials never leave", () => {
     assertClean(JSON.stringify(r.json), [wrong]);
   }, 180_000);
 
-  test("d. a bucket key the store refuses (it echoes the key id in its 403): the first write big enough to make a file fails clean", async () => {
+  test("d. a bucket key the store refuses (it echoes the key id in its 403): the first write big enough to make a file fails clean [slow]", async () => {
     const unknown = "UNKNOWNKEYID0123456";
     const lake = await rig!.lake({ writerKeyId: unknown });
     const { project: p } = await initProject();

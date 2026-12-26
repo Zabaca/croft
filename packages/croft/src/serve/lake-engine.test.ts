@@ -45,7 +45,7 @@ for (const kind of ["local", "postgres"] as const) {
       serve = await rigs.rig({ ...l.p, database: l.project.paths.database } as never, engine, { sharedTables: [] });
     }, 120_000);
 
-    test("answers a hundred queries from the last snapshot while a write step is held open for ten seconds: no step-aside, no 503", async () => {
+    test("answers a hundred queries from the last snapshot while a write step is held open for ten seconds: no step-aside, no 503 [slow]", async () => {
       const lake = lakeConnection(l.project, ProjectEnv.load(l.p.root, l.env), { extensionDir: ready.dir })!;
       const w = openWarehouse({
         path: l.project.paths.database, mode: "read_write", timezone: l.project.timezone, root: l.p.root, stateDir: l.project.paths.stateDir, lake,

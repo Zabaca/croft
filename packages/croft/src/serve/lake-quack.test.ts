@@ -407,7 +407,7 @@ maybe("the listener on a lake", () => {
     }
   }, 120_000);
 
-  test("an address other than loopback is refused to start with, QUACK_PLAINTEXT_NOT_ACCEPTED, unless the project accepts plaintext on the network (D131)", async () => {
+  test("an address other than loopback is refused to start with, QUACK_PLAINTEXT_NOT_ACCEPTED, unless the project accepts plaintext on the network (D131) [slow]", async () => {
     for (const host of ["0.0.0.0", "10.1.2.3"]) {
       const e = await startLakeServe("local", { extensionDir: ready.dir, rigs, engine: { quack: { host, port: 0 } } }).catch((x: Error) => x);
       expect((e as { code?: string }).code, host).toBe("QUACK_PLAINTEXT_NOT_ACCEPTED");
