@@ -289,7 +289,9 @@ describe("which workflows can publish", () => {
     expect(complete.permissions).toEqual({ issues: "write" });
     const root = realpathSync(testDir("ci-red-day"));
     const said = (open: string) => {
-      writeFileSync(join(root, "gh"), `#!/bin/sh\n[ "$2" = list ] && { echo "${open}"; exit 0; }\necho "$2 $3" >> "$SAID"\n`, { mode: 0o755 });
+      // "down": the list cannot be read, and gh prints the error's body on stdout too.
+      const list = open === "down" ? `echo '{"message":"x"}'; exit 1` : `echo "${open}"; exit 0`;
+      writeFileSync(join(root, "gh"), `#!/bin/sh\n[ "$2" = list ] && { ${list}; }\necho "$2 $3" >> "$SAID"\n`, { mode: 0o755 });
       const file = join(root, `said-${open}`);
       const r = Bun.spawnSync(["bash", "-e", "-c", step.run], { env: { PATH: `${root}:${process.env.PATH}`, SAID: file, TITLE: "t", BODY: "b" } });
       expect(r.exitCode, r.stderr.toString()).toBe(0);
@@ -297,6 +299,7 @@ describe("which workflows can publish", () => {
     };
     expect(said(""), "none open").toBe("create --title");
     expect(said("7"), "one open already").toBe("comment 7");
+    expect(said("down"), "the list cannot be read: better a second issue than none").toBe("create --title");
   }, 60_000);
 
   // The script of `what changed`, run on a repository of two commits.
